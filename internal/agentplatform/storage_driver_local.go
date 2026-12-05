@@ -142,15 +142,25 @@ func (l *localStorage) ReadDir(ctx context.Context, p string) ([]RawEntryInfo, e
 	}
 	out := make([]RawEntryInfo, 0, len(entries))
 	for _, entry := range entries {
-		if _, err := storagePath(entry.Name()); err != nil || entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() && !entry.Type().IsRegular() {
+		if _, err := storagePath(entry.Name()); err != nil || entry.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		info, err := entry.Info()
+		// Resolve metadata through the open os.Root fd rather than entry.Info():
+		// on Unix, nested os.Root.OpenRoot handles carry a relative directory
+		// name, so unixDirent.Info() calls lstat relative to CWD and drops files.
+		childPath := entry.Name()
+		if name != "." {
+			childPath = filepath.Join(name, entry.Name())
+		}
+		info, err := root.Lstat(childPath)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, localStorageError(err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() && !info.Mode().IsRegular() {
+			continue
 		}
 		out = append(out, localEntry(info))
 	}

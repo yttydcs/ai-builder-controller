@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 )
 
 // Provision across separate store transactions; no store locks may be nested here.
@@ -148,6 +149,10 @@ func (s *Server) platformOrigin(r *http.Request) string {
 
 //go:embed ai_builder_skill.md
 var builtinAIBuilderSkill string
+
+func init() {
+	builtinAIBuilderSkill = strings.ReplaceAll(builtinAIBuilderSkill, "\r\n", "\n")
+}
 
 const builtinMemorySkill = "---\n" +
 	"name: ai-builder-memory\n" +
