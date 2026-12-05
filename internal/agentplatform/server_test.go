@@ -40,7 +40,7 @@ func (f *fixture) setClock(t time.Time) {
 
 func (f *fixture) advance(d time.Duration) {
 	f.clockMu.Lock()
-	f.advance(d)
+	f.clock = f.clock.Add(d)
 	f.clockMu.Unlock()
 }
 
