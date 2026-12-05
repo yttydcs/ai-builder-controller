@@ -27,9 +27,10 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test ./... -count=1
+      - if: runner.os != 'Linux'
+        run: go test ./... -count=1 -timeout=15m
       - if: runner.os == 'Linux'
-        run: go test -race ./internal/agentplatform -count=1
+        run: go test -race ./... -count=1 -timeout=20m
       - run: go build ./cmd/controller
 
   integration:
