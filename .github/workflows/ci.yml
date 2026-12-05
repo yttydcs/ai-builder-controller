@@ -173,6 +173,8 @@ jobs:
           file: ./Dockerfile
           platforms: ${{ env.PUBLISH_ELIGIBLE == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: ${{ env.PUBLISH_ELIGIBLE == 'true' }}
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
