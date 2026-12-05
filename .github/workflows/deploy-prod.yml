@@ -39,7 +39,7 @@ jobs:
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
           IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${IMAGE_TAG}"
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/controller:${IMAGE_TAG}"
           echo "GHCR_IMAGE=${GHCR_IMAGE}" >> "$GITHUB_ENV"
           if [ -n "${ACR_REGISTRY}" ] && [ -n "${ACR_NAMESPACE}" ]; then
             echo "USE_ACR=true" >> "$GITHUB_ENV"

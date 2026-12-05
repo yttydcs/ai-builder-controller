@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func listConfigurationIntegrations(t *testing.T, client *accountClient) map[string]map[string]any {
