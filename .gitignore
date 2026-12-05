@@ -1,0 +1,27 @@
+# Build outputs
+bin/
+dist/
+coverage/
+*.exe
+*.test
+/controller
+*.log
+*.state.json
+*.state.json.lock
+.agent-platform/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Generated artifacts
+tmp/
+
+# Editor/system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+.ace-tool/

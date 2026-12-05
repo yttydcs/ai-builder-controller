@@ -1,0 +1,423 @@
+package agentplatform
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func messageDBError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		return api
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch {
+		case strings.HasPrefix(pg.Code, "22"):
+			return invalid("The message contains data PostgreSQL cannot store.")
+		case pg.Code == "23503":
+			return missing()
+		}
+	}
+	return problem(503, "MESSAGE_STORE_UNAVAILABLE", "The messaging datastore is unavailable.")
+}
+
+func messageForbidden() error {
+	return problem(403, "MESSAGE_FORBIDDEN", "Your current message access does not permit this action.")
+}
+
+func (s *Server) messageRoutes() {
+	for _, pattern := range []string{
+		"GET /api/v1/event-sources", "POST /api/v1/event-sources", "GET /api/v1/event-sources/{id}", "POST /api/v1/event-sources/{id}",
+		"POST /api/v1/event-sources/{id}/delete", "POST /api/v1/event-sources/{id}/emit", "GET /api/v1/event-sources/{id}/events",
+		"POST /api/v1/event-sources/{id}/create-standard-table", "GET /api/v1/events/{id}",
+		"GET /api/v1/event-sources/{id}/subscriptions", "POST /api/v1/event-sources/{id}/subscriptions",
+		"POST /api/v1/event-subscriptions/{id}", "POST /api/v1/event-subscriptions/{id}/delete",
+		"GET /api/v1/event-deliveries", "POST /api/v1/event-deliveries/{id}/replay",
+		"GET /api/v1/channels", "POST /api/v1/channels", "GET /api/v1/channels/{id}", "POST /api/v1/channels/{id}",
+		"POST /api/v1/channels/{id}/delete", "POST /api/v1/channels/{id}/send", "POST /api/v1/channels/{id}/test",
+	} {
+		s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if s.messages == nil {
+				writeError(w, problem(503, "DATA_STORE_UNCONFIGURED", "Configure PostgreSQL to use messages."))
+				return
+			}
+			raw, err := s.readScriptBody(w, r)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			s.store.mu.Lock()
+			a, err := s.scopedModuleIdentity(&s.store.state, r, "messages")
+			s.store.mu.Unlock()
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			if r.Method == "POST" && !a.canWrite() {
+				writeError(w, messageForbidden())
+				return
+			}
+			if strings.HasSuffix(pattern, "/delete") && a.token != nil && !a.token.AllowDelete {
+				writeError(w, messageForbidden())
+				return
+			}
+			status, data, err := s.dispatchMessageAPI(r, a, pattern, raw)
+			if err != nil {
+				writeError(w, messageDBError(err))
+				return
+			}
+			writeJSON(w, status, data)
+		})
+	}
+	s.mux.HandleFunc("POST /api/v1/hooks/{id}", s.handleMessageHook)
+}
+
+func (s *Server) messageRole(a moduleIdentity, owner, project string) string {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	return a.scriptRole(&s.store.state, owner, project)
+}
+
+func messageScope(scope, project string) (string, error) {
+	if scope == "" {
+		scope = "personal"
+		if project != "" {
+			scope = "project"
+		}
+	}
+	if (scope != "personal" || project != "") && (scope != "project" || !safeID(project)) {
+		return "", invalid("Use personal scope or project scope with a projectId.")
+	}
+	return scope, nil
+}
+
+type messageSourceInput struct {
+	Scope       string  `json:"scope"`
+	ProjectID   string  `json:"projectId"`
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+}
+
+func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern string, raw []byte) (int, any, error) {
+	ctx, id := r.Context(), r.PathValue("id")
+	db := s.messages.pg
+	switch {
+	case strings.Contains(pattern, "/channels"):
+		return s.dispatchChannelAPI(r, a, pattern, raw)
+	case pattern == "GET /api/v1/event-deliveries":
+		sources, err := s.visibleMessageSources(ctx, a)
+		if err != nil {
+			return 0, nil, err
+		}
+		list, err := listEventDeliveries(ctx, db, sources, r.URL.Query().Get("eventId"), r.URL.Query().Get("sourceId"), r.URL.Query().Get("subscriptionId"), messageLimit(r))
+		return 200, map[string]any{"deliveries": list}, err
+	case pattern == "POST /api/v1/event-deliveries/{id}/replay":
+		return s.replayDelivery(ctx, a, id)
+	case strings.Contains(pattern, "/event-subscriptions/"):
+		sub, err := loadSubscription(ctx, db, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		src, err := loadEventSource(ctx, db, sub.SourceID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err = s.authorizeSubscriptionEdit(a, src, sub); err != nil {
+			return 0, nil, err
+		}
+		return s.changeSubscription(ctx, a, src, sub, raw, strings.HasSuffix(pattern, "/delete"))
+	case pattern == "GET /api/v1/events/{id}":
+		e, err := loadPlatformEvent(ctx, db, id)
+		if err != nil {
+			return 0, nil, err
+		}
+		src, err := loadEventSource(ctx, db, e.SourceID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if s.messageRole(a, src.OwnerID, src.ProjectID) == "" {
+			return 0, nil, missing()
+		}
+		e.SourceName = src.Name
+		list, err := listEventDeliveries(ctx, db, []string{src.ID}, e.ID, "", "", 200)
+		return 200, map[string]any{"event": e, "deliveries": list}, err
+	}
+	if id == "" {
+		if r.Method == "GET" {
+			project := r.URL.Query().Get("projectId")
+			if _, err := messageScope(r.URL.Query().Get("scope"), project); err != nil {
+				return 0, nil, err
+			}
+			if s.messageRole(a, a.userID, project) == "" {
+				return 0, nil, messageForbidden()
+			}
+			rows, err := db.Query(ctx, sourceSelect+" WHERE s.project_id=$1 AND ($1<>'' OR s.owner_id=$2) ORDER BY s.created_at DESC,s.id", project, a.userID)
+			if err != nil {
+				return 0, nil, err
+			}
+			sources, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (EventSource, error) { return scanEventSource(r) })
+			return 200, map[string]any{"sources": sources}, err
+		}
+		var in messageSourceInput
+		if err := decodeBody(raw, &in); err != nil {
+			return 0, nil, err
+		}
+		scope, err := messageScope(in.Scope, in.ProjectID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !editable(s.messageRole(a, a.userID, in.ProjectID)) {
+			return 0, nil, messageForbidden()
+		}
+		id, err := newID("evsrc_")
+		if err != nil {
+			return 0, nil, err
+		}
+		now := s.now()
+		src := EventSource{ID: id, Scope: scope, ProjectID: in.ProjectID, OwnerID: a.userID, Kind: "custom", CreatedAt: now, UpdatedAt: now}
+		if err := applySourceInput(&src, in); err != nil {
+			return 0, nil, err
+		}
+		err = insertEventSource(ctx, db, src)
+		return 201, map[string]any{"source": src}, err
+	}
+	src, err := loadEventSource(ctx, db, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	role := s.messageRole(a, src.OwnerID, src.ProjectID)
+	if role == "" {
+		return 0, nil, missing()
+	}
+	canEdit := a.canWrite() && (manageable(role) || editable(role) && src.OwnerID == a.userID)
+	canEmit := a.canWrite() && editable(role)
+	switch pattern {
+	case "GET /api/v1/event-sources/{id}":
+		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1", id))
+		if err != nil {
+			return 0, nil, err
+		}
+		list, err := s.listSubscriptions(ctx, src.ID)
+		return 200, map[string]any{"source": src, "permissions": map[string]bool{"canEdit": canEdit, "canEmit": canEmit}, "subscriptions": list}, err
+	case "POST /api/v1/event-sources/{id}":
+		if !canEdit {
+			return 0, nil, messageForbidden()
+		}
+		var in messageSourceInput
+		if err := decodeBody(raw, &in); err != nil {
+			return 0, nil, err
+		}
+		if err := applySourceInput(&src, in); err != nil {
+			return 0, nil, err
+		}
+		if _, err = db.Exec(ctx, "UPDATE aib_event_sources SET name=$2,description=$3,updated_at=$4 WHERE id=$1", id, src.Name, src.Description, s.now()); err != nil {
+			return 0, nil, err
+		}
+		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1", id))
+		return 200, map[string]any{"source": src}, err
+	case "POST /api/v1/event-sources/{id}/delete":
+		if !canEdit {
+			return 0, nil, messageForbidden()
+		}
+		if src.ChannelID != "" {
+			return 0, nil, conflict("Remove the associated channel to delete this source.")
+		}
+		_, err = db.Exec(ctx, "DELETE FROM aib_event_sources WHERE id=$1", id)
+		return 200, map[string]bool{"ok": true}, err
+	case "POST /api/v1/event-sources/{id}/emit":
+		if !canEmit {
+			return 0, nil, messageForbidden()
+		}
+		var in eventEmitInput
+		if err := decodeBody(raw, &in); err != nil {
+			return 0, nil, err
+		}
+		in.Summary = strings.TrimSpace(in.Summary)
+		if in.Summary == "" || strings.ContainsRune(in.Summary, 0) || strings.ContainsRune(in.DedupKey, 0) {
+			return 0, nil, invalid("Provide an event summary and a valid deduplication key.")
+		}
+		in.allowedScopes = a.allowedScopes()
+		hop, root := 0, ""
+		if a.run != nil {
+			hop = a.run.HopCount + 1
+			root, err = s.scriptRunRoot(ctx, db, *a.run)
+		} else if a.session != nil {
+			s.store.mu.Lock()
+			if session := runtimeSource(&s.store.state, r); session != nil {
+				hop, root = session.AutoHopCount+1, session.AutoRootEventID
+				in.allowedScopes = sessionAutomationScopes(session)
+				if !allowsModule(in.allowedScopes, "messages") {
+					err = runtimeModuleDenied()
+				}
+			} else {
+				err = memoryUnauthorized()
+			}
+			s.store.mu.Unlock()
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		e, dedup, err := s.persistMessageEvent(ctx, src, in, hop, root)
+		status := 201
+		if dedup {
+			status = 200
+		} else if err == nil && a.session != nil {
+			s.publishSessionResourceActivity(a.session.Session.ID, sessionResourceActivity{"event", "sent", e.ID, src.Name, src.Scope, src.ProjectID,
+				map[string]any{"sourceId": src.ID, "summary": activityText(e.Summary, 120)}})
+		}
+		return status, map[string]any{"event": e, "deduplicated": dedup}, err
+	case "GET /api/v1/event-sources/{id}/events":
+		rows, err := db.Query(ctx, "SELECT "+eventFields+" FROM aib_events WHERE source_id=$1 ORDER BY created_at DESC,id LIMIT $2", id, messageLimit(r))
+		if err != nil {
+			return 0, nil, err
+		}
+		list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (PlatformEvent, error) {
+			e, err := scanPlatformEvent(row)
+			e.SourceName = src.Name
+			return e, err
+		})
+		return 200, map[string]any{"events": list}, err
+	case "GET /api/v1/event-sources/{id}/subscriptions":
+		subs, err := s.listSubscriptions(ctx, id)
+		return 200, map[string]any{"subscriptions": subs}, err
+	case "POST /api/v1/event-sources/{id}/subscriptions":
+		if !canEmit {
+			return 0, nil, messageForbidden()
+		}
+		return s.changeSubscription(ctx, a, src, EventSubscription{}, raw, false)
+	case "POST /api/v1/event-sources/{id}/create-standard-table":
+		if !canEmit {
+			return 0, nil, messageForbidden()
+		}
+		return s.createStandardMessageTable(ctx, a, src)
+	}
+	return 0, nil, missing()
+}
+
+func applySourceInput(src *EventSource, in messageSourceInput) error {
+	assignScriptField(&src.Name, in.Name)
+	assignScriptField(&src.Description, in.Description)
+	src.Name = strings.TrimSpace(src.Name)
+	if !label(src.Name, 200) || src.Name == "" || strings.ContainsRune(src.Description, 0) {
+		return invalid("Provide a valid event source name and description.")
+	}
+	return nil
+}
+
+func (s *Server) eventRoot(ctx context.Context, db tableDB, id string) (root string, err error) {
+	if id == "" {
+		return "", nil
+	}
+	err = db.QueryRow(ctx, "SELECT root_event_id FROM aib_events WHERE id=$1", id).Scan(&root)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return id, nil
+	}
+	return
+}
+
+func (s *Server) scriptRunRoot(ctx context.Context, db tableDB, run ScriptRun) (string, error) {
+	if run.RootEventID != "" {
+		return run.RootEventID, nil
+	}
+	return s.eventRoot(ctx, db, run.TriggerEventID)
+}
+
+func messageLimit(r *http.Request) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if n <= 0 {
+		return 50
+	}
+	return min(n, 200)
+}
+
+func (s *Server) visibleMessageSources(ctx context.Context, a moduleIdentity) ([]string, error) {
+	projects := []string{}
+	s.store.mu.Lock()
+	for id := range tableProjectRoles(&s.store.state, a.userID) {
+		if a.scope(id) {
+			projects = append(projects, id)
+		}
+	}
+	s.store.mu.Unlock()
+	rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_sources WHERE ($1 AND project_id='' AND owner_id=$2) OR project_id=ANY($3)", a.scope(""), a.userID, projects)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func listEventDeliveries(ctx context.Context, db tableDB, sources []string, event, src, sub string, limit int) ([]EventDelivery, error) {
+	rows, err := db.Query(ctx, "SELECT "+deliveryFields+` FROM aib_event_deliveries WHERE source_id=ANY($1)
+ AND ($2='' OR event_id=$2) AND ($3='' OR source_id=$3) AND ($4='' OR subscription_id=$4)
+ ORDER BY created_at DESC,id LIMIT $5`, sources, event, src, sub, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (EventDelivery, error) { d, err := scanDelivery(r); return d.wire(), err })
+}
+
+func (s *Server) listSubscriptions(ctx context.Context, id string) ([]EventSubscription, error) {
+	rows, err := s.messages.pg.Query(ctx, "SELECT "+subscriptionFields+" FROM aib_event_subscriptions WHERE source_id=$1 ORDER BY created_at,id", id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (EventSubscription, error) { return scanSubscription(r) })
+}
+
+func (s *Server) authorizeSubscriptionEdit(a moduleIdentity, src EventSource, sub EventSubscription) error {
+	role := s.messageRole(a, src.OwnerID, src.ProjectID)
+	if role == "" {
+		return missing()
+	}
+	if !editable(role) || sub.authorizedBy != a.userID && !manageable(role) {
+		return messageForbidden()
+	}
+	return nil
+}
+
+func (s *Server) replayDelivery(ctx context.Context, a moduleIdentity, id string) (int, any, error) {
+	db := s.messages.pg
+	d, err := scanDelivery(db.QueryRow(ctx, "SELECT "+deliveryFields+" FROM aib_event_deliveries WHERE id=$1", id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil, missing()
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	src, err := loadEventSource(ctx, db, d.SourceID)
+	if err != nil {
+		return 0, nil, err
+	}
+	sub, err := loadSubscription(ctx, db, d.SubscriptionID)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err = s.authorizeSubscriptionEdit(a, src, sub); err != nil {
+		return 0, nil, err
+	}
+	if err := authorizeSubscriptionModule(a, sub.TargetKind); err != nil {
+		return 0, nil, err
+	}
+	if !sub.Enabled {
+		return 0, nil, conflict("Enable and authorize the subscription before replaying the delivery.")
+	}
+	d, err = scanDelivery(db.QueryRow(ctx, `UPDATE aib_event_deliveries SET status='pending',attempts=0,next_retry_at=$2,updated_at=$2,last_error='',allowed_scopes=$3
+ WHERE id=$1 AND status IN ('failed','paused_auth') RETURNING `+deliveryFields, id, s.now(), intersectModuleScopes(d.allowedScopes, a.allowedScopes())))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil, conflict("Only failed or authorization-paused deliveries can be replayed.")
+	}
+	if err == nil {
+		s.messages.signal()
+	}
+	return 200, map[string]any{"delivery": d.wire()}, err
+}

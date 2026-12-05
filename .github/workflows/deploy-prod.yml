@@ -1,0 +1,145 @@
+name: Deploy Controller (Production)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Image tag to deploy (e.g. latest, sha-abc1234, v1.0.0)'
+        required: true
+        default: 'latest'
+      rollback:
+        description: 'Roll back to the previous healthy controller image'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Validate deployment secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          for v in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+            if [ -z "${!v}" ]; then
+              echo "Missing required environment secret: $v" >&2
+              exit 1
+            fi
+          done
+      - name: Resolve image reference
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${IMAGE_TAG}"
+          echo "GHCR_IMAGE=${GHCR_IMAGE}" >> "$GITHUB_ENV"
+          if [ -n "${ACR_REGISTRY}" ] && [ -n "${ACR_NAMESPACE}" ]; then
+            echo "USE_ACR=true" >> "$GITHUB_ENV"
+            echo "REMOTE_IMAGE=${ACR_REGISTRY}/${ACR_NAMESPACE}/ai-builder-controller:${IMAGE_TAG}" >> "$GITHUB_ENV"
+          else
+            echo "USE_ACR=false" >> "$GITHUB_ENV"
+            echo "REMOTE_IMAGE=${GHCR_IMAGE}" >> "$GITHUB_ENV"
+          fi
+      - name: Pull from GHCR and compress image (when ACR is not configured)
+        if: inputs.rollback != true && env.USE_ACR == 'false'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker pull --platform linux/amd64 "${GHCR_IMAGE}"
+          docker save "${GHCR_IMAGE}" | zstd -T0 -6 -o "$RUNNER_TEMP/controller-image.tar.zst"
+          ls -lh "$RUNNER_TEMP/controller-image.tar.zst"
+      - name: Configure SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${DEPLOY_PORT:-22}"
+          echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
+          ssh-keyscan -p "${PORT}" -H "${DEPLOY_HOST}" >> ~/.ssh/known_hosts
+      - name: Upload compressed image to server (when ACR is not configured)
+        if: inputs.rollback != true && env.USE_ACR == 'false'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          scp -i ~/.ssh/deploy_key -P "${SSH_PORT}" "$RUNNER_TEMP/controller-image.tar.zst" \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/aib-controller-image.tar.zst"
+      - name: Switch image with health probe and automatic rollback
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          ROLLBACK: ${{ inputs.rollback }}
+          HEALTH_URL: ${{ secrets.DEPLOY_HEALTH_URL }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${SSH_PORT}" "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "REMOTE_IMAGE='${REMOTE_IMAGE}' USE_ACR='${USE_ACR}' ROLLBACK='${ROLLBACK}' HEALTH_URL='${HEALTH_URL:-http://127.0.0.1:24000/healthz}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          COMPOSE_DIR="/opt/ai-builder"
+          ENV_FILE="${COMPOSE_DIR}/compose.env"
+          LAST_GOOD_FILE="${COMPOSE_DIR}/.last-good-controller-image"
+          touch "${ENV_FILE}"
+          CURRENT_IMAGE="$(grep -E '^CONTROLLER_IMAGE=' "${ENV_FILE}" | cut -d= -f2- || true)"
+
+          if [ "${ROLLBACK}" = "true" ]; then
+            if [ ! -s "${LAST_GOOD_FILE}" ]; then
+              echo "No previous healthy controller image recorded for rollback." >&2
+              exit 1
+            fi
+            TARGET_IMAGE="$(cat "${LAST_GOOD_FILE}")"
+          else
+            if [ "${USE_ACR}" = "true" ]; then
+              docker pull "${REMOTE_IMAGE}"
+            else
+              zstd -dc /tmp/aib-controller-image.tar.zst | docker load
+              rm -f /tmp/aib-controller-image.tar.zst
+            fi
+            TARGET_IMAGE="${REMOTE_IMAGE}"
+          fi
+
+          apply_image() {
+            local img="$1"
+            grep -v -E '^CONTROLLER_IMAGE=' "${ENV_FILE}" > "${ENV_FILE}.tmp" || true
+            echo "CONTROLLER_IMAGE=${img}" >> "${ENV_FILE}.tmp"
+            mv "${ENV_FILE}.tmp" "${ENV_FILE}"
+            docker compose --project-directory "${COMPOSE_DIR}" --env-file "${ENV_FILE}" up -d --no-deps controller
+          }
+
+          probe_health() {
+            for _ in $(seq 1 30); do
+              if curl -fsS --max-time 3 "${HEALTH_URL}" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+
+          apply_image "${TARGET_IMAGE}"
+          if probe_health; then
+            if [ "${ROLLBACK}" != "true" ] && [ -n "${CURRENT_IMAGE}" ] && [ "${CURRENT_IMAGE}" != "${TARGET_IMAGE}" ]; then
+              echo "${CURRENT_IMAGE}" > "${LAST_GOOD_FILE}"
+            fi
+            echo "DEPLOY_CONTROLLER_OK image=${TARGET_IMAGE}"
+          else
+            echo "Health check failed for ${TARGET_IMAGE}; rolling back..." >&2
+            if [ -n "${CURRENT_IMAGE}" ] && [ "${CURRENT_IMAGE}" != "${TARGET_IMAGE}" ]; then
+              apply_image "${CURRENT_IMAGE}"
+              probe_health || true
+            fi
+            exit 1
+          fi
+          REMOTE

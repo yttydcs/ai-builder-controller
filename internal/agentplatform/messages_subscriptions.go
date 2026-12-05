@@ -1,0 +1,405 @@
+package agentplatform
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type eventSubscriptionInput struct {
+	Name            *string                    `json:"name"`
+	TargetKind      string                     `json:"targetKind"`
+	TargetID        string                     `json:"targetId"`
+	Enabled         *bool                      `json:"enabled"`
+	Filter          *EventFilterConfig         `json:"filter"`
+	TableMode       *string                    `json:"tableMode"`
+	UpsertKeyColumn *string                    `json:"upsertKeyColumn"`
+	ColumnMappings  *[]EventTableColumnMapping `json:"columnMappings"`
+	MessageTemplate *string                    `json:"messageTemplate"`
+	TargetConfig    *eventTargetSettings       `json:"targetConfig"`
+}
+
+func authorizeSubscriptionModule(a moduleIdentity, target string) error {
+	switch target {
+	case "session":
+		if a.token != nil || a.run != nil || a.allowedScopes() != nil {
+			return problem(403, "SESSION_SUBSCRIPTION_OWNER_REQUIRED", "Authorize session subscriptions from a personal account or its session runtime.")
+		}
+	case "table":
+		if !allowsModule(a.allowedScopes(), "tables") {
+			return runtimeModuleDenied()
+		}
+	case "script":
+		if !allowsModule(a.allowedScopes(), "scripts") {
+			return runtimeModuleDenied()
+		}
+	case "channel":
+		if !allowsModule(a.allowedScopes(), "messages") {
+			return runtimeModuleDenied()
+		}
+	}
+	return nil
+}
+
+func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src EventSource, sub EventSubscription, raw []byte, remove bool) (int, any, error) {
+	db := s.messages.pg
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	st := &s.store.state
+	role := a.scriptRole(st, src.OwnerID, src.ProjectID)
+	if !editable(role) {
+		return 0, nil, messageForbidden()
+	}
+	if sub.ID != "" {
+		current, err := loadSubscription(ctx, db, sub.ID)
+		if err != nil {
+			return 0, nil, err
+		}
+		sub = current
+		if sub.authorizedBy != a.userID && !manageable(role) {
+			return 0, nil, messageForbidden()
+		}
+		if err := authorizeSubscriptionModule(a, sub.TargetKind); err != nil {
+			return 0, nil, err
+		}
+	}
+	if remove {
+		_, err := db.Exec(ctx, "DELETE FROM aib_event_subscriptions WHERE id=$1", sub.ID)
+		return 200, map[string]bool{"ok": true}, err
+	}
+	var in eventSubscriptionInput
+	if err := decodeBody(raw, &in); err != nil {
+		return 0, nil, err
+	}
+	create := sub.ID == ""
+	if create {
+		id, err := newID("sub_")
+		if err != nil {
+			return 0, nil, err
+		}
+		sub = EventSubscription{ID: id, SourceID: src.ID, Enabled: true, Status: "active", TargetKind: in.TargetKind, TargetID: in.TargetID,
+			CreatedAt: s.now(), scope: src.Scope, project: src.ProjectID, authorizedBy: a.userID}
+	} else if in.TargetKind != "" && in.TargetKind != sub.TargetKind || in.TargetID != "" && in.TargetID != sub.TargetID {
+		return 0, nil, invalid("Create a new subscription to select a different target.")
+	}
+	if err := authorizeSubscriptionModule(a, sub.TargetKind); err != nil {
+		return 0, nil, err
+	}
+	sub.allowedScopes = intersectModuleScopes(sub.allowedScopes, a.allowedScopes())
+	if in.TargetConfig != nil {
+		sub.eventTargetConfig = in.TargetConfig.wire()
+	}
+
+	assignScriptField(&sub.Name, in.Name)
+	assignScriptField(&sub.Enabled, in.Enabled)
+	assignScriptField(&sub.Filter, in.Filter)
+	assignScriptField(&sub.WriteMode, in.TableMode)
+	assignScriptField(&sub.UniqueCol, in.UpsertKeyColumn)
+	assignScriptField(&sub.Mappings, in.ColumnMappings)
+	assignScriptField(&sub.Template, in.MessageTemplate)
+	if !bounded(sub.Name, 200) || !safeID(sub.TargetID) {
+		return 0, nil, invalid("Use a valid subscription name and target ID.")
+	}
+	if sub.TargetKind == "table" {
+		if sub.Mode == "" {
+			sub.Mode = "mapped"
+		}
+		if sub.WriteMode == "" {
+			sub.WriteMode = "append"
+		}
+		if sub.Mode != "mapped" && sub.Mode != "standard" || sub.WriteMode != "append" && sub.WriteMode != "upsert" {
+			return 0, nil, invalid("Use mapped or standard table mode and append or upsert writes.")
+		}
+		for _, m := range sub.Mappings {
+			if m.ColumnID == "" {
+				return 0, nil, invalid("Each column mapping requires columnId.")
+			}
+		}
+	}
+	if sub.Enabled {
+		if sub.Status == "paused_auth" && in.Enabled != nil && *in.Enabled {
+			sub.authorizedBy = a.userID
+		}
+		name, err := s.subscriptionTarget(ctx, st, db, src, sub)
+		if err != nil {
+			return 0, nil, err
+		}
+		sub.TargetName, sub.Status = name, "active"
+	} else if create {
+		name, err := s.subscriptionTarget(ctx, st, db, src, sub)
+		if err != nil {
+			return 0, nil, err
+		}
+		sub.TargetName = name
+	}
+	sub.UpdatedAt = s.now()
+	if create {
+		return 201, map[string]any{"subscription": sub}, insertSubscription(ctx, db, sub)
+	}
+	_, err := db.Exec(ctx, `UPDATE aib_event_subscriptions SET name=$2,enabled=$3,filter=$4,target_config=$5,updated_at=$6,authorized_by=$7,paused_auth=$8,allowed_scopes=$9 WHERE id=$1`,
+		sub.ID, sub.Name, sub.Enabled, sub.Filter, sub.eventTargetConfig.stored(), sub.UpdatedAt, sub.authorizedBy, sub.Status == "paused_auth", sub.allowedScopes)
+	return 200, map[string]any{"subscription": sub}, err
+}
+
+func (s *Server) subscriptionTarget(ctx context.Context, st *state, db tableDB, src EventSource, sub EventSubscription) (string, error) {
+	user := sub.authorizedBy
+	a := moduleIdentity{userID: user, project: &src.ProjectID}
+	if st.Users[user] == nil || !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+		return "", messageForbidden()
+	}
+	switch sub.TargetKind {
+	case "session":
+		r := st.Sessions[sub.TargetID]
+		if r == nil || r.Session.OwnerID != user || r.Session.ProjectID != src.ProjectID || r.Session.ArchivedAt != nil || r.WorktreeCleaned {
+			return "", messageForbidden()
+		}
+		return r.Session.Title, nil
+	case "script":
+		d, err := loadScript(ctx, db, sub.TargetID, false)
+		if err != nil {
+			return "", err
+		}
+		if !editable(a.scriptRole(st, d.OwnerID, d.ProjectID)) || d.ProjectID != "" && !editable(projectRole(st, d.AuthorizedBy, d.ProjectID)) {
+			return "", messageForbidden()
+		}
+		return d.Name, nil
+	case "table":
+		if s.tables == nil {
+			return "", tablesUnconfigured()
+		}
+		t, err := loadTable(ctx, db, sub.TargetID, false)
+		if err != nil {
+			return "", err
+		}
+		if !editable(a.scriptRole(st, t.OwnerID, t.ProjectID)) {
+			return "", messageForbidden()
+		}
+		return t.Name, nil
+	case "channel":
+		c, err := loadMessageChannel(ctx, db, sub.TargetID, false)
+		if err != nil {
+			return "", err
+		}
+		if !c.Enabled || !c.OutboundEnabled || !editable(a.scriptRole(st, c.OwnerID, c.ProjectID)) {
+			return "", messageForbidden()
+		}
+		return c.Name, nil
+	default:
+		return "", invalid("Choose session, script, table or channel as the subscription target.")
+	}
+}
+
+func (s *Server) suspendMemberSubscriptions(ctx context.Context, project, user string) error {
+	if s.messages == nil {
+		return nil
+	}
+	_, err := s.messages.pg.Exec(ctx, `WITH suspended AS (
+ UPDATE aib_event_subscriptions SET enabled=false,paused_auth=true,updated_at=$3 WHERE project_id=$1 AND authorized_by=$2 RETURNING id
+ ) UPDATE aib_event_deliveries SET status='paused_auth',last_error='Project authorization was removed.',updated_at=$3
+ WHERE subscription_id IN (SELECT id FROM suspended) AND status IN ('pending','delivering')`, project, user, s.now())
+	return err
+}
+
+var standardEventColumns = []struct {
+	name, kind, path string
+	unique           bool
+}{
+	{"消息摘要", "primary_text", "summary", false},
+	{"事件ID", "text", "eventId", true},
+	{"来源", "single_select", "sourceName", false},
+	{"发送方", "text", "sender", false},
+	{"接收时间", "datetime", "createdAt", false},
+	{"附件", "attachment", "attachments", false},
+	{"原始报文", "json", "payload", false},
+}
+
+func (s *Server) createStandardMessageTable(ctx context.Context, a moduleIdentity, src EventSource) (int, any, error) {
+	if err := authorizeSubscriptionModule(a, "table"); err != nil {
+		return 0, nil, err
+	}
+	if s.tables == nil {
+		return 0, nil, tablesUnconfigured()
+	}
+	id, err := newID("tbl_")
+	if err != nil {
+		return 0, nil, err
+	}
+	subID, err := newID("sub_")
+	if err != nil {
+		return 0, nil, err
+	}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	st := &s.store.state
+	if !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+		return 0, nil, messageForbidden()
+	}
+	actor := tableActor{userID: a.userID, roles: tableProjectRoles(st, a.userID), runtimeProject: a.project}
+	name, _ := truncateRunes(src.Name, 160)
+	input := tableCreateInput{Scope: src.Scope, ProjectID: src.ProjectID, Name: name}
+	for _, c := range standardEventColumns {
+		column := tableColumnInput{Name: &c.name, Type: &c.kind, Unique: &c.unique}
+		if c.kind == "single_select" {
+			column.Config = &tableColumnConfig{AllowAutoCreate: true}
+		}
+		input.Columns = append(input.Columns, column)
+	}
+	now := s.now()
+	sub := EventSubscription{ID: subID, SourceID: src.ID, Name: "标准消息表", Enabled: true, Status: "active", TargetKind: "table", TargetID: id,
+		CreatedAt: now, UpdatedAt: now, scope: src.Scope, project: src.ProjectID, authorizedBy: a.userID, allowedScopes: a.allowedScopes()}
+	var table TableSummary
+	err = pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
+		var err error
+		table, err = s.tables.createTableTx(ctx, tx, actor, id, input)
+		if err != nil {
+			return err
+		}
+		sub.TargetName = table.Name
+		sub.Mode, sub.WriteMode = "standard", "upsert"
+		for i, c := range standardEventColumns {
+			column := table.Columns[i]
+			sub.Mappings = append(sub.Mappings, EventTableColumnMapping{ColumnID: column.ID, JSONPath: c.path})
+			if c.unique {
+				sub.UniqueCol = column.ID
+			}
+		}
+		return insertSubscription(ctx, tx, sub)
+	})
+	return 201, map[string]any{"table": table, "subscription": sub}, err
+}
+
+func eventRowInputs(ctx context.Context, tx pgx.Tx, a tableActor, t *TableSummary, sub EventSubscription, e PlatformEvent, in *tableRowsInput) error {
+	fields := eventFieldsMap(e)
+	cells := map[string]any{}
+	for _, m := range sub.Mappings {
+		i, err := t.column(m.ColumnID)
+		if err != nil {
+			return err
+		}
+		col := t.Columns[i]
+		value, ok := eventPath(fields, m.JSONPath)
+		if !ok && len(m.DefaultValue) != 0 {
+			if err = json.Unmarshal(m.DefaultValue, &value); err != nil {
+				return err
+			}
+			ok = true
+		}
+		if !ok {
+			continue
+		}
+		if m.RelationKeyColumn != "" && value != nil {
+			value, err = eventRelationIDs(ctx, tx, a, col, m.RelationKeyColumn, value)
+			if err != nil {
+				return err
+			}
+		}
+		cells[col.ID] = value
+	}
+	if sub.RawPayloadCol != "" {
+		cells[sub.RawPayloadCol] = fields["payload"]
+	}
+	if len(sub.Mappings) == 0 {
+		cells[t.PrimaryColID] = e.Summary
+	}
+	in.Rows = []map[string]any{{"cells": cells}}
+	return nil
+}
+
+func eventRelationIDs(ctx context.Context, tx pgx.Tx, a tableActor, col TableColumn, key string, value any) ([]string, error) {
+	if col.Type != "relation" {
+		return nil, invalid("Relation key mapping requires a relation column.")
+	}
+	target, err := loadTable(ctx, tx, col.Config.TargetTableID, false)
+	if err != nil {
+		return nil, err
+	}
+	if err = a.authorize(target, "read"); err != nil {
+		return nil, err
+	}
+	target.Columns, err = loadTableColumns(ctx, tx, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	i, err := target.column(key)
+	if err != nil {
+		return nil, err
+	}
+	match := target.Columns[i]
+	vals, ok := value.([]any)
+	if !ok {
+		vals = []any{value}
+	}
+	ids := make([]string, 0, len(vals))
+	for _, v := range vals {
+		normalized, err := normalizeTableCell(&match, v, false)
+		if err != nil {
+			return nil, err
+		}
+		var id string
+		if match.Unique {
+			unique, err := matchesTableUnique(match, normalized)
+			if err != nil {
+				return nil, err
+			}
+			err = tx.QueryRow(ctx, "SELECT row_id FROM aib_data_unique_keys WHERE table_id=$1 AND col_id=$2 AND key_value=$3", target.ID, match.ID, unique).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, invalid("A mapped relation key did not match a row.")
+			}
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			raw, err := json.Marshal(normalized)
+			if err != nil {
+				return nil, err
+			}
+			rows, err := tx.Query(ctx, "SELECT row_id FROM aib_data_rows WHERE table_id=$1 AND cells->$2::text=$3::jsonb LIMIT 2", target.ID, match.ID, raw)
+			if err != nil {
+				return nil, err
+			}
+			matches, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return nil, err
+			}
+			if len(matches) != 1 {
+				return nil, invalid("A mapped relation key must match exactly one row.")
+			}
+			id = matches[0]
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func renderEventTemplate(template string, e PlatformEvent) string {
+	if template == "" {
+		return e.Summary
+	}
+	fields := eventFieldsMap(e)
+	var result strings.Builder
+	for {
+		head, rest, ok := strings.Cut(template, "{{")
+		result.WriteString(head)
+		if !ok {
+			break
+		}
+		path, tail, ok := strings.Cut(rest, "}}")
+		if !ok {
+			result.WriteString("{{" + rest)
+			break
+		}
+		if value, found := eventPath(fields, strings.TrimSpace(path)); found {
+			if text, ok := value.(string); ok {
+				result.WriteString(text)
+			} else {
+				raw, _ := json.Marshal(value)
+				result.Write(raw)
+			}
+		}
+		template = tail
+	}
+	return result.String()
+}

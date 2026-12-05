@@ -1,0 +1,196 @@
+name: Controller CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./... -count=1
+      - if: runner.os == 'Linux'
+        run: go test -race ./internal/agentplatform -count=1
+      - run: go build ./cmd/controller
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ai_builder
+          POSTGRES_PASSWORD: ai_builder_ci_password
+          POSTGRES_DB: ai_builder
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ai_builder -d ai_builder"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:7.17.11
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          xpack.ml.enabled: 'false'
+          ES_JAVA_OPTS: '-Xms512m -Xmx512m'
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd="curl -fsS http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Configure isolated PG + ES fixture
+        run: |
+          cat > "$RUNNER_TEMP/data-plane-env.json" <<'EOF'
+          {
+            "postgresDsn": "postgres://ai_builder:ai_builder_ci_password@127.0.0.1:5432/ai_builder?sslmode=disable",
+            "esUrl": "http://127.0.0.1:9200",
+            "esUser": "",
+            "esPassword": ""
+          }
+          EOF
+          echo "AIB_TABLE_TEST_CONFIG=$RUNNER_TEMP/data-plane-env.json" >> "$GITHUB_ENV"
+      - name: Run data-plane integration tests with race detector
+        run: |
+          go test -race -v ./internal/agentplatform \
+            -run '^(TestTable|TestTables|TestNASTable|TestNASReviewTable|TestNASMessages|TestNASScript|TestNASResourceActivity)' \
+            -count=1 -timeout=10m
+
+  build-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build multi-platform binaries (GOAMD64=v1)
+        run: |
+          mkdir -p dist-bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-bin/ai-builder-controller-linux-amd64 ./cmd/controller
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist-bin/ai-builder-controller-linux-arm64 ./cmd/controller
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-bin/ai-builder-controller-windows-amd64.exe ./cmd/controller
+          (cd dist-bin && sha256sum * > SHA256SUMS)
+          cat dist-bin/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: controller-binaries
+          path: dist-bin/
+          retention-days: 14
+
+  docker-and-release:
+    needs: [check, integration, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Resolve image names and publish eligibility
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
+          SHORT_SHA="${GITHUB_SHA::12}"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          ELIGIBLE="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && { [ "${GITHUB_REF}" = "refs/heads/main" ] || [[ "${GITHUB_REF}" == refs/tags/v* ]]; }; then
+            ELIGIBLE="true"
+          fi
+          echo "PUBLISH_ELIGIBLE=${ELIGIBLE}" >> "$GITHUB_ENV"
+          IMAGES="${IMAGE_NAME}"
+          ACR_ENABLED="false"
+          if [ "${ELIGIBLE}" = "true" ] && [ -n "${ACR_REGISTRY}" ] && [ -n "${ACR_NAMESPACE}" ] && [ -n "${ACR_USERNAME}" ] && [ -n "${ACR_PASSWORD}" ]; then
+            ACR_ENABLED="true"
+            IMAGES="${IMAGES}"$'\n'"${ACR_REGISTRY}/${ACR_NAMESPACE}/ai-builder-controller"
+          fi
+          echo "ACR_ENABLED=${ACR_ENABLED}" >> "$GITHUB_ENV"
+          {
+            echo "ALL_IMAGES<<EOF"
+            echo "${IMAGES}"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+      - name: Log in to GHCR
+        if: env.PUBLISH_ELIGIBLE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to Aliyun ACR (optional)
+        if: env.ACR_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ALL_IMAGES }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=tag
+      - name: Build (and push on main/tag) multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ env.PUBLISH_ELIGIBLE == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ env.PUBLISH_ELIGIBLE == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Download binaries for tag release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v4
+        with:
+          name: controller-binaries
+          path: dist-bin
+      - name: Publish GitHub Release on version tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-bin/* --clobber
+          else
+            gh release create "${TAG}" dist-bin/* --title "${TAG}" --generate-notes
+          fi

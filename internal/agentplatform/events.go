@@ -1,0 +1,299 @@
+package agentplatform
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+func (s *Server) events(st *state, r *http.Request, raw []byte) (int, any, error) {
+	record := st.Sessions[r.PathValue("id")]
+	if record == nil {
+		return 0, nil, missing()
+	}
+	after := int64(0)
+	var err error
+	if value := r.URL.Query().Get("after"); value != "" {
+		after, err = strconv.ParseInt(value, 10, 64)
+		if err != nil || after < 0 {
+			return 0, nil, invalid("after must be a nonnegative per-session sequence number.")
+		}
+	}
+	share, err := s.sessionRequestShare(st, r, record.Session)
+	if err != nil {
+		return 0, nil, err
+	}
+	visible := record.Events
+	if share != nil {
+		visible = visibleSessionEvents(record, share.access(record.Session.ID))
+	}
+	if after > int64(len(visible)) {
+		return 0, nil, invalid("after is beyond the current event history.")
+	}
+	limit := 100
+	if value := r.URL.Query().Get("limit"); value != "" {
+		limit, err = strconv.Atoi(value)
+		if err != nil || limit < 1 || limit > 500 {
+			return 0, nil, invalid("limit must be between 1 and 500.")
+		}
+	}
+	items := make([]Event, 0)
+	next := after
+	for i := int(after); i < len(visible) && len(items) < limit; i++ {
+		items = append(items, visible[i])
+		next = visible[i].Sequence
+	}
+	return 200, map[string]any{"events": items, "nextSequence": next}, nil
+}
+
+func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any, error) {
+	var input struct {
+		Events []IncomingEvent `json:"events"`
+	}
+	if err := decodeBody(raw, &input); err != nil {
+		return 0, nil, err
+	}
+	if input.Events == nil || len(input.Events) > 128 {
+		return 0, nil, invalid("events must be an array of at most 128 entries.")
+	}
+	record := st.Sessions[r.PathValue("sessionId")]
+	if record == nil {
+		return 0, nil, missing()
+	}
+	if !sessionRunsOn(record, r.PathValue("id")) {
+		return 0, nil, problem(403, "SESSION_FORBIDDEN", "This session belongs to another machine.")
+	}
+	for _, incoming := range input.Events {
+		incoming.Text = strings.Map(func(r rune) rune {
+			if r != 0 && unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+				return -1
+			}
+			return r
+		}, incoming.Text)
+		encoded, err := json.Marshal(incoming)
+		if err != nil {
+			return 0, nil, invalid("Invalid event data.")
+		}
+		hash := digest(encoded)
+		if old, ok := record.EventHashes[incoming.EventID]; ok {
+			if old != hash {
+				return 0, nil, problem(409, "EVENT_CONFLICT", "An eventId was already used with different content.")
+			}
+			continue
+		}
+		if len(record.Events) >= 100000 {
+			return 0, nil, errStateLimit
+		}
+		if err := s.applyEvent(st, record, incoming); err != nil {
+			return 0, nil, err
+		}
+		if incoming.CreatedAt == "" {
+			incoming.CreatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		}
+		record.Events = append(record.Events, Event{IncomingEvent: incoming, Sequence: int64(len(record.Events) + 1), SessionID: record.Session.ID})
+		record.EventHashes[incoming.EventID] = hash
+		if err := s.deliverSessionWatches(st); err != nil {
+			return 0, nil, err
+		}
+	}
+	if err := s.pumpMachineInboxes(st, record.Session.MachineID); err != nil {
+		return 0, nil, err
+	}
+	return 200, map[string]bool{"ok": true}, nil
+}
+
+func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingEvent) error {
+	if !safeID(incoming.EventID) || !bounded(incoming.Text, 100000) {
+		return invalid("Each event needs a safe eventId and text no longer than 100000 characters.")
+	}
+	if incoming.CreatedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, incoming.CreatedAt); err != nil {
+			return invalid("Event createdAt must be an RFC3339 timestamp.")
+		}
+	}
+	current := &record.Session
+	// Delayed durable outboxes retain useful history after a Node restart, but
+	// cannot revive a process already marked lost or closed by the controller.
+	live := !terminal(current.Status) && record.InstanceID == st.Machines[executionMachineID(record)].Machine.InstanceID
+	if worker := st.Machines[executionMachineID(record)]; live && worker.HiddenClusterID != "" {
+		worker.LastActiveAt = s.now().UTC()
+	}
+	switch incoming.Type {
+	case "worktree_ready":
+		var data struct {
+			Cwd    string `json:"cwd"`
+			Branch string `json:"branch"`
+		}
+		if err := decodeMap(incoming.Data, &data); err != nil {
+			return invalid("worktree_ready requires cwd and branch.")
+		}
+		if !current.Worktree || data.Branch != "aib/"+current.ID || !validWorktreeCwd(st, record, data.Cwd) {
+			return invalid("worktree_ready directory or branch is outside this session worktree scope.")
+		}
+		if !record.WorktreeCleaned {
+			current.Cwd, current.WorktreeBranch = data.Cwd, data.Branch
+			record.PendingUncommittedPatch = ""
+		}
+	case "status":
+		var data struct {
+			Status     string `json:"status"`
+			Hibernated bool   `json:"hibernated,omitempty"`
+		}
+		if err := decodeMap(incoming.Data, &data); err != nil || !validStatus(data.Status) {
+			return invalid("status events require a valid data.status.")
+		}
+		if record.PendingPoolSwitch != nil && (data.Status == "closed" || data.Status == "interrupted" || data.Status == "error" || data.Status == "idle") {
+			break
+		}
+		// A queued close remains authoritative over older active-state reports.
+		// Keep their history, but require explicit terminal confirmation.
+		if live && (current.Status != "closing" || terminal(data.Status)) {
+			if terminal(data.Status) {
+				if err := s.denyDevicePermissions(st, record); err != nil {
+					return err
+				}
+			}
+			effectiveStatus := current.Status
+			if hasPendingDevicePermission(record) && record.UnderlyingStatus != "" {
+				effectiveStatus = record.UnderlyingStatus
+			}
+			pendingMessage := false
+			if data.Status == "idle" && effectiveStatus == "running" && !record.TurnStarted && st.Machines[executionMachineID(record)].Machine.AIBRuntime {
+				for _, c := range st.Commands {
+					if c.Command.SessionID == current.ID && c.Command.Type == "message" && !c.Retired && c.Result == nil {
+						pendingMessage = true
+						break
+					}
+				}
+			}
+			if hasPendingDevicePermission(record) {
+				if !pendingMessage {
+					record.UnderlyingStatus = data.Status
+				}
+				current.Status = "waiting_permission"
+			} else if !pendingMessage {
+				if data.Status == "running" && hasPendingNativePermission(record) {
+					current.Status = "waiting_permission"
+				} else {
+					current.Status = data.Status
+				}
+			}
+			if data.Status == "running" {
+				record.TurnStarted = true
+			}
+			if data.Status == "idle" && !pendingMessage {
+				record.TurnStarted = false
+			}
+			record.Hibernated = data.Status == "idle" && data.Hibernated
+			if data.Status == "closed" {
+				record.TempDeviceGrants = nil
+			}
+		}
+	case "native_session":
+		var data struct {
+			ID string `json:"nativeSessionId"`
+		}
+		if err := decodeMap(incoming.Data, &data); err != nil || !label(data.ID, maxNativeSessionIDChars) {
+			return invalid("native_session events require a bounded nativeSessionId.")
+		}
+		if current.NativeSessionID != "" && current.NativeSessionID != data.ID && !record.AllowNativeIDReset {
+			return conflict("A session cannot change its native conversation identity.")
+		}
+		if !record.WorktreeCleaned {
+			current.NativeSessionID = data.ID
+			record.AllowNativeIDReset = false
+			record.NeedsArchiveRestore = false
+		}
+	case "capabilities":
+		var caps Capabilities
+		if err := decodeMap(incoming.Data, &caps); err != nil {
+			return invalid("capabilities events require the five documented boolean capabilities.")
+		}
+		if live {
+			current.Capabilities = caps
+			if record.WorktreeCleaned {
+				current.Capabilities.Resume = false
+			}
+		}
+	case "permission_request":
+		var data struct {
+			RequestID string         `json:"requestId"`
+			Title     string         `json:"title"`
+			Details   map[string]any `json:"details,omitempty"`
+			Options   []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Kind string `json:"kind,omitempty"`
+			} `json:"options"`
+		}
+		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) || !label(data.Title, 2048) || len(data.Options) == 0 || len(data.Options) > 32 {
+			return invalid("permission_request needs a safe requestId, title and 1..32 options.")
+		}
+		seen := map[string]bool{}
+		options := make([]string, 0, len(data.Options))
+		for _, option := range data.Options {
+			if !safeID(option.ID) || !label(option.Name, 256) || !bounded(option.Kind, 128) || seen[option.ID] {
+				return invalid("Permission options must have unique safe ids and bounded names.")
+			}
+			seen[option.ID] = true
+			options = append(options, option.ID)
+		}
+		if live && current.Status != "closing" {
+			if _, exists := record.PendingPermissions[data.RequestID]; exists {
+				return conflict("A permission request identity cannot be reused.")
+			}
+			record.PendingPermissions[data.RequestID] = options
+			current.Status = "waiting_permission"
+		}
+	case "permission_resolved":
+		var data struct {
+			RequestID string `json:"requestId"`
+		}
+		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) {
+			return invalid("permission_resolved needs a safe requestId.")
+		}
+		if live {
+			delete(record.PendingPermissions, data.RequestID)
+		}
+	case "error":
+		if live && record.PendingPoolSwitch == nil {
+			current.Error = incoming.Text
+		}
+	case "assistant_delta", "assistant_message", "tool_call", "tool_result":
+		if live {
+			record.TurnHadProgress = true
+		}
+	case "user_message", "notice":
+	default:
+		return invalid("Unknown event type; use a documented v1 event type.")
+	}
+	current.UpdatedAt = s.now().UTC()
+	return nil
+}
+
+func hasPendingNativePermission(record *sessionRecord) bool {
+	for id, opts := range record.PendingPermissions {
+		if !strings.HasPrefix(id, "devperm_") && len(opts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) systemEvent(record *sessionRecord, kind, text string, data map[string]any) error {
+	id, err := newID("controller_")
+	if err != nil {
+		return err
+	}
+	incoming := IncomingEvent{EventID: id, Type: kind, Text: text, Data: data, CreatedAt: s.now().UTC().Format(time.RFC3339Nano)}
+	encoded, err := json.Marshal(incoming)
+	if err != nil {
+		return err
+	}
+	record.Events = append(record.Events, Event{IncomingEvent: incoming, Sequence: int64(len(record.Events) + 1), SessionID: record.Session.ID})
+	record.EventHashes[id] = digest(encoded)
+	return nil
+}

@@ -1,0 +1,240 @@
+// Package agentplatform owns the machines, direct sessions and durable command queue.
+package agentplatform
+
+import "time"
+
+type Capabilities struct {
+	Prompt      bool `json:"prompt"`
+	Interrupt   bool `json:"interrupt"`
+	Permissions bool `json:"permissions"`
+	Resume      bool `json:"resume"`
+	Steer       bool `json:"steer"`
+	Inspect     bool `json:"inspect,omitempty"`
+}
+
+type Harness struct {
+	ID           string       `json:"id"`
+	Name         string       `json:"name"`
+	Protocol     string       `json:"protocol"`
+	Available    bool         `json:"available"`
+	Reason       string       `json:"reason,omitempty"`
+	Capabilities Capabilities `json:"capabilities"`
+}
+
+type Machine struct {
+	Kind            string                `json:"kind,omitempty"`
+	ClusterConfig   *ClusterMachineConfig `json:"clusterConfig,omitempty"`
+	ClusterStatus   *ClusterMachineStatus `json:"clusterStatus,omitempty"`
+	K8sNodeConfig   *K8sNodeConfig        `json:"k8sNodeConfig,omitempty"`
+	K8sNodeStatus   *K8sNodeStatus        `json:"k8sNodeStatus,omitempty"`
+	WorkspaceProbe  bool                  `json:"workspaceProbe,omitempty"`
+	ScriptExecution bool                  `json:"scriptExecution,omitempty"`
+	AIBRuntime      bool                  `json:"aibRuntime,omitempty"`
+	CloudSkills     bool                  `json:"cloudSkills,omitempty"`
+	ControllerURL   string                `json:"controllerUrl,omitempty"`
+	RemoteRelay     *RemoteRelayStatus    `json:"remoteRelay,omitempty"`
+	NodeStorage     bool                  `json:"nodeStorage,omitempty"`
+	Storage         *NodeStorageReport    `json:"storage,omitempty"`
+	StorageRelay    *StorageRelayStatus   `json:"storageRelay,omitempty"`
+	MachineSettings bool                  `json:"machineSettings,omitempty"`
+	SettingsVersion int64                 `json:"settingsVersion,omitempty"`
+	Resources       *MachineResources     `json:"resources,omitempty"`
+	OwnerID         string                `json:"ownerId,omitempty"`
+	ID              string                `json:"id"`
+	Name            string                `json:"name"`
+	Description     string                `json:"description,omitempty"`
+	MetadataVersion int64                 `json:"metadataVersion,omitempty"`
+	OS              string                `json:"os"`
+	Arch            string                `json:"arch"`
+	Version         string                `json:"version"`
+	InstanceID      string                `json:"instanceId"`
+	Capacity        int                   `json:"capacity"`
+	Roots           []string              `json:"roots"`
+	Harnesses       []Harness             `json:"harnesses"`
+	LastSeen        time.Time             `json:"lastSeen"`
+	Online          bool                  `json:"online"`
+	Revoked         bool                  `json:"revoked"`
+	ResourceSync    bool                  `json:"resourceSync,omitempty"`
+	AccountSync     bool                  `json:"accountSync,omitempty"`
+	SessionConfig   bool                  `json:"sessionConfig,omitempty"`
+}
+
+type Session struct {
+	PlatformArchived     bool              `json:"platformArchived,omitempty"`
+	ArchiveUpdatedAt     *time.Time        `json:"archiveUpdatedAt,omitempty"`
+	AutoApprove          bool              `json:"autoApprove,omitempty"`
+	Worktree             bool              `json:"worktree,omitempty"`
+	WorktreeBranch       string            `json:"worktreeBranch,omitempty"`
+	ParentSessionID      string            `json:"parentSessionId,omitempty"`
+	DelegationDepth      int               `json:"delegationDepth,omitempty"`
+	RoutedCrossMachine   bool              `json:"routedCrossMachine,omitempty"`
+	HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
+	Role                 string            `json:"role,omitempty"`
+	QueuedInboxCount     int               `json:"queuedInboxCount,omitempty"`
+	CircuitBroken        bool              `json:"circuitBroken,omitempty"`
+	OwnerID              string            `json:"ownerId,omitempty"`
+	ProjectID            string            `json:"projectId,omitempty"`
+	ModelID              string            `json:"modelId,omitempty"`
+	ConfigOptions        map[string]string `json:"configOptions,omitempty"`
+	ConfigState          string            `json:"configState,omitempty"`
+	ID                   string            `json:"id"`
+	MachineID            string            `json:"machineId"`
+	HarnessID            string            `json:"harnessId"`
+	Cwd                  string            `json:"cwd"`
+	Title                string            `json:"title"`
+	Status               string            `json:"status"`
+	NativeSessionID      string            `json:"nativeSessionId,omitempty"`
+	Capabilities         Capabilities      `json:"capabilities"`
+	CreatedAt            time.Time         `json:"createdAt"`
+	UpdatedAt            time.Time         `json:"updatedAt"`
+	ArchivedAt           *time.Time        `json:"archivedAt,omitempty"`
+	Error                string            `json:"error,omitempty"`
+}
+
+type Command struct {
+	ID        string         `json:"id"`
+	MachineID string         `json:"machineId"`
+	SessionID string         `json:"sessionId"`
+	Type      string         `json:"type"`
+	Payload   map[string]any `json:"payload"`
+	CreatedAt time.Time      `json:"createdAt"`
+}
+
+type IncomingEvent struct {
+	EventID   string         `json:"eventId"`
+	Type      string         `json:"type"`
+	Text      string         `json:"text,omitempty"`
+	Data      map[string]any `json:"data,omitempty"`
+	CreatedAt string         `json:"createdAt,omitempty"`
+}
+
+type Event struct {
+	IncomingEvent
+	Sequence  int64  `json:"sequence"`
+	SessionID string `json:"sessionId"`
+}
+
+type machineRecord struct {
+	K8sNodeTokenCipher     []byte                             `json:"k8sNodeTokenCipher,omitempty"`
+	K8sNodeEnrollmentHash  string                             `json:"k8sNodeEnrollmentHash,omitempty"`
+	K8sNodeNeedsReconcile  bool                               `json:"k8sNodeNeedsReconcile,omitempty"`
+	K8sNodeDeleteStorage   bool                               `json:"k8sNodeDeleteStorage,omitempty"`
+	K8sNodeWorkloadDeleted bool                               `json:"k8sNodeWorkloadDeleted,omitempty"`
+	PodDeleted             bool                               `json:"podDeleted,omitempty"`
+	WorkerCreatedAt        time.Time                          `json:"workerCreatedAt,omitempty"`
+	HiddenClusterID        string                             `json:"hiddenClusterId,omitempty"`
+	WorkerID               string                             `json:"workerId,omitempty"`
+	PodName                string                             `json:"podName,omitempty"`
+	Draining               bool                               `json:"draining,omitempty"`
+	LastActiveAt           time.Time                          `json:"lastActiveAt,omitempty"`
+	ClusterProvisioning    map[string]*clusterWorkerProvision `json:"clusterProvisioning,omitempty"`
+	ClusterCatalog         map[string]*InspectResult          `json:"clusterCatalog,omitempty"`
+	Machine                Machine                            `json:"machine"`
+	TokenHash              string                             `json:"tokenHash"`
+}
+
+type sessionRecord struct {
+	LastWorkerMachineID       string                   `json:"lastWorkerMachineId,omitempty"`
+	WorkerMachineID           string                   `json:"workerMachineId,omitempty"`
+	ClusterRestoreContext     string                   `json:"clusterRestoreContext,omitempty"`
+	WaitingClusterWorker      bool                     `json:"waitingClusterWorker,omitempty"`
+	NeedsArchiveRestore       bool                     `json:"needsArchiveRestore,omitempty"`
+	AllowNativeIDReset        bool                     `json:"allowNativeIdReset,omitempty"`
+	PendingClusterMessage     map[string]any           `json:"pendingClusterMessage,omitempty"`
+	PendingClusterResumeID    string                   `json:"pendingClusterResumeId,omitempty"`
+	ClusterReclaimCommandID   string                   `json:"clusterReclaimCommandId,omitempty"`
+	TurnHadProgress           bool                     `json:"turnHadProgress,omitempty"`
+	LastTurnPrompt            *pendingSessionPrompt    `json:"lastTurnPrompt,omitempty"`
+	PendingPoolSwitch         *pendingPoolSwitch       `json:"pendingPoolSwitch,omitempty"`
+	FailoverAttemptsInTurn    int                      `json:"failoverAttemptsInTurn,omitempty"`
+	FailoverHadProgressInTurn bool                     `json:"failoverHadProgressInTurn,omitempty"`
+	TurnTriedAccounts         []string                 `json:"turnTriedAccounts,omitempty"`
+	EverAutoApproved          bool                     `json:"everAutoApproved,omitempty"`
+	UnderlyingStatus          string                   `json:"underlyingStatus,omitempty"`
+	WorktreeCleaned           bool                     `json:"worktreeCleaned,omitempty"`
+	WorktreeSourceCwd         string                   `json:"worktreeSourceCwd,omitempty"`
+	PendingUncommittedPatch   string                   `json:"pendingUncommittedPatch,omitempty"`
+	Watches                   []SessionWatch           `json:"watches,omitempty"`
+	HandoffPending            bool                     `json:"handoffPending,omitempty"`
+	InboxError                string                   `json:"inboxError,omitempty"`
+	Inbox                     []InboxEnvelope          `json:"inbox,omitempty"`
+	AutomationScopes          *[]string                `json:"automationScopes,omitempty"`
+	AutoRootEventID           string                   `json:"autoRootEventId,omitempty"`
+	AutoHopCount              int                      `json:"autoHopCount,omitempty"`
+	CircuitBroken             bool                     `json:"circuitBroken,omitempty"`
+	TurnStarted               bool                     `json:"turnStarted,omitempty"`
+	RuntimeTokenHash          string                   `json:"runtimeTokenHash,omitempty"`
+	TempDeviceGrants          map[string]string        `json:"tempDeviceGrants,omitempty"`
+	IngestReceipts            map[string]ingestReceipt `json:"ingestReceipts,omitempty"`
+	Session                   Session                  `json:"session"`
+	Hibernated                bool                     `json:"hibernated,omitempty"`
+	InstanceID                string                   `json:"instanceId"`
+	PendingPermissions        map[string][]string      `json:"pendingPermissions"`
+	Events                    []Event                  `json:"events"`
+	EventHashes               map[string]string        `json:"eventHashes"`
+}
+
+type commandResult struct {
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+	DataHash string `json:"dataHash,omitempty"`
+}
+
+type commandRecord struct {
+	GitCredentialCipher []byte         `json:"gitCredentialCipher,omitempty"`
+	RuntimeTokenCipher  []byte         `json:"runtimeTokenCipher,omitempty"`
+	ReceiptOnly         bool           `json:"receiptOnly,omitempty"`
+	Command             Command        `json:"command"`
+	InstanceID          string         `json:"instanceId"`
+	Retired             bool           `json:"retired,omitempty"`
+	Result              *commandResult `json:"result,omitempty"`
+}
+
+type enrollment struct {
+	TargetMachineID  string    `json:"targetMachineId,omitempty"`
+	ClusterMachineID string    `json:"clusterMachineId,omitempty"`
+	WorkerID         string    `json:"workerId,omitempty"`
+	OwnerID          string    `json:"ownerId,omitempty"`
+	Name             string    `json:"name"`
+	Hash             string    `json:"hash"`
+	ExpiresAt        time.Time `json:"expiresAt"`
+	Used             bool      `json:"used"`
+}
+
+type replay struct {
+	OwnerID     string `json:"ownerId,omitempty"`
+	RequestHash string `json:"requestHash"`
+	Status      int    `json:"status"`
+	Response    []byte `json:"response"`
+}
+
+type state struct {
+	SessionShares     map[string]*sessionShareRecord      `json:"sessionShares"`
+	AccountBindings   map[string]*MachineAccountBinding   `json:"accountBindings,omitempty"`
+	AccountSync       map[string]*accountSyncRecord       `json:"accountSync,omitempty"`
+	Remote            *remoteState                        `json:"remote,omitempty"`
+	ConfigurationSync map[string]*configurationSyncRecord `json:"configurationSync,omitempty"`
+	MachineSettings   map[string]*machineSettingsRecord   `json:"machineSettings,omitempty"`
+	BootstrapUserID   string                              `json:"bootstrapUserId,omitempty"`
+	Users             map[string]*userRecord              `json:"users"`
+	AccountSessions   map[string]accountSession           `json:"accountSessions"`
+	Projects          map[string]*projectRecord           `json:"projects"`
+	Locations         map[string]*ProjectLocation         `json:"locations"`
+	Invitations       map[string]*invitationRecord        `json:"invitations"`
+	Operations        map[string]*operationRecord         `json:"operations"`
+	ResourceSync      map[string]*resourceSyncRecord      `json:"resourceSync,omitempty"`
+	Version           int                                 `json:"version"`
+	Machines          map[string]*machineRecord           `json:"machines"`
+	Sessions          map[string]*sessionRecord           `json:"sessions"`
+	Commands          []*commandRecord                    `json:"commands"`
+	Enrollments       map[string]*enrollment              `json:"enrollments"`
+	Replays           map[string]replay                   `json:"replays"`
+}
+
+func emptyState() state {
+	return state{Version: 3, SessionShares: map[string]*sessionShareRecord{}, Machines: map[string]*machineRecord{}, Sessions: map[string]*sessionRecord{}, Commands: []*commandRecord{}, Enrollments: map[string]*enrollment{}, Replays: map[string]replay{}, Users: map[string]*userRecord{}, AccountSessions: map[string]accountSession{}, Projects: map[string]*projectRecord{}, Locations: map[string]*ProjectLocation{}, Invitations: map[string]*invitationRecord{}, Operations: map[string]*operationRecord{}}
+}
+
+func terminal(status string) bool {
+	return status == "closed" || status == "error" || status == "interrupted"
+}
