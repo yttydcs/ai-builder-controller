@@ -556,7 +556,7 @@ func TestAccountSyncAuthorizationExpiryAndNodeRestart(t *testing.T) {
 	status, result = owner.request("POST", "/api/v1/account-sync/push", map[string]any{"accountId": metadata, "expectedAccountVersion": 1, "targets": []accountPushTarget{{MachineID: machine, HarnessID: "codex"}}})
 	expect(t, status, 409, result)
 	push := accountOperationID(accountPush(t, owner, id, 1, []accountPushTarget{{MachineID: machine, HarnessID: "codex"}}, nil), 0)
-	f.clock = f.clock.Add(11 * time.Minute)
+	f.advance(11 * time.Minute)
 	status, result = f.request("GET", "/api/v1/machines/"+machine+"/account-sync/"+push+"/payload", node, "", nil)
 	expect(t, status, 409, result)
 	status, result = owner.request("GET", "/api/v1/account-sync/operations/"+push, nil)

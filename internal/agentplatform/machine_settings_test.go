@@ -108,7 +108,7 @@ func TestMachineSettingsExpiryInvalidOldNodeAndAckBoundaries(t *testing.T) {
 	id := response["operation"].(map[string]any)["id"].(string)
 	status, response = f.request("POST", "/api/v1/machines/"+machine+"/commands/"+id+"/result", node, "", map[string]any{"ok": true, "settingsResult": MachineSettingsResult{Capacity: 9, SettingsVersion: 1}})
 	expect(t, status, 400, response)
-	f.clock = f.clock.Add(61 * time.Second)
+	f.advance(61 * time.Second)
 	status, response = owner.request("GET", "/api/v1/machine-settings/operations/"+id, nil)
 	expect(t, status, 200, response)
 	if response["operation"].(map[string]any)["status"] != "expired" {
@@ -160,7 +160,7 @@ func TestMachineSettingsExpiredOutcomeReconcilesAndNoop(t *testing.T) {
 	status, response := owner.request("POST", path, map[string]any{"capacity": 2, "expectedVersion": 0, "expectedInstanceId": "instance-1"})
 	expect(t, status, 202, response)
 	oldID := response["operation"].(map[string]any)["id"].(string)
-	f.clock = f.clock.Add(61 * time.Second)
+	f.advance(61 * time.Second)
 	status, response = owner.request("GET", "/api/v1/machine-settings/operations/"+oldID, nil)
 	expect(t, status, 200, response)
 	if response["operation"].(map[string]any)["status"] != "expired" {

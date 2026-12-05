@@ -147,7 +147,7 @@ func TestMachineMetadataHeartbeatRestartAndOfflineEditing(t *testing.T) {
 	path := "/api/v1/machines/" + machineID + "/metadata"
 	status, response := owner.request("POST", path, map[string]any{"description": "Retain through heartbeat", "expectedVersion": 0})
 	expect(t, status, 200, response)
-	f.clock = f.clock.Add(5 * time.Second)
+	f.advance(5 * time.Second)
 	status, response = f.request("POST", "/api/v1/machines/"+machineID+"/heartbeat", node, "", report)
 	expect(t, status, 200, response)
 	for field, value := range map[string]any{"description": "Node must not override", "metadataVersion": 50} {
@@ -164,7 +164,7 @@ func TestMachineMetadataHeartbeatRestartAndOfflineEditing(t *testing.T) {
 	if stored.Description != "Retain through heartbeat" || stored.MetadataVersion != 1 || stored.Capacity != 3 || stored.InstanceID != "instance-2" {
 		t.Fatal("changed/full heartbeat or restart lost owner metadata")
 	}
-	f.clock = f.clock.Add(time.Minute)
+	f.advance(time.Minute)
 	status, response = owner.request("POST", path, map[string]any{"description": "Offline description", "expectedVersion": 1})
 	expect(t, status, 200, response)
 	if metadataMachine(t, response)["online"] != false || !f.server.store.state.Machines[machineID].Machine.LastSeen.Equal(stored.LastSeen) {

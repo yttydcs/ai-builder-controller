@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -17,11 +18,30 @@ import (
 const ownerToken = "test-owner-credential-at-least-32-characters"
 
 type fixture struct {
-	t      *testing.T
-	server *Server
-	path   string
-	clock  time.Time
-	seq    int
+	t       *testing.T
+	server  *Server
+	path    string
+	clockMu sync.RWMutex
+	clock   time.Time
+	seq     int
+}
+
+func (f *fixture) now() time.Time {
+	f.clockMu.RLock()
+	defer f.clockMu.RUnlock()
+	return f.clock
+}
+
+func (f *fixture) setClock(t time.Time) {
+	f.clockMu.Lock()
+	f.clock = t
+	f.clockMu.Unlock()
+}
+
+func (f *fixture) advance(d time.Duration) {
+	f.clockMu.Lock()
+	f.advance(d)
+	f.clockMu.Unlock()
 }
 
 func setup(t *testing.T) *fixture {
@@ -44,7 +64,7 @@ func (f *fixture) restart() {
 			f.t.Fatal(err)
 		}
 	}
-	server, err := NewServer(Config{StateFile: f.path, AdminToken: ownerToken, AllowedOrigins: []string{"http://localhost:5173"}, Now: func() time.Time { return f.clock }})
+	server, err := NewServer(Config{StateFile: f.path, AdminToken: ownerToken, AllowedOrigins: []string{"http://localhost:5173"}, Now: f.now})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -150,7 +170,7 @@ func TestEnrollmentOwnershipRevocationAndOffline(t *testing.T) {
 	expect(t, status, 403, value)
 	status, value = f.request("GET", "/api/v1/sessions", at, "", nil)
 	expect(t, status, 401, value)
-	f.clock = f.clock.Add(31 * time.Second)
+	f.advance(31 * time.Second)
 	status, value = f.request("POST", "/api/v1/sessions", ownerToken, f.key(), map[string]any{"machineId": b, "harnessId": "codex", "cwd": "/work", "title": "offline"})
 	expect(t, status, 409, value)
 	status, value = f.request("POST", "/api/v1/machines/"+a+"/revoke", ownerToken, f.key(), map[string]any{})
@@ -346,7 +366,7 @@ func TestCorruptForeignStateAndHeartbeatWriteAvoidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.clock = f.clock.Add(10 * time.Second)
+	f.advance(10 * time.Second)
 	status, value := f.request("POST", "/api/v1/machines/"+machine+"/heartbeat", node, "", heartbeat)
 	expect(t, status, 200, value)
 	after, _ := os.ReadFile(f.path)
@@ -381,7 +401,7 @@ func TestExpiredEnrollmentAndTerminalSessionCannotRevive(t *testing.T) {
 	f := setup(t)
 	status, issue := f.request("POST", "/api/v1/enrollment-tokens", ownerToken, f.key(), map[string]any{"name": "expired", "expiresInSeconds": 1})
 	expect(t, status, 201, issue)
-	f.clock = f.clock.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	body := f.report("linux", "expiry-instance", 1)
 	delete(body, "activeSessionIds")
 	body["name"] = "expired"

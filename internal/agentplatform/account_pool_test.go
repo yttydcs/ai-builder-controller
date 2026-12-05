@@ -474,7 +474,7 @@ func TestAccountPoolSyncFailureExhaustionAndUnbind(t *testing.T) {
 	bindPool(t, owner, machine, pool)
 	session = poolOpenSession(t, owner, machine)
 	previous := f.server.store.state.Sessions[session].PendingPoolSwitch.AccountSyncOpID
-	f.clock = f.clock.Add(11 * time.Minute)
+	f.advance(11 * time.Minute)
 	status, value = f.request("POST", "/api/v1/machines/"+machine+"/heartbeat", node, "", report)
 	expect(t, status, 200, value)
 	p := f.server.store.state.Sessions[session].PendingPoolSwitch

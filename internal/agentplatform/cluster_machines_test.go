@@ -626,7 +626,7 @@ func TestClusterAndAccountPoolCrossMachineDelegation(t *testing.T) {
 	f.f.event(hostID, hostToken, parentID, f.f.key(), "status", map[string]any{"status": "idle"})
 
 	// Advance clock > heartbeatTTL while refreshing only hostID heartbeat; cluster has 0 workers but active relay!
-	f.f.clock = f.f.clock.Add(2 * time.Minute)
+	f.f.advance(2 * time.Minute)
 	enableM1(f.f, hostID, hostToken, hostReport)
 	relayMachine := s.store.state.Machines[f.machine].Machine
 	f.f.request("POST", "/api/v1/machines/"+f.machine+"/heartbeat", f.token, "", map[string]any{

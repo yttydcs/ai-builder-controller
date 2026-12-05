@@ -85,7 +85,7 @@ func TestNASReviewAutomationPATScopes(t *testing.T) {
 	}
 	cron := newScriptFixture(t, owner, map[string]any{"projectId": project, "cronEnabled": true, "cronExpr": "*/5 * * * *"})
 	call("POST", "/api/v1/scripts/"+cron, scripts, map[string]string{"code": "print('updated by scripts PAT')"}, 200)
-	f.clock = f.clock.Add(6 * time.Minute)
+	f.advance(6 * time.Minute)
 	advanceScriptFixture(t, f)
 	if err := db.QueryRow(ctx, "SELECT allowed_scopes FROM aib_script_runs WHERE script_id=$1 AND triggered_by_kind='cron'", cron).Scan(&scopes); err != nil ||
 		!allowsModule(scopes, "scripts") || allowsModule(scopes, "memory") {

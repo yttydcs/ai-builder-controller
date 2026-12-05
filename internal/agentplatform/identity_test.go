@@ -199,7 +199,7 @@ func TestAccountCookieCsrfExpiryAndGenericLogin(t *testing.T) {
 	expect(t, status, 401, value)
 	owner.cookie = cookies[0]
 	owner.csrf = valueString(value, "csrfToken")
-	f.clock = f.clock.Add(13 * time.Hour)
+	f.advance(13 * time.Hour)
 	status, value = owner.request("GET", "/api/v1/auth/me", nil)
 	expect(t, status, 401, value)
 }
@@ -238,7 +238,7 @@ func TestInvitationSingleUseExpiryRevocationAndActorReplay(t *testing.T) {
 	status, value = owner.request("POST", "/api/v1/projects/"+project+"/invitations", map[string]any{"role": "viewer", "expiresInSeconds": 1})
 	expect(t, status, 201, value)
 	expired := value["inviteToken"].(string)
-	f.clock = f.clock.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	status, value, _ = accountRequest(f, "POST", "/api/v1/invitations/preview", map[string]any{"inviteToken": expired}, nil, "", "", "", "http://localhost:5173")
 	expect(t, status, 400, value)
 	status, value = owner.request("POST", "/api/v1/projects/"+project+"/invitations", map[string]any{"role": "viewer"})
@@ -459,7 +459,7 @@ func TestHttpsCookiePrefixAndInspectionExpiryRejectIncompleteReports(t *testing.
 	outside := map[string]any{"ok": true, "data": map[string]any{"kind": "native_sessions", "capabilities": InspectCapabilities{NativeSessions: true}, "nativeSessions": []NativeSession{{ID: "outside", Cwd: "/work/other", Title: "Must not leak"}}}}
 	status, value = f.request("POST", "/api/v1/machines/"+machine+"/commands/"+id+"/result", node, "", outside)
 	expect(t, status, 400, value)
-	f.clock = f.clock.Add(61 * time.Second)
+	f.advance(61 * time.Second)
 	status, value = owner.request("GET", "/api/v1/operations/"+id, nil)
 	expect(t, status, 200, value)
 	if value["status"] != "expired" {

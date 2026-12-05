@@ -307,7 +307,7 @@ func TestCollaborationPublicSharesAndPresence(t *testing.T) {
 		t.Fatal("an empty snapshot exposed future events")
 	}
 	snapshotBody["viewToken"] = open["viewToken"]
-	f.clock = f.clock.Add(5 * time.Second)
+	f.advance(5 * time.Second)
 	shareRequest(f, nil, "POST", "/api/v1/public-shares/poll", snapshotBody, "", 410)
 
 	live := owner.createShare(id, map[string]any{"scope": "public", "contentMode": "live", "permission": "write", "permanent": true, "maxViews": 2})
@@ -399,7 +399,7 @@ func TestCollaborationPublicSharesAndPresence(t *testing.T) {
 	if len(leaving["viewers"].([]any)) != 2 {
 		t.Fatal(leaving)
 	}
-	f.clock = f.clock.Add(presenceTTL)
+	f.advance(presenceTTL)
 	if viewers := presence("owner-second", false); len(viewers) != 1 {
 		t.Fatal("expired viewers remained visible", viewers)
 	}

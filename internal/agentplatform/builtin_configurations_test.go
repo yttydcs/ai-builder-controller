@@ -60,7 +60,7 @@ func TestConfigurationsDefaultEmptyAndExplicitTemplates(t *testing.T) {
 			if err := f.server.Close(); err != nil {
 				t.Fatal(err)
 			}
-			server, err := NewServer(Config{StateFile: f.path, AdminToken: ownerToken, PublicOrigin: tc.publicOrigin, AllowedOrigins: []string{"http://localhost:5173"}, Now: func() time.Time { return f.clock }})
+			server, err := NewServer(Config{StateFile: f.path, AdminToken: ownerToken, PublicOrigin: tc.publicOrigin, AllowedOrigins: []string{"http://localhost:5173"}, Now: f.now})
 			if err != nil {
 				t.Fatal(err)
 			}

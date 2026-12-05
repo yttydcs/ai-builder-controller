@@ -12,7 +12,7 @@ func TestSessionArchiveLifecycle(t *testing.T) {
 	id, _ := f.open(machine, "/work")
 	f.event(machine, node, id, "native", "native_session", map[string]any{"nativeSessionId": "history"})
 	f.event(machine, node, id, "ready", "status", map[string]any{"status": "idle"})
-	f.clock = f.clock.Add(time.Second)
+	f.advance(time.Second)
 	path := "/api/v1/sessions/" + id
 	status, archived := f.request("POST", path+"/archive", ownerToken, f.key(), map[string]any{})
 	expect(t, status, 200, archived)
@@ -25,7 +25,7 @@ func TestSessionArchiveLifecycle(t *testing.T) {
 	if reclaim.Type != "reclaim" || reclaim.SessionID != id || len(reclaim.Payload) != 0 {
 		t.Fatal(reclaim)
 	}
-	f.clock = f.clock.Add(time.Second)
+	f.advance(time.Second)
 	status, again := f.request("POST", path+"/archive", ownerToken, f.key(), map[string]any{})
 	expect(t, status, 200, again)
 	if !reflect.DeepEqual(archived, again) || len(f.server.store.state.Commands) != len(commands) {
@@ -58,7 +58,7 @@ func TestSessionArchiveBusyAndAbsentProcesses(t *testing.T) {
 			switch state {
 			case "offline":
 				record.Session.Status = "idle"
-				f.clock = f.clock.Add(31 * time.Second)
+				f.advance(31 * time.Second)
 			case "old-instance":
 				record.Session.Status, record.InstanceID = "idle", "previous"
 			case "hibernated":
@@ -218,7 +218,7 @@ func TestMessageAutoResumeRequirements(t *testing.T) {
 			case "no-resume":
 				m.Machine.Harnesses[0].Capabilities.Resume = false
 			case "offline":
-				f.clock = f.clock.Add(31 * time.Second)
+				f.advance(31 * time.Second)
 			case "revoked":
 				m.Machine.Revoked = true
 			case "unavailable":

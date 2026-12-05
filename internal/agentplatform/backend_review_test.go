@@ -177,7 +177,7 @@ func TestReviewClusterProvisionFailureBudgetAndTimeout(t *testing.T) {
 				if err := reviewReconcileReply(t, f, cluster, "", "Pending"); err != nil {
 					t.Fatal(err)
 				}
-				f.f.clock = f.f.clock.Add(91 * time.Second)
+				f.f.advance(91 * time.Second)
 				if err := f.f.server.reconcileCluster(context.Background(), cluster); err == nil {
 					t.Fatal("offline cleanup should report relay failure")
 				}
@@ -360,7 +360,7 @@ func TestReviewProvisionTimeoutAlsoBoundsUnresponsiveRelay(t *testing.T) {
 	for _, p := range s.store.state.Machines[cluster].ClusterProvisioning {
 		p.CreatedAt = f.f.clock.Add(-89800 * time.Millisecond)
 	}
-	s.now = func() time.Time { return f.f.clock.Add(time.Since(start)) }
+	s.now = func() time.Time { return f.f.now().Add(time.Since(start)) }
 	s.store.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

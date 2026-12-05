@@ -16,12 +16,16 @@ import (
 
 func scriptFixture(t *testing.T, f *fixture) *pgxpool.Pool {
 	t.Helper()
-	local := os.Getenv("LOCALAPPDATA")
-	if local == "" {
-		t.Skip("Private NAS PostgreSQL fixture is unavailable")
+	cfgPath := os.Getenv("AIB_TABLE_TEST_CONFIG")
+	if cfgPath == "" {
+		local := os.Getenv("LOCALAPPDATA")
+		if local == "" {
+			t.Skip("Private NAS PostgreSQL fixture is unavailable")
+		}
+		cfgPath = filepath.Join(local, "AIBuilder", "local", "data-plane-env.json")
 	}
-	raw, err := os.ReadFile(filepath.Join(local, "AIBuilder", "local", "data-plane-env.json"))
-	if errors.Is(err, os.ErrNotExist) {
+	raw, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) && os.Getenv("AIB_TABLE_TEST_CONFIG") == "" {
 		t.Skip("Private NAS PostgreSQL fixture is unavailable")
 	}
 	if err != nil {
@@ -237,7 +241,7 @@ func TestNASScriptCronRestartAndMemberRemoval(t *testing.T) {
 	advanceScriptFixture(t, f)
 	id := newScriptFixture(t, editor, map[string]any{"projectId": project, "cronExpr": "*/5 * * * *", "cronTz": "Asia/Shanghai", "cronEnabled": true})
 	base := "/api/v1/scripts/" + id
-	f.clock = f.clock.Add(3 * time.Hour)
+	f.advance(3 * time.Hour)
 	f.restart()
 	f.server.scripts = &scriptStore{pg: pg, wake: make(chan struct{}, 1), active: map[string]int{}, waiting: map[string]int{}}
 	advanceScriptFixture(t, f)

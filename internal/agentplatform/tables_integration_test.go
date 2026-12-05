@@ -55,7 +55,7 @@ func nasTables(t *testing.T) (*fixture, *tableStore, *accountClient, tableActor)
 		t.Fatal("invalid private NAS data-plane fixture")
 	}
 	f := setup(t)
-	f.clock = time.Now().UTC()
+	f.setClock(time.Now().UTC())
 	d, err := openTableStore(Config{PostgresDSN: values.DSN, ElasticsearchURL: values.URL, ElasticsearchUser: values.User, ElasticsearchPassword: values.Password, Now: f.server.now})
 	if err != nil {
 		t.Fatal(err)
@@ -571,7 +571,7 @@ func TestNASTablesRelationsAndSharing(t *testing.T) {
 	if len(presence["viewers"].([]any)) != 2 {
 		t.Fatal(presence)
 	}
-	f.clock = f.clock.Add(26 * time.Second)
+	f.advance(26 * time.Second)
 	presence = call(livePath, "presence", map[string]any{"visitorId": "visitor_a", "viewToken": liveView, "focusRowId": newID}, 200)
 	if len(presence["viewers"].([]any)) != 1 {
 		t.Fatal(presence)
@@ -582,7 +582,7 @@ func TestNASTablesRelationsAndSharing(t *testing.T) {
 	}, 201)["share"].(map[string]any)
 	expiringPath := "/api/v1/public-table-shares/" + expiring["shareToken"].(string)
 	expiringView := call(expiringPath, "open", openArgs, 200)["viewToken"]
-	f.clock = f.clock.Add(time.Second)
+	f.advance(time.Second)
 	call(expiringPath, "query", map[string]any{"visitorId": "visitor_a", "viewToken": expiringView}, 410)
 }
 
