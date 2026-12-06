@@ -71,43 +71,76 @@ type channelStatus struct {
 	LastUID        uint32     `json:"lastUid,omitempty"`
 }
 
-type MessageChannel struct {
-	ID              string        `json:"id"`
-	Scope           string        `json:"scope"`
-	ProjectID       string        `json:"projectId,omitempty"`
-	OwnerID         string        `json:"ownerId"`
-	Name            string        `json:"name"`
-	Description     string        `json:"description"`
-	Provider        string        `json:"provider"`
-	InboundEnabled  bool          `json:"inboundEnabled"`
-	OutboundEnabled bool          `json:"outboundEnabled"`
-	SourceID        string        `json:"eventSourceId,omitempty"`
-	WebhookPath     string        `json:"webhookPath"`
-	Config          channelConfig `json:"config"`
-	Status          string        `json:"status"`
-	Connected       bool          `json:"connected"`
-	LastReceivedAt  *time.Time    `json:"lastReceivedAt,omitempty"`
-	LastSentAt      *time.Time    `json:"lastSentAt,omitempty"`
-	LastError       string        `json:"lastError,omitempty"`
-	Version         int64         `json:"version"`
-	CreatedAt       time.Time     `json:"createdAt"`
-	UpdatedAt       time.Time     `json:"updatedAt"`
-	Enabled         bool          `json:"-"`
-	tokenHash       string
-	sealedConfig    []byte
-	status          channelStatus
+type MessageChannelCapabilities struct {
+	Receive      bool `json:"receive"`
+	Send         bool `json:"send"`
+	CardCallback bool `json:"cardCallback"`
+	UpdateCard   bool `json:"updateCard"`
 }
 
-const channelFields = "id,scope,project_id,owner_id,name,description,provider,inbound_enabled,outbound_enabled,source_id,webhook_token_hash,sealed_config,status_summary,enabled,version,created_at,updated_at"
+type channelCapabilityPreferences struct {
+	Receive      *bool `json:"receive,omitempty"`
+	Send         *bool `json:"send,omitempty"`
+	CardCallback *bool `json:"cardCallback,omitempty"`
+	UpdateCard   *bool `json:"updateCard,omitempty"`
+}
+
+func channelCapabilityEnabled(preference *bool) bool {
+	return preference == nil || *preference
+}
+
+func channelCapabilities(c MessageChannel, cfg channelConfig) MessageChannelCapabilities {
+	receive, send := channelReady(c, cfg, true), channelReady(c, cfg, false)
+	feishuApp := c.Provider == "feishu" && cfg.AppID != ""
+	return MessageChannelCapabilities{
+		Receive:      receive,
+		Send:         send,
+		CardCallback: receive && feishuStreamConfigured(c, cfg) && channelCapabilityEnabled(c.capabilityPreferences.CardCallback),
+		UpdateCard:   send && feishuApp && cfg.AppSecret != "" && cfg.BotWebhookURL == "" && channelCapabilityEnabled(c.capabilityPreferences.UpdateCard),
+	}
+}
+
+type MessageChannel struct {
+	CapabilityPreferences *channelCapabilityPreferences `json:"capabilityPreferences,omitempty"`
+	ID                    string                        `json:"id"`
+	Scope                 string                        `json:"scope"`
+	ProjectID             string                        `json:"projectId,omitempty"`
+	OwnerID               string                        `json:"ownerId"`
+	Name                  string                        `json:"name"`
+	Description           string                        `json:"description"`
+	Provider              string                        `json:"provider"`
+	Capabilities          MessageChannelCapabilities    `json:"capabilities"`
+	ExclusiveInbound      bool                          `json:"exclusiveInbound"`
+	InboundEnabled        bool                          `json:"inboundEnabled"`
+	OutboundEnabled       bool                          `json:"outboundEnabled"`
+	SourceID              string                        `json:"eventSourceId,omitempty"`
+	WebhookPath           string                        `json:"webhookPath"`
+	Config                channelConfig                 `json:"config"`
+	Status                string                        `json:"status"`
+	Connected             bool                          `json:"connected"`
+	LastReceivedAt        *time.Time                    `json:"lastReceivedAt,omitempty"`
+	LastSentAt            *time.Time                    `json:"lastSentAt,omitempty"`
+	LastError             string                        `json:"lastError,omitempty"`
+	Version               int64                         `json:"version"`
+	CreatedAt             time.Time                     `json:"createdAt"`
+	UpdatedAt             time.Time                     `json:"updatedAt"`
+	Enabled               bool                          `json:"-"`
+	tokenHash             string
+	sealedConfig          []byte
+	status                channelStatus
+	capabilityPreferences channelCapabilityPreferences
+}
+
+const channelFields = "id,scope,project_id,owner_id,name,description,provider,inbound_enabled,outbound_enabled,source_id,webhook_token_hash,sealed_config,status_summary,enabled,version,created_at,updated_at,capability_preferences,exclusive_inbound"
 
 func scanMessageChannel(row pgx.Row) (c MessageChannel, err error) {
 	err = row.Scan(&c.ID, &c.Scope, &c.ProjectID, &c.OwnerID, &c.Name, &c.Description, &c.Provider, &c.InboundEnabled, &c.OutboundEnabled, &c.SourceID,
-		&c.tokenHash, &c.sealedConfig, &c.status, &c.Enabled, &c.Version, &c.CreatedAt, &c.UpdatedAt)
+		&c.tokenHash, &c.sealedConfig, &c.status, &c.Enabled, &c.Version, &c.CreatedAt, &c.UpdatedAt, &c.capabilityPreferences, &c.ExclusiveInbound)
 	return
 }
 
 func loadMessageChannel(ctx context.Context, db tableDB, id string, lock bool) (MessageChannel, error) {
-	q := "SELECT " + channelFields + " FROM aib_channels WHERE id=$1"
+	q := "SELECT " + channelFields + " FROM aib_channels WHERE id=$1 AND deleted_at IS NULL"
 	if lock {
 		q += " FOR UPDATE"
 	}
@@ -135,6 +168,10 @@ func (s *Server) channelWire(c MessageChannel) (MessageChannel, error) {
 	if err != nil {
 		return c, err
 	}
+	c.Capabilities = channelCapabilities(c, cfg)
+	if c.capabilityPreferences != (channelCapabilityPreferences{}) {
+		c.CapabilityPreferences = &c.capabilityPreferences
+	}
 	c.Config = cfg.masked()
 	c.WebhookPath = "/api/v1/hooks/" + c.ID
 	c.Status = c.status.Status
@@ -146,23 +183,28 @@ func (s *Server) channelWire(c MessageChannel) (MessageChannel, error) {
 }
 
 type channelInput struct {
-	Scope           string          `json:"scope"`
-	ProjectID       string          `json:"projectId"`
-	Provider        string          `json:"provider"`
-	Name            *string         `json:"name"`
-	Description     *string         `json:"description"`
-	InboundEnabled  *bool           `json:"inboundEnabled"`
-	OutboundEnabled *bool           `json:"outboundEnabled"`
-	ExpectedVersion *int64          `json:"expectedVersion"`
-	Config          json.RawMessage `json:"config"`
+	Capabilities          json.RawMessage               `json:"capabilities"`
+	CapabilityPreferences *channelCapabilityPreferences `json:"capabilityPreferences"`
+	ExclusiveInbound      *bool                         `json:"exclusiveInbound"`
+	Scope                 string                        `json:"scope"`
+	ProjectID             string                        `json:"projectId"`
+	Provider              string                        `json:"provider"`
+	Name                  *string                       `json:"name"`
+	Description           *string                       `json:"description"`
+	InboundEnabled        *bool                         `json:"inboundEnabled"`
+	OutboundEnabled       *bool                         `json:"outboundEnabled"`
+	ExpectedVersion       *int64                        `json:"expectedVersion"`
+	Config                json.RawMessage               `json:"config"`
 }
 
 type channelMessage struct {
-	Text    string          `json:"text"`
-	Subject string          `json:"subject,omitempty"`
-	Title   string          `json:"title,omitempty"`
-	To      string          `json:"to,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	interactionID, sessionID, confirmOrigin string
+	contentVersion                          int64
+	Text                                    string          `json:"text"`
+	Subject                                 string          `json:"subject,omitempty"`
+	Title                                   string          `json:"title,omitempty"`
+	To                                      string          `json:"to,omitempty"`
+	Payload                                 json.RawMessage `json:"payload,omitempty"`
 }
 
 func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern string, raw []byte) (int, any, error) {
@@ -177,7 +219,7 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 		if s.messageRole(a, a.userID, project) == "" {
 			return 0, nil, messageForbidden()
 		}
-		rows, err := db.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY created_at DESC,id", project, a.userID)
+		rows, err := db.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE deleted_at IS NULL AND project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY created_at DESC,id", project, a.userID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -209,6 +251,17 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 		c := MessageChannel{ID: id, Scope: scope, ProjectID: in.ProjectID, OwnerID: a.userID, Provider: in.Provider, Enabled: true, Version: 1, CreatedAt: now, UpdatedAt: now}
 		c, err = s.saveChannel(ctx, c, in, true)
 		return 201, map[string]any{"channel": c}, err
+	case "GET /api/v1/channels/{id}/sends":
+		var ownerID, projectID string
+		err := db.QueryRow(ctx, "SELECT owner_id,project_id FROM aib_channels WHERE id=$1", id).Scan(&ownerID, &projectID)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && s.messageRole(a, ownerID, projectID) == "" {
+			return 0, nil, missing()
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		sends, err := listChannelSends(ctx, db, id, messageLimit(r))
+		return 200, map[string]any{"sends": sends}, err
 	}
 	c, err := loadMessageChannel(ctx, db, id, false)
 	if err != nil {
@@ -243,12 +296,25 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 			if err != nil {
 				return err
 			}
-			if _, err = tx.Exec(ctx, "DELETE FROM aib_channels WHERE id=$1", id); err != nil {
+			now := s.now()
+			if err := retireMessageAssets(ctx, tx, c.SourceID, id, now); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, "DELETE FROM aib_event_sources WHERE id=$1", c.SourceID)
+			if _, err = tx.Exec(ctx, `UPDATE aib_channels SET deleted_at=$2,updated_at=$2,enabled=false,
+ inbound_enabled=false,outbound_enabled=false,version=version+1,webhook_token_hash='',sealed_config=NULL,status_summary='{}'
+ WHERE id=$1`, id, now); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, "DELETE FROM aib_identity_challenges WHERE channel_id=$1", id); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, "UPDATE aib_channel_sends SET card_retry_at=NULL WHERE channel_id=$1 AND card_retry_at IS NOT NULL", id)
 			return err
 		})
+		if err == nil {
+			s.messages.signalConnectors()
+			s.messages.refreshConsumerIndexAfterWrite(ctx)
+		}
 		return 200, map[string]bool{"ok": true}, err
 	case "POST /api/v1/channels/{id}/test", "POST /api/v1/channels/{id}/send":
 		test := strings.HasSuffix(pattern, "/test")
@@ -297,6 +363,12 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 
 func (s *Server) saveChannel(ctx context.Context, c MessageChannel, in channelInput, create bool) (MessageChannel, error) {
 	err := pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
+		if c.Provider == "feishu" {
+			// Also serializes against legacy configurations whose app id is sealed.
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(716405126)"); err != nil {
+				return err
+			}
+		}
 		if !create {
 			var err error
 			c, err = loadMessageChannel(ctx, tx, c.ID, true)
@@ -323,6 +395,10 @@ func (s *Server) saveChannel(ctx context.Context, c MessageChannel, in channelIn
 		assignScriptField(&c.Description, in.Description)
 		assignScriptField(&c.OutboundEnabled, in.OutboundEnabled)
 		assignScriptField(&c.InboundEnabled, in.InboundEnabled)
+		assignScriptField(&c.ExclusiveInbound, in.ExclusiveInbound)
+		if prefs := in.CapabilityPreferences; prefs != nil {
+			c.capabilityPreferences = *prefs
+		}
 		c.Name = strings.TrimSpace(c.Name)
 		if c.Name == "" || !label(c.Name, 200) || !bounded(c.Description, 4000) {
 			return invalid("Provide a valid channel name and description.")
@@ -337,6 +413,28 @@ func (s *Server) saveChannel(ctx context.Context, c MessageChannel, in channelIn
 		}
 		if err = validateChannelConfig(c, cfg); err != nil {
 			return err
+		}
+		if c.Provider == "feishu" && channelReady(c, cfg, true) && cfg.AppID != "" {
+			rows, err := tx.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE deleted_at IS NULL AND id<>$1 AND provider='feishu' AND enabled AND inbound_enabled", c.ID)
+			if err != nil {
+				return err
+			}
+			others, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (MessageChannel, error) { return scanMessageChannel(row) })
+			if err != nil {
+				return err
+			}
+			for _, other := range others {
+				if !c.ExclusiveInbound && !other.ExclusiveInbound {
+					continue
+				}
+				otherConfig, err := s.channelConfiguration(other)
+				if err != nil {
+					return err
+				}
+				if cfg.AppID == otherConfig.AppID && channelReady(other, otherConfig, true) {
+					return problem(409, "CHANNEL_INBOUND_CONFLICT", "This Feishu app already has a conflicting inbound channel.")
+				}
+			}
 		}
 		if c.InboundEnabled && c.SourceID == "" {
 			c.SourceID, err = newID("evsrc_")
@@ -363,14 +461,14 @@ func (s *Server) saveChannel(ctx context.Context, c MessageChannel, in channelIn
 		}
 		c.UpdatedAt = s.now()
 		_, err = tx.Exec(ctx, `INSERT INTO aib_channels (id,scope,project_id,owner_id,name,description,provider,inbound_enabled,outbound_enabled,
-  source_id,webhook_token_hash,sealed_config,created_at,updated_at,version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+  source_id,webhook_token_hash,sealed_config,created_at,updated_at,version,capability_preferences,exclusive_inbound) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$17,$18)
   ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,inbound_enabled=excluded.inbound_enabled,
   outbound_enabled=excluded.outbound_enabled,source_id=excluded.source_id,webhook_token_hash=excluded.webhook_token_hash,sealed_config=excluded.sealed_config,
-  updated_at=excluded.updated_at,version=excluded.version,
+  updated_at=excluded.updated_at,version=excluded.version,capability_preferences=excluded.capability_preferences,exclusive_inbound=excluded.exclusive_inbound,
   status_summary=aib_channels.status_summary - 'connected' - 'status' - 'lastError'
    - CASE WHEN $16 THEN 'lastUid' ELSE '' END - CASE WHEN $16 THEN 'uidValidity' ELSE '' END`,
 			c.ID, c.Scope, c.ProjectID, c.OwnerID, c.Name, c.Description, c.Provider, c.InboundEnabled, c.OutboundEnabled, c.SourceID, c.tokenHash, c.sealedConfig, c.CreatedAt, c.UpdatedAt, c.Version,
-			channelMailboxChanged(oldConfig, cfg, in.Config))
+			channelMailboxChanged(oldConfig, cfg, in.Config), c.capabilityPreferences, c.ExclusiveInbound)
 		return err
 	})
 	if err != nil {
@@ -454,7 +552,8 @@ func channelReady(c MessageChannel, cfg channelConfig, inbound bool) bool {
 	if !c.Enabled {
 		return false
 	}
-	if inbound && !c.InboundEnabled || !inbound && !c.OutboundEnabled {
+	if inbound && (!c.InboundEnabled || !channelCapabilityEnabled(c.capabilityPreferences.Receive)) ||
+		!inbound && (!c.OutboundEnabled || !channelCapabilityEnabled(c.capabilityPreferences.Send)) {
 		return false
 	}
 	switch c.Provider {

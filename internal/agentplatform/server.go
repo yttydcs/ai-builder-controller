@@ -178,6 +178,9 @@ func NewServer(cfg Config) (*Server, error) {
 		_ = errors.Join(memories.close(), resources.lock.Close(), st.close())
 		return nil, err
 	}
+	if s.tables != nil && s.messages != nil {
+		s.tables.messageRowsChanged = s.emitTableMessageChange
+	}
 	s.tables.startWorker()
 	s.routes()
 	s.initClusters()

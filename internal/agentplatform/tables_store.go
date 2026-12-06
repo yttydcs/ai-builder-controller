@@ -27,6 +27,7 @@ const tableSchemaTTL = 15 * time.Second
 const tableHeavySearchRows = 200_000
 
 type tableStore struct {
+	messageRowsChanged        func(context.Context, pgx.Tx, TableSummary, tableActor, []preparedTablePatch) error
 	outboxMu                  sync.Mutex
 	pg                        *pgxpool.Pool
 	es                        *http.Client
@@ -519,6 +520,11 @@ func (d *tableStore) mutateTableTx(ctx context.Context, tx pgx.Tx, id string, ac
 	if err := updateTableMetadata(ctx, tx, t); err != nil {
 		return 0, nil, err
 	}
+	if level == "rows" && d.messageRowsChanged != nil {
+		if err := d.messageRowsChanged(ctx, tx, t, actor, nil); err != nil {
+			return 0, nil, err
+		}
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return 0, nil, err
 	}
@@ -556,6 +562,8 @@ func (d *tableStore) tableMutationCommitted(t TableSummary, actor tableActor, le
 }
 
 type tableActor struct {
+	messageCause   PlatformEvent
+	messageScopes  []string
 	userID         string
 	roles          map[string]string
 	runtimeProject *string

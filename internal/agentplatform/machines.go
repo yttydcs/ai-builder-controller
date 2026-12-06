@@ -279,6 +279,7 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 					record.Session.UpdatedAt = s.now().UTC()
 					continue
 				}
+				s.appendSessionCancellation(record)
 				if err := s.denyDevicePermissions(st, record); err != nil {
 					return 0, nil, err
 				}
@@ -361,6 +362,8 @@ func (s *Server) revoke(st *state, r *http.Request, raw []byte) (int, any, error
 				session.PendingPoolSwitch = nil
 				session.Session.Status = "error"
 				session.Session.Error = "K8s 集群已撤销，任务已停止调度。"
+				s.appendSessionCancellation(session)
+				s.appendSessionLifecycle(session, m.Machine.ID, "session.failed", "Session failed")
 			}
 		}
 		s.triggerClusterReconcile(m.Machine.ID)
@@ -393,6 +396,7 @@ func (s *Server) revoke(st *state, r *http.Request, raw []byte) (int, any, error
 	for _, record := range st.Sessions {
 		if sessionRunsOn(record, m.Machine.ID) && !terminal(record.Session.Status) {
 			record.PendingPoolSwitch = nil
+			s.appendSessionCancellation(record)
 			if err := s.denyDevicePermissions(st, record); err != nil {
 				return 0, nil, err
 			}
@@ -797,6 +801,7 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			}
 			if failure != nil {
 				session.Session.Status = "error"
+				s.appendSessionCancellation(session)
 				if _, err := s.queue(st, session, "close", map[string]any{}); err != nil {
 					return 0, nil, err
 				}

@@ -43,8 +43,20 @@ func (s *Server) messageRoutes() {
 		"GET /api/v1/event-sources/{id}/subscriptions", "POST /api/v1/event-sources/{id}/subscriptions",
 		"POST /api/v1/event-subscriptions/{id}", "POST /api/v1/event-subscriptions/{id}/delete",
 		"GET /api/v1/event-deliveries", "POST /api/v1/event-deliveries/{id}/replay",
-		"GET /api/v1/channels", "POST /api/v1/channels", "GET /api/v1/channels/{id}", "POST /api/v1/channels/{id}",
+		"GET /api/v1/channels", "POST /api/v1/channels", "GET /api/v1/channels/{id}", "GET /api/v1/channels/{id}/sends", "POST /api/v1/channels/{id}",
 		"POST /api/v1/channels/{id}/delete", "POST /api/v1/channels/{id}/send", "POST /api/v1/channels/{id}/test",
+		"GET /api/v1/messages/routes", "POST /api/v1/messages/routes", "GET /api/v1/messages/routes/{id}",
+		"POST /api/v1/messages/routes/{id}", "POST /api/v1/messages/routes/{id}/delete",
+		"GET /api/v1/messages/topology",
+		"GET /api/v1/messages/events/{id}/trace",
+		"GET /api/v1/messages/runs", "POST /api/v1/messages/runs", "GET /api/v1/messages/runs/{id}",
+		"POST /api/v1/messages/runs/{id}/pause", "POST /api/v1/messages/runs/{id}/resume", "POST /api/v1/messages/runs/{id}/cancel",
+		"POST /api/v1/messages/runs/{id}/retry-failed",
+		"GET /api/v1/messages/email-actions/{token}", "POST /api/v1/messages/email-actions/{token}",
+		"GET /api/v1/messages/identity-bindings", "POST /api/v1/messages/identity-bindings",
+		"POST /api/v1/messages/identity-bindings/{id}/delete", "POST /api/v1/messages/identity-bindings/challenge",
+		"POST /api/v1/sessions/{id}/emit-event", "POST /api/v1/sessions/{id}/messages/emit",
+		"GET /api/v1/messages/interactions", "POST /api/v1/messages/interactions/{id}/respond",
 	} {
 		s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if s.messages == nil {
@@ -57,11 +69,20 @@ func (s *Server) messageRoutes() {
 				return
 			}
 			s.store.mu.Lock()
-			a, err := s.scopedModuleIdentity(&s.store.state, r, "messages")
+			var a moduleIdentity
+			if pattern == "POST /api/v1/messages/email-actions/{token}" {
+				a, err = s.emailConfirmationIdentity(&s.store.state, r)
+			} else {
+				a, err = s.scopedModuleIdentity(&s.store.state, r, "messages")
+			}
 			s.store.mu.Unlock()
-			if err != nil {
+			if err != nil && pattern != "GET /api/v1/messages/email-actions/{token}" {
 				writeError(w, err)
 				return
+			}
+			if strings.Contains(pattern, "/email-actions/") {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Referrer-Policy", "no-referrer")
 			}
 			if r.Method == "POST" && !a.canWrite() {
 				writeError(w, messageForbidden())
@@ -73,6 +94,13 @@ func (s *Server) messageRoutes() {
 			}
 			status, data, err := s.dispatchMessageAPI(r, a, pattern, raw)
 			if err != nil {
+				var api *apiError
+				if pattern == "POST /api/v1/messages/interactions/{id}/respond" && errors.As(err, &api) &&
+					(api.code == "SESSION_OWNER_REQUIRED" || api.code == "WEB_CONFIRMATION_REQUIRED") {
+					detail := map[string]string{"code": api.code, "message": api.message}
+					writeJSON(w, api.status, map[string]any{"code": api.code, "message": api.message, "error": detail})
+					return
+				}
 				writeError(w, messageDBError(err))
 				return
 			}
@@ -112,10 +140,24 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 	ctx, id := r.Context(), r.PathValue("id")
 	db := s.messages.pg
 	switch {
+	case strings.Contains(pattern, "/messages/routes") || pattern == "GET /api/v1/messages/topology":
+		return s.dispatchRouteAPI(r, a, pattern, raw)
+	case pattern == "GET /api/v1/messages/events/{id}/trace":
+		return s.messageTrace(ctx, a, id)
+	case pattern == "POST /api/v1/sessions/{id}/emit-event" || pattern == "POST /api/v1/sessions/{id}/messages/emit":
+		return s.emitAgentMessage(r, a, raw)
+	case strings.Contains(pattern, "/messages/identity-bindings"):
+		return s.messageIdentityBindings(r, a, pattern, raw)
+	case strings.Contains(pattern, "/messages/runs"):
+		return s.messageRunsAPI(r, a, pattern, raw)
+	case strings.Contains(pattern, "/messages/email-actions/"):
+		return s.messageEmailActionAPI(r, a)
+	case strings.Contains(pattern, "/messages/interactions"):
+		return s.dispatchInteractionAPI(r, a, pattern, raw)
 	case strings.Contains(pattern, "/channels"):
 		return s.dispatchChannelAPI(r, a, pattern, raw)
 	case pattern == "GET /api/v1/event-deliveries":
-		sources, err := s.visibleMessageSources(ctx, a)
+		sources, err := s.visibleMessageSources(ctx, a, false)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -161,7 +203,7 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 			if s.messageRole(a, a.userID, project) == "" {
 				return 0, nil, messageForbidden()
 			}
-			rows, err := db.Query(ctx, sourceSelect+" WHERE s.project_id=$1 AND ($1<>'' OR s.owner_id=$2) ORDER BY s.created_at DESC,s.id", project, a.userID)
+			rows, err := db.Query(ctx, sourceSelect+" WHERE s.deleted_at IS NULL AND s.project_id=$1 AND ($1<>'' OR s.owner_id=$2) ORDER BY s.created_at DESC,s.id", project, a.userID)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -203,7 +245,7 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 	canEmit := a.canWrite() && editable(role)
 	switch pattern {
 	case "GET /api/v1/event-sources/{id}":
-		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1", id))
+		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1 AND s.deleted_at IS NULL", id))
 		if err != nil {
 			return 0, nil, err
 		}
@@ -223,7 +265,7 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 		if _, err = db.Exec(ctx, "UPDATE aib_event_sources SET name=$2,description=$3,updated_at=$4 WHERE id=$1", id, src.Name, src.Description, s.now()); err != nil {
 			return 0, nil, err
 		}
-		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1", id))
+		src, err = scanEventSource(db.QueryRow(ctx, sourceSelect+" WHERE s.id=$1 AND s.deleted_at IS NULL", id))
 		return 200, map[string]any{"source": src}, err
 	case "POST /api/v1/event-sources/{id}/delete":
 		if !canEdit {
@@ -232,7 +274,12 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 		if src.ChannelID != "" {
 			return 0, nil, conflict("Remove the associated channel to delete this source.")
 		}
-		_, err = db.Exec(ctx, "DELETE FROM aib_event_sources WHERE id=$1", id)
+		err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			return retireMessageAssets(ctx, tx, id, "", s.now())
+		})
+		if err == nil {
+			s.messages.refreshConsumerIndexAfterWrite(ctx)
+		}
 		return 200, map[string]bool{"ok": true}, err
 	case "POST /api/v1/event-sources/{id}/emit":
 		if !canEmit {
@@ -340,7 +387,7 @@ func messageLimit(r *http.Request) int {
 	return min(n, 200)
 }
 
-func (s *Server) visibleMessageSources(ctx context.Context, a moduleIdentity) ([]string, error) {
+func (s *Server) visibleMessageSources(ctx context.Context, a moduleIdentity, includeDeleted bool) ([]string, error) {
 	projects := []string{}
 	s.store.mu.Lock()
 	for id := range tableProjectRoles(&s.store.state, a.userID) {
@@ -349,7 +396,7 @@ func (s *Server) visibleMessageSources(ctx context.Context, a moduleIdentity) ([
 		}
 	}
 	s.store.mu.Unlock()
-	rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_sources WHERE ($1 AND project_id='' AND owner_id=$2) OR project_id=ANY($3)", a.scope(""), a.userID, projects)
+	rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_sources WHERE ($4 OR deleted_at IS NULL) AND (($1 AND project_id='' AND owner_id=$2) OR project_id=ANY($3))", a.scope(""), a.userID, projects, includeDeleted)
 	if err != nil {
 		return nil, err
 	}
@@ -398,17 +445,36 @@ func (s *Server) replayDelivery(ctx context.Context, a moduleIdentity, id string
 	if err != nil {
 		return 0, nil, err
 	}
-	sub, err := loadSubscription(ctx, db, d.SubscriptionID)
-	if err != nil {
-		return 0, nil, err
-	}
-	if err = s.authorizeSubscriptionEdit(a, src, sub); err != nil {
-		return 0, nil, err
+	var sub EventSubscription
+	switch {
+	case d.RouteTargetID != "":
+		target, route, err := s.loadRouteTarget(ctx, db, d.RouteTargetID)
+		if err != nil {
+			return 0, nil, err
+		}
+		role := s.messageRole(a, route.OwnerID, route.ProjectID)
+		if !manageable(role) && !(editable(role) && route.OwnerID == a.userID) {
+			return 0, nil, messageForbidden()
+		}
+		sub = target.asSubscription(route, src.ID)
+	case d.ingressAppID != "":
+		if !editable(s.messageRole(a, src.OwnerID, src.ProjectID)) {
+			return 0, nil, messageForbidden()
+		}
+		sub = EventSubscription{Enabled: true, TargetKind: "session"}
+	default:
+		sub, err = loadSubscription(ctx, db, d.SubscriptionID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err = s.authorizeSubscriptionEdit(a, src, sub); err != nil {
+			return 0, nil, err
+		}
 	}
 	if err := authorizeSubscriptionModule(a, sub.TargetKind); err != nil {
 		return 0, nil, err
 	}
-	if !sub.Enabled {
+	if !sub.Enabled || sub.Status == "paused_auth" {
 		return 0, nil, conflict("Enable and authorize the subscription before replaying the delivery.")
 	}
 	d, err = scanDelivery(db.QueryRow(ctx, `UPDATE aib_event_deliveries SET status='pending',attempts=0,next_retry_at=$2,updated_at=$2,last_error='',allowed_scopes=$3
@@ -418,6 +484,7 @@ func (s *Server) replayDelivery(ctx context.Context, a moduleIdentity, id string
 	}
 	if err == nil {
 		s.messages.signal()
+		s.messages.signalBulk()
 	}
 	return 200, map[string]any{"delivery": d.wire()}, err
 }

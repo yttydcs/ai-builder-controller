@@ -317,10 +317,18 @@ func (s *Server) runtimeDevicesHTTP(w http.ResponseWriter, r *http.Request) {
 			if len([]rune(titleSummary)) > 512 {
 				titleSummary = string([]rune(titleSummary)[:512]) + "…"
 			}
-			err = s.systemEvent(record, "permission_request", "", map[string]any{"requestId": permissionID, "title": "设备 " + view.Name + ": " + titleSummary, "options": []map[string]string{{"id": "allow", "name": "允许本次"}, {"id": "deny", "name": "拒绝"}}, "details": map[string]any{"deviceId": id, "deviceName": view.Name, "deviceType": view.Type, "commandSummary": summary}})
-			if err != nil {
+			title := "设备 " + view.Name + ": " + titleSummary
+			details := map[string]any{"deviceId": id, "deviceName": view.Name, "deviceType": view.Type, "commandSummary": summary}
+			options := []map[string]string{{"id": "allow", "name": "允许本次"}, {"id": "deny", "name": "拒绝"}}
+			if err := s.systemEvent(record, "permission_request", "", map[string]any{"requestId": permissionID, "title": title, "options": options, "details": details}); err != nil {
 				return err
 			}
+			s.appendSessionOutbox(record, SessionMessageOutbox{Key: "session:" + record.Session.ID + ":perm:" + permissionID + ":open",
+				Kind: "permission_open", RequestID: permissionID, Title: title, Details: details,
+				Options:   []PermissionOptionMeta{{ID: "allow", Name: "允许本次"}, {ID: "deny", Name: "拒绝"}},
+				CreatedAt: s.now().UTC(), AllowedScopes: sessionAutomationScopes(record),
+				HopCount: sessionMessageHop(record), RootEventID: record.AutoRootEventID})
+			s.markSessionOutboxDirty()
 			if record.Session.Status != "waiting_permission" {
 				record.UnderlyingStatus = record.Session.Status
 			}
@@ -407,6 +415,9 @@ func (s *Server) resolveDevicePermission(st *state, record *sessionRecord, id, o
 	if err := s.systemEvent(record, "permission_resolved", "", map[string]any{"requestId": id, "optionId": option}); err != nil {
 		return err
 	}
+	s.appendSessionOutbox(record, SessionMessageOutbox{Key: "session:" + record.Session.ID + ":perm:" + id + ":resolved",
+		Kind: "permission_resolved", RequestID: id, OptionID: option, Via: "system", CreatedAt: s.now().UTC()})
+	s.markSessionOutboxDirty()
 	if !hasPendingDevicePermission(record) {
 		restored := record.UnderlyingStatus
 		record.UnderlyingStatus = ""

@@ -408,3 +408,79 @@ func TestM2TurnPurifiedSessionReadAndReferencePreview(t *testing.T) {
 		t.Fatalf("unexpected @session referencePrompt: %s", dispatchedText)
 	}
 }
+
+func TestSessionDelegationPermissionRequiresHumanForHighRiskOptions(t *testing.T) {
+	f, machine, node, root, token := m2Root(t, 6)
+	child := m2Start(t, f, token, "codex")["session"].(map[string]any)["id"].(string)
+	const requestID = "delegated_permission"
+	f.event(machine, node, child, "delegated-permission", "permission_request", map[string]any{
+		"requestId": requestID, "title": "Select approval",
+		"options": []map[string]string{
+			{"id": "allow_always", "name": "Always allow"},
+			{"id": "opaque_option", "name": "Trust this action", "kind": "allow_always"},
+			{"id": "allow_once", "name": "Allow once", "kind": "allow_once"},
+		},
+	})
+	path := "/api/v1/runtime/sessions/" + child + "/answer"
+	answer := func(option string, want int) {
+		t.Helper()
+		code, response := f.request("POST", path, token, f.key(), map[string]string{"requestId": requestID, "optionId": option})
+		expect(t, code, want, response)
+		if want == 403 && errorCode(response) != "HUMAN_APPROVAL_REQUIRED" {
+			t.Fatal(response)
+		}
+	}
+	st := &f.server.store.state
+	st.Sessions[root].AutoHopCount = 2
+	before := len(st.Commands)
+	answer("allow_always", 403)
+	answer("opaque_option", 403)
+	// Old persisted sessions can have option IDs without their metadata.
+	delete(st.Sessions[child].PendingPermissionDetails, requestID)
+	answer("allow_always", 403)
+	if len(st.Commands) != before || len(st.Sessions[child].PendingPermissions[requestID]) != 3 || st.Sessions[root].AutoHopCount != 2 {
+		t.Fatal("denied responses changed permission or automation state")
+	}
+	answer("allow_once", 202)
+	last := st.Commands[len(st.Commands)-1].Command
+	if last.Type != "permission" || last.Payload["optionId"] != "allow_once" || st.Sessions[root].AutoHopCount != 1 {
+		t.Fatal(last)
+	}
+}
+
+func TestSessionDelegationRecoversLegacyPermissionKind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind string
+		want int
+	}{
+		{name: "persistent approval", kind: "allow_always", want: 403},
+		{name: "one-time approval", kind: "allow_once", want: 202},
+		{name: "unrecognized kind", kind: "unverified", want: 403},
+		{name: "missing kind", want: 403},
+		{name: "missing request history", want: 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, machine, node, _, token := m2Root(t, 6)
+			child := m2Start(t, f, token, "codex")["session"].(map[string]any)["id"].(string)
+			const req, option = "legacy_permission", "opt_1"
+			if tc.name == "missing request history" {
+				record := f.server.store.state.Sessions[child]
+				record.PendingPermissions = map[string][]string{req: {option}}
+				record.Session.Status = "waiting_permission"
+			} else {
+				f.event(machine, node, child, "legacy-permission", "permission_request", map[string]any{
+					"requestId": req, "title": "Legacy approval",
+					"options": []map[string]string{{"id": option, "name": "Allow", "kind": tc.kind}},
+				})
+				delete(f.server.store.state.Sessions[child].PendingPermissionDetails, req)
+			}
+			status, response := f.request("POST", "/api/v1/runtime/sessions/"+child+"/answer", token, f.key(),
+				map[string]string{"requestId": req, "optionId": option})
+			expect(t, status, tc.want, response)
+			if tc.want == 403 && errorCode(response) != "HUMAN_APPROVAL_REQUIRED" {
+				t.Fatal(response)
+			}
+		})
+	}
+}

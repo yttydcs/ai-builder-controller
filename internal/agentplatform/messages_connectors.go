@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
 
@@ -40,7 +41,7 @@ func (s *Server) superviseMessageConnectors(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		rows, err := s.messages.pg.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE enabled AND inbound_enabled AND provider IN ('email','feishu','dingtalk')")
+		rows, err := s.messages.pg.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE deleted_at IS NULL AND enabled AND inbound_enabled AND provider IN ('email','feishu','dingtalk')")
 		if err == nil {
 			var channels []MessageChannel
 			channels, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (MessageChannel, error) { return scanMessageChannel(row) })
@@ -85,6 +86,7 @@ func (s *Server) superviseMessageConnectors(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		case <-s.messages.connectorWake:
 		}
 	}
 }
@@ -165,17 +167,33 @@ func (privateLarkLogger) Info(context.Context, ...any)  {}
 func (privateLarkLogger) Warn(context.Context, ...any)  {}
 func (privateLarkLogger) Error(context.Context, ...any) {}
 
-func (s *Server) receiveFeishuStream(ctx context.Context, c MessageChannel, cfg channelConfig) error {
-	handler := dispatcher.NewEventDispatcher("", "").OnCustomizedEvent("im.message.receive_v1", func(reqCtx context.Context, event *larkevent.EventReq) error {
+func (s *Server) feishuMessageDispatcher(c MessageChannel, cfg channelConfig) *dispatcher.EventDispatcher {
+	return dispatcher.NewEventDispatcher("", "").OnCustomizedEvent("im.message.receive_v1", func(reqCtx context.Context, event *larkevent.EventReq) error {
 		receive, cancel := context.WithTimeout(reqCtx, 2500*time.Millisecond)
 		defer cancel()
 		in, sender, err := decodeBotEvent("feishu", event.Body, cfg)
 		if err != nil {
 			return err
 		}
+		in.feishuStreamAuthenticated = feishuStreamConfigured(c, cfg)
 		_, _, err = s.receiveChannelEvent(receive, c, cfg, in, sender, nil)
 		return err
+	}).OnP2CardActionTrigger(func(reqCtx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+		receive, cancel := context.WithTimeout(reqCtx, 2500*time.Millisecond)
+		defer cancel()
+		return s.handleFeishuStreamCardAction(receive, c, cfg, event)
 	})
+}
+
+func feishuStreamConfigured(c MessageChannel, cfg channelConfig) bool {
+	return c.Provider == "feishu" && cfg.StreamMode && cfg.AppID != "" && cfg.AppSecret != ""
+}
+
+func (s *Server) receiveFeishuStream(ctx context.Context, c MessageChannel, cfg channelConfig) error {
+	if !feishuStreamConfigured(c, cfg) {
+		return errors.New("Feishu long connection credentials are not configured")
+	}
+	handler := s.feishuMessageDispatcher(c, cfg)
 	dial := &gorilla.Dialer{HandshakeTimeout: 8 * time.Second, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 		return messageDial(ctx, network, address, s.messages.allowPrivate)
 	}}

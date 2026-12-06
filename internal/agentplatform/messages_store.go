@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,12 +21,21 @@ import (
 var messageDDL string
 
 type messageStore struct {
-	pg           *pgxpool.Pool
-	http         *http.Client
-	allowPrivate bool
-	wake         chan struct{}
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	pg                *pgxpool.Pool
+	http              *http.Client
+	allowPrivate      bool
+	wake              chan struct{}
+	bulkWake          chan struct{}
+	batchWake         chan struct{}
+	outboxWake        chan struct{}
+	connectorWake     chan struct{}
+	outboxDirty       atomic.Bool
+	indexDirty        atomic.Bool
+	outboxMu          sync.Mutex
+	consumers         atomic.Pointer[messageConsumerIndex]
+	consumerRefreshMu sync.Mutex
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
 }
 
 func openMessageStore(scripts *scriptStore, allowPrivate bool) (*messageStore, error) {
@@ -43,12 +53,53 @@ func openMessageStore(scripts *scriptStore, allowPrivate bool) (*messageStore, e
 	}); err != nil {
 		return nil, errors.New("could not migrate the message datastore")
 	}
-	return &messageStore{pg: scripts.pg, allowPrivate: allowPrivate, http: messageHTTPClient(allowPrivate), wake: make(chan struct{}, 1)}, nil
+	ms := &messageStore{
+		pg:            scripts.pg,
+		allowPrivate:  allowPrivate,
+		http:          messageHTTPClient(allowPrivate),
+		wake:          make(chan struct{}, 1),
+		bulkWake:      make(chan struct{}, 1),
+		batchWake:     make(chan struct{}, 1),
+		outboxWake:    make(chan struct{}, 1),
+		connectorWake: make(chan struct{}, 1),
+	}
+	if err := ms.refreshConsumerIndex(ctx); err != nil {
+		return nil, errors.New("could not load the message consumer index")
+	}
+	return ms, nil
 }
 
 func (d *messageStore) signal() {
 	select {
 	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *messageStore) signalBulk() {
+	select {
+	case d.bulkWake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *messageStore) signalBatch() {
+	select {
+	case d.batchWake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *messageStore) signalConnectors() {
+	select {
+	case d.connectorWake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *messageStore) signalOutbox() {
+	select {
+	case d.outboxWake <- struct{}{}:
 	default:
 	}
 }
@@ -62,21 +113,22 @@ func (d *messageStore) close() {
 }
 
 type EventSource struct {
-	ID                string     `json:"id"`
-	Scope             string     `json:"scope"`
-	ProjectID         string     `json:"projectId,omitempty"`
-	OwnerID           string     `json:"ownerId"`
-	Name              string     `json:"name"`
-	Description       string     `json:"description"`
-	Kind              string     `json:"kind"`
-	ChannelID         string     `json:"channelId,omitempty"`
-	ChannelName       string     `json:"channelName,omitempty"`
-	ChannelProvider   string     `json:"channelProvider,omitempty"`
-	SubscriptionCount int64      `json:"subscriptionCount"`
-	EventCount        int64      `json:"eventCount"`
-	LastEventAt       *time.Time `json:"lastEventAt,omitempty"`
-	CreatedAt         time.Time  `json:"createdAt"`
-	UpdatedAt         time.Time  `json:"updatedAt"`
+	originKind, originRef string
+	ID                    string     `json:"id"`
+	Scope                 string     `json:"scope"`
+	ProjectID             string     `json:"projectId,omitempty"`
+	OwnerID               string     `json:"ownerId"`
+	Name                  string     `json:"name"`
+	Description           string     `json:"description"`
+	Kind                  string     `json:"kind"`
+	ChannelID             string     `json:"channelId,omitempty"`
+	ChannelName           string     `json:"channelName,omitempty"`
+	ChannelProvider       string     `json:"channelProvider,omitempty"`
+	SubscriptionCount     int64      `json:"subscriptionCount"`
+	EventCount            int64      `json:"eventCount"`
+	LastEventAt           *time.Time `json:"lastEventAt,omitempty"`
+	CreatedAt             time.Time  `json:"createdAt"`
+	UpdatedAt             time.Time  `json:"updatedAt"`
 }
 
 const sourceSelect = `SELECT s.id,s.scope,s.project_id,s.owner_id,s.name,s.description,s.kind,s.channel_id,
@@ -94,8 +146,8 @@ func scanEventSource(row pgx.Row) (s EventSource, err error) {
 
 func loadEventSource(ctx context.Context, db tableDB, id string) (s EventSource, err error) {
 	// Counts belong to source DTO queries. Emission and authorization only need metadata.
-	err = db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,kind,channel_id,created_at,updated_at
- FROM aib_event_sources WHERE id=$1`, id).Scan(&s.ID, &s.Scope, &s.ProjectID, &s.OwnerID, &s.Name, &s.Description, &s.Kind, &s.ChannelID, &s.CreatedAt, &s.UpdatedAt)
+	err = db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,kind,channel_id,created_at,updated_at,origin_kind,origin_ref
+ FROM aib_event_sources WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&s.ID, &s.Scope, &s.ProjectID, &s.OwnerID, &s.Name, &s.Description, &s.Kind, &s.ChannelID, &s.CreatedAt, &s.UpdatedAt, &s.originKind, &s.originRef)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = missing()
 	}
@@ -131,13 +183,17 @@ type PlatformEvent struct {
 	RootEventID   string            `json:"rootEventId,omitempty"`
 	CircuitBroken bool              `json:"circuitBroken"`
 	allowedScopes []string
+	SchemaVersion int       `json:"schemaVersion"`
+	SubjectKind   string    `json:"subjectKind,omitempty"`
+	SubjectID     string    `json:"subjectId,omitempty"`
+	CausationID   string    `json:"causationId,omitempty"`
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
-const eventFields = "id,source_id,project_id,scope,event_type,summary,sender,payload,attachments,hop_count,root_event_id,circuit_broken,created_at,allowed_scopes"
+const eventFields = "id,source_id,project_id,scope,event_type,summary,sender,payload,attachments,hop_count,root_event_id,circuit_broken,created_at,allowed_scopes,schema_version,subject_kind,subject_id,causation_id"
 
 func scanPlatformEvent(row pgx.Row) (e PlatformEvent, err error) {
-	err = row.Scan(&e.ID, &e.SourceID, &e.ProjectID, &e.Scope, &e.EventType, &e.Summary, &e.Sender, &e.Payload, &e.Attachments, &e.HopCount, &e.RootEventID, &e.CircuitBroken, &e.CreatedAt, &e.allowedScopes)
+	err = row.Scan(&e.ID, &e.SourceID, &e.ProjectID, &e.Scope, &e.EventType, &e.Summary, &e.Sender, &e.Payload, &e.Attachments, &e.HopCount, &e.RootEventID, &e.CircuitBroken, &e.CreatedAt, &e.allowedScopes, &e.SchemaVersion, &e.SubjectKind, &e.SubjectID, &e.CausationID)
 	return
 }
 
@@ -150,13 +206,20 @@ func loadPlatformEvent(ctx context.Context, db tableDB, id string) (PlatformEven
 }
 
 type eventEmitInput struct {
-	Summary       string          `json:"summary"`
-	Sender        string          `json:"sender"`
-	EventType     string          `json:"eventType"`
-	Payload       json.RawMessage `json:"payload"`
-	DedupKey      string          `json:"dedupKey"`
-	attachments   []eventAttachment
-	allowedScopes []string
+	Summary                                                     string          `json:"summary"`
+	Sender                                                      string          `json:"sender"`
+	EventType                                                   string          `json:"eventType"`
+	Payload                                                     json.RawMessage `json:"payload"`
+	DedupKey                                                    string          `json:"dedupKey"`
+	subjectKind, subjectID, interactionID, routeID, causationID string
+	routeSourceKind, routeSourceRef, routeScriptRef             string
+	conversationKeys                                            []string
+	feishuStreamAuthenticated                                   bool
+	feishuCode, feishuChatType                                  string
+	feishuAppID                                                 string
+	threadKey                                                   string
+	attachments                                                 []eventAttachment
+	allowedScopes                                               []string
 }
 
 type EventFilterConfig struct {
@@ -263,27 +326,33 @@ func insertSubscription(ctx context.Context, db tableDB, sub EventSubscription) 
 }
 
 type EventDelivery struct {
-	ID             string     `json:"id"`
-	EventID        string     `json:"eventId"`
-	SubscriptionID string     `json:"subscriptionId"`
-	SourceID       string     `json:"sourceId"`
-	TargetKind     string     `json:"targetKind"`
-	TargetID       string     `json:"targetId"`
-	TargetName     string     `json:"targetName,omitempty"`
-	Status         string     `json:"status"`
-	Attempts       int        `json:"attempts"`
-	ResultRef      string     `json:"resultRef,omitempty"`
-	Error          string     `json:"error,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
-	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
-	allowedScopes  []string
+	ID                string     `json:"id"`
+	EventID           string     `json:"eventId"`
+	SubscriptionID    string     `json:"subscriptionId,omitempty"`
+	RouteID           string     `json:"routeId,omitempty"`
+	RouteTargetID     string     `json:"routeTargetId,omitempty"`
+	InteractionID     string     `json:"interactionId,omitempty"`
+	Lane              string     `json:"lane,omitempty"`
+	SourceID          string     `json:"sourceId"`
+	TargetKind        string     `json:"targetKind"`
+	TargetID          string     `json:"targetId"`
+	TargetName        string     `json:"targetName,omitempty"`
+	Status            string     `json:"status"`
+	Attempts          int        `json:"attempts"`
+	ResultRef         string     `json:"resultRef,omitempty"`
+	Error             string     `json:"error,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
+	UpdatedAt         time.Time  `json:"updatedAt"`
+	FinishedAt        *time.Time `json:"finishedAt,omitempty"`
+	allowedScopes     []string
+	ingressAppID      string
+	ingressWSVerified bool
 }
 
-const deliveryFields = "id,event_id,subscription_id,source_id,target_kind,target_id,status,attempts,result_ref,last_error,created_at,updated_at,allowed_scopes"
+const deliveryFields = "id,event_id,coalesce(subscription_id,''),route_id,route_target_id,interaction_id,lane,source_id,target_kind,target_id,status,attempts,result_ref,last_error,created_at,updated_at,allowed_scopes,ingress_app_id,ingress_ws_verified"
 
 func scanDelivery(row pgx.Row) (d EventDelivery, err error) {
-	err = row.Scan(&d.ID, &d.EventID, &d.SubscriptionID, &d.SourceID, &d.TargetKind, &d.TargetID, &d.Status, &d.Attempts, &d.ResultRef, &d.Error, &d.CreatedAt, &d.UpdatedAt, &d.allowedScopes)
+	err = row.Scan(&d.ID, &d.EventID, &d.SubscriptionID, &d.RouteID, &d.RouteTargetID, &d.InteractionID, &d.Lane, &d.SourceID, &d.TargetKind, &d.TargetID, &d.Status, &d.Attempts, &d.ResultRef, &d.Error, &d.CreatedAt, &d.UpdatedAt, &d.allowedScopes, &d.ingressAppID, &d.ingressWSVerified)
 	return
 }
 
@@ -291,7 +360,7 @@ func (d EventDelivery) wire() EventDelivery {
 	switch d.Status {
 	case "delivering":
 		d.Status = "running"
-	case "succeeded", "failed", "paused_auth":
+	case "succeeded", "failed", "paused_auth", "skipped":
 		d.FinishedAt = &d.UpdatedAt
 	}
 	return d
@@ -370,6 +439,13 @@ func matchesEvent(filter EventFilterConfig, e PlatformEvent) bool {
 }
 
 func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitInput, hop int, root string, now time.Time) (PlatformEvent, bool, error) {
+	var sourceID string
+	if err := tx.QueryRow(ctx, "SELECT id FROM aib_event_sources WHERE id=$1 AND deleted_at IS NULL FOR SHARE", src.ID).Scan(&sourceID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = missing()
+		}
+		return PlatformEvent{}, false, err
+	}
 	id, err := newID("evt_")
 	if err != nil {
 		return PlatformEvent{}, false, err
@@ -387,10 +463,10 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 		root = id
 	}
 	e := PlatformEvent{ID: id, SourceID: src.ID, SourceName: src.Name, ProjectID: src.ProjectID, Scope: src.Scope, EventType: in.EventType,
-		Summary: in.Summary, Sender: in.Sender, Payload: in.Payload, Attachments: in.attachments, HopCount: hop, RootEventID: root, CircuitBroken: hop >= maxAutoHops, CreatedAt: now, allowedScopes: in.allowedScopes}
-	tag, err := tx.Exec(ctx, `INSERT INTO aib_events (id,source_id,scope,project_id,dedup_key,hop_count,root_event_id,sender,event_type,summary,payload,attachments,circuit_broken,created_at,allowed_scopes)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT(source_id,dedup_key) DO NOTHING`,
-		e.ID, src.ID, e.Scope, e.ProjectID, in.DedupKey, e.HopCount, e.RootEventID, e.Sender, e.EventType, e.Summary, e.Payload, e.Attachments, e.CircuitBroken, now, e.allowedScopes)
+		Summary: in.Summary, Sender: in.Sender, Payload: in.Payload, Attachments: in.attachments, HopCount: hop, RootEventID: root, CircuitBroken: hop >= maxAutoHops, SchemaVersion: 1, SubjectKind: in.subjectKind, SubjectID: in.subjectID, CausationID: in.causationID, CreatedAt: now, allowedScopes: in.allowedScopes}
+	tag, err := tx.Exec(ctx, `INSERT INTO aib_events (id,source_id,scope,project_id,dedup_key,hop_count,root_event_id,sender,event_type,summary,payload,attachments,circuit_broken,created_at,allowed_scopes,subject_kind,subject_id,causation_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT(source_id,dedup_key) DO NOTHING`,
+		e.ID, src.ID, e.Scope, e.ProjectID, in.DedupKey, e.HopCount, e.RootEventID, e.Sender, e.EventType, e.Summary, e.Payload, e.Attachments, e.CircuitBroken, now, e.allowedScopes, e.SubjectKind, e.SubjectID, e.CausationID)
 	if err != nil {
 		return e, false, err
 	}
@@ -424,8 +500,11 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 		if err != nil {
 			return e, false, err
 		}
-		batch.Queue(`INSERT INTO aib_event_deliveries(id,event_id,subscription_id,source_id,target_kind,target_id,status,next_retry_at,created_at,updated_at)
-  VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$7,$7)`, delivery, e.ID, sub.ID, src.ID, sub.TargetKind, sub.TargetID, now)
+		batch.Queue(`INSERT INTO aib_event_deliveries(id,event_id,subscription_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at)
+  VALUES($1,$2,$3,$4,$5,$6,'realtime','pending',$7,$7,$7)`, delivery, e.ID, sub.ID, src.ID, sub.TargetKind, sub.TargetID, now)
+	}
+	if err := enqueueRouteDeliveriesTx(ctx, tx, batch, src, e, in, now); err != nil {
+		return e, false, err
 	}
 	return e, false, tx.SendBatch(ctx, batch).Close()
 }
@@ -437,6 +516,7 @@ func (s *Server) persistMessageEvent(ctx context.Context, src EventSource, in ev
 	})
 	if err == nil {
 		s.messages.signal()
+		s.messages.signalBulk()
 	}
 	return
 }

@@ -42,3 +42,7 @@ ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS root_event_id TEXT NOT NULL
 ALTER TABLE aib_scripts ADD COLUMN IF NOT EXISTS milestones JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS progress JSONB;
 ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS triggered_by_session_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS queue_priority SMALLINT NOT NULL DEFAULT 0;
+UPDATE aib_script_runs SET queue_priority=-1 WHERE status='queued' AND triggered_by_kind='batch' AND queue_priority=0;
+CREATE INDEX IF NOT EXISTS aib_script_runs_queued_priority ON aib_script_runs(script_id,queue_priority DESC,enqueue_seq) WHERE status='queued';

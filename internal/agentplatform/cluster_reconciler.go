@@ -263,6 +263,8 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 						r.RuntimeTokenHash = ""
 						r.Session.Status = "error"
 						r.Session.Error = "K8s Worker 已离线；可从最后一次平台归档恢复。"
+						s.appendSessionCancellation(r)
+						s.appendSessionLifecycle(r, workerID, "session.failed", "Session failed")
 					}
 				}
 				for _, c := range next.Commands {
@@ -572,6 +574,7 @@ func (s *Server) failUnavailableClusterSessions(st *state, id string) error {
 		if record.Session.NativeSessionID != "" || record.Session.PlatformArchived {
 			record.Session.Status = "interrupted"
 		}
+		s.appendSessionCancellation(record)
 		record.Session.Error = "K8s 弹性节点拉起失败：" + reason
 		record.Session.UpdatedAt = s.now().UTC()
 		if err := s.systemEvent(record, "error", record.Session.Error, nil); err != nil {

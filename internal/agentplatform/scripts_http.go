@@ -581,7 +581,10 @@ func (s *Server) scriptLogs(ctx context.Context, r *http.Request, run ScriptRun)
 	return 200, map[string]any{"run": run, "chunks": chunks, "nextSeq": after}, rows.Err()
 }
 
+const scriptRunBulkPredicate = `(queue_priority<0 OR triggered_by_kind IN ('batch','bulk'))`
+
 type scriptRunOrigin struct {
+	bulk                                           bool
 	user, kind, triggerEvent, rootEvent, sessionID string
 	hop                                            int
 	scopes                                         []string
@@ -613,8 +616,13 @@ func (s *Server) enqueueScript(ctx context.Context, tx pgx.Tx, d ScriptDetail, i
 			return ScriptRun{}, err
 		}
 	}
+	bulk := origin.bulk || origin.kind == "batch" || origin.kind == "bulk"
 	if d.ConcurrencyPolicy == "cancel_previous" {
-		if err := s.cancelScripts(ctx, tx, canceled, "script_id=$2", "canceled", d.ID); err != nil {
+		where := "script_id=$2"
+		if bulk {
+			where += " AND " + scriptRunBulkPredicate
+		}
+		if err := s.cancelScripts(ctx, tx, canceled, where, "canceled", d.ID); err != nil {
 			return ScriptRun{}, err
 		}
 	}
@@ -637,10 +645,14 @@ func (s *Server) enqueueScript(ctx context.Context, tx pgx.Tx, d ScriptDetail, i
 	if len(d.Milestones) > 0 {
 		r.Progress = initialScriptProgress(d.Milestones, now)
 	}
+	priority := 0
+	if bulk {
+		priority = -1
+	}
 	_, err := tx.Exec(ctx, `INSERT INTO aib_script_runs (id,script_id,script_version,project_id,triggered_by_kind,triggered_by_user,hop_count,
-		status,input_payload,created_at,owner_id,authorized_by,definition,requested_machine,branch,request_hash,trigger_event_id,root_event_id,allowed_scopes,progress,triggered_by_session_id)
-		VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
-		id, d.ID, d.Version, d.ProjectID, origin.kind, origin.user, origin.hop, in.Input, now, d.OwnerID, authority, d, machine, branch, hash, origin.triggerEvent, origin.rootEvent, scopes, r.Progress, r.TriggeredBySessionID)
+		status,input_payload,created_at,owner_id,authorized_by,definition,requested_machine,branch,request_hash,trigger_event_id,root_event_id,allowed_scopes,progress,triggered_by_session_id,queue_priority)
+		VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+		id, d.ID, d.Version, d.ProjectID, origin.kind, origin.user, origin.hop, in.Input, now, d.OwnerID, authority, d, machine, branch, hash, origin.triggerEvent, origin.rootEvent, scopes, r.Progress, r.TriggeredBySessionID, priority)
 	return r, err
 }
 

@@ -9,6 +9,19 @@ import (
 	"unicode"
 )
 
+type nativePermissionRequest struct {
+	RequestID string                   `json:"requestId"`
+	Title     string                   `json:"title"`
+	Details   map[string]any           `json:"details,omitempty"`
+	Options   []nativePermissionOption `json:"options"`
+}
+
+type nativePermissionOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"`
+}
+
 func (s *Server) events(st *state, r *http.Request, raw []byte) (int, any, error) {
 	record := st.Sessions[r.PathValue("id")]
 	if record == nil {
@@ -152,6 +165,7 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 		// Keep their history, but require explicit terminal confirmation.
 		if live && (current.Status != "closing" || terminal(data.Status)) {
 			if terminal(data.Status) {
+				s.appendSessionCancellation(record)
 				if err := s.denyDevicePermissions(st, record); err != nil {
 					return err
 				}
@@ -181,6 +195,14 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 					current.Status = data.Status
 				}
 			}
+			if !pendingMessage && effectiveStatus != data.Status {
+				switch {
+				case data.Status == "idle" && (record.TurnStarted || effectiveStatus == "running" || effectiveStatus == "waiting_permission"):
+					s.appendSessionLifecycle(record, incoming.EventID, "session.turn.completed", "Session turn completed")
+				case data.Status == "error":
+					s.appendSessionLifecycle(record, incoming.EventID, "session.failed", "Session failed")
+				}
+			}
 			if data.Status == "running" {
 				record.TurnStarted = true
 			}
@@ -190,6 +212,9 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 			record.Hibernated = data.Status == "idle" && data.Hibernated
 			if data.Status == "closed" {
 				record.TempDeviceGrants = nil
+			}
+			if terminal(data.Status) && len(record.PendingPermissions) > 0 {
+				record.PendingPermissions = map[string][]string{}
 			}
 		}
 	case "native_session":
@@ -219,44 +244,76 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 			}
 		}
 	case "permission_request":
-		var data struct {
-			RequestID string         `json:"requestId"`
-			Title     string         `json:"title"`
-			Details   map[string]any `json:"details,omitempty"`
-			Options   []struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-				Kind string `json:"kind,omitempty"`
-			} `json:"options"`
-		}
+		var data nativePermissionRequest
 		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) || !label(data.Title, 2048) || len(data.Options) == 0 || len(data.Options) > 32 {
 			return invalid("permission_request needs a safe requestId, title and 1..32 options.")
 		}
 		seen := map[string]bool{}
 		options := make([]string, 0, len(data.Options))
+		optionMetas := make([]PermissionOptionMeta, 0, len(data.Options))
 		for _, option := range data.Options {
 			if !safeID(option.ID) || !label(option.Name, 256) || !bounded(option.Kind, 128) || seen[option.ID] {
 				return invalid("Permission options must have unique safe ids and bounded names.")
 			}
 			seen[option.ID] = true
 			options = append(options, option.ID)
+			optionMetas = append(optionMetas, PermissionOptionMeta{
+				ID:              option.ID,
+				Name:            option.Name,
+				Kind:            option.Kind,
+				ExternalAllowed: permissionOptionExternalAllowed(data.RequestID, option.ID, option.Kind),
+			})
 		}
-		if live && current.Status != "closing" {
+		if live && current.ArchivedAt == nil && current.Status != "closing" {
 			if _, exists := record.PendingPermissions[data.RequestID]; exists {
 				return conflict("A permission request identity cannot be reused.")
 			}
 			record.PendingPermissions[data.RequestID] = options
+			if record.PendingPermissionDetails == nil {
+				record.PendingPermissionDetails = map[string]PendingPermissionMeta{}
+			}
+			now := s.now().UTC()
+			record.PendingPermissionDetails[data.RequestID] = PendingPermissionMeta{
+				RequestID: data.RequestID,
+				Title:     data.Title,
+				Details:   data.Details,
+				Options:   optionMetas,
+				CreatedAt: now,
+			}
+			s.appendSessionOutbox(record, SessionMessageOutbox{
+				Key:           "session:" + current.ID + ":perm:" + data.RequestID + ":open",
+				Kind:          "permission_open",
+				RequestID:     data.RequestID,
+				Title:         data.Title,
+				Details:       data.Details,
+				Options:       optionMetas,
+				CreatedAt:     now,
+				AllowedScopes: sessionAutomationScopes(record),
+				HopCount:      sessionMessageHop(record), RootEventID: record.AutoRootEventID,
+			})
+			s.markSessionOutboxDirty()
 			current.Status = "waiting_permission"
 		}
 	case "permission_resolved":
 		var data struct {
 			RequestID string `json:"requestId"`
+			OptionID  string `json:"optionId"`
 		}
-		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) {
+		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) || data.OptionID != "" && !safeID(data.OptionID) {
 			return invalid("permission_resolved needs a safe requestId.")
 		}
 		if live {
 			delete(record.PendingPermissions, data.RequestID)
+			delete(record.PendingPermissionDetails, data.RequestID)
+			s.appendSessionOutbox(record, SessionMessageOutbox{
+				Key:       "session:" + current.ID + ":perm:" + data.RequestID + ":resolved",
+				Kind:      "permission_resolved",
+				RequestID: data.RequestID,
+				OptionID:  data.OptionID,
+				Via:       "runtime",
+				CreatedAt: s.now().UTC(),
+			})
+			s.markSessionOutboxDirty()
 		}
 	case "error":
 		if live && record.PendingPoolSwitch == nil {
@@ -295,5 +352,9 @@ func (s *Server) systemEvent(record *sessionRecord, kind, text string, data map[
 	}
 	record.Events = append(record.Events, Event{IncomingEvent: incoming, Sequence: int64(len(record.Events) + 1), SessionID: record.Session.ID})
 	record.EventHashes[id] = digest(encoded)
+	if kind == "error" && record.Session.Status == "error" {
+		s.appendSessionCancellation(record)
+		s.appendSessionLifecycle(record, id, "session.failed", "Session failed")
+	}
 	return nil
 }

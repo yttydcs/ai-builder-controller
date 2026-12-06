@@ -93,6 +93,7 @@ type ScriptRun struct {
 	FinishedAt                                                    *time.Time         `json:"finishedAt,omitempty"`
 	Progress                                                      *ScriptRunProgress `json:"progress,omitempty"`
 	TriggeredBySessionID                                          string             `json:"-"`
+	queuePriority                                                 int
 	enqueued                                                      bool
 	ownerID, authorizedBy                                         string
 	definition                                                    json.RawMessage
@@ -111,7 +112,7 @@ type ScriptLogChunk struct {
 }
 
 const scriptFields = "id,scope,project_id,owner_id,name,description,runtime,exec_mode,code,repo_branch,machine_id,concurrency_policy,max_parallel,timeout_seconds,env_vars,cron_enabled,cron_expr,cron_tz,next_fire_at,authorized_by,on_failure_source_id,version,created_at,updated_at,allowed_scopes,milestones"
-const scriptRunFields = "id,script_id,script_version,project_id,triggered_by_kind,triggered_by_user,trigger_event_id,hop_count,machine_id,worker_machine_id,machine_name,status,exit_code,error_message,commit_sha,input_payload,log_bytes,created_at,started_at,finished_at,owner_id,authorized_by,definition,requested_machine,branch,instance_id,dispatched_at,deadline_at,event_seq,cancel_ack,cancel_reason,log_truncated,request_hash,payload_sent,allowed_scopes,root_event_id,progress,triggered_by_session_id"
+const scriptRunFields = "id,script_id,script_version,project_id,triggered_by_kind,triggered_by_user,trigger_event_id,hop_count,machine_id,worker_machine_id,machine_name,status,exit_code,error_message,commit_sha,input_payload,log_bytes,created_at,started_at,finished_at,owner_id,authorized_by,definition,requested_machine,branch,instance_id,dispatched_at,deadline_at,event_seq,cancel_ack,cancel_reason,log_truncated,request_hash,payload_sent,allowed_scopes,root_event_id,progress,triggered_by_session_id,queue_priority"
 
 var scriptRunMetadataFields = strings.Replace(strings.Replace(scriptRunFields, ",input_payload,", ",NULL::jsonb,", 1), ",definition,", ",NULL::jsonb,", 1)
 
@@ -126,7 +127,7 @@ func scanScriptRun(row pgx.Row) (r ScriptRun, err error) {
 	err = row.Scan(&r.ID, &r.ScriptID, &r.ScriptVersion, &r.ProjectID, &r.TriggeredByKind, &r.TriggeredByUser, &r.TriggerEventID, &r.HopCount,
 		&r.MachineID, &r.WorkerMachineID, &r.MachineName, &r.Status, &r.ExitCode, &r.ErrorMessage, &r.CommitSHA, &r.InputPayload, &r.LogBytes,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ownerID, &r.authorizedBy, &r.definition, &r.requestedMachine, &r.branch, &r.instance,
-		&r.dispatched, &r.deadline, &r.eventSeq, &r.cancelAck, &r.cancelReason, &r.logTruncated, &r.requestHash, &r.payloadSent, &r.allowedScopes, &r.RootEventID, &r.Progress, &r.TriggeredBySessionID)
+		&r.dispatched, &r.deadline, &r.eventSeq, &r.cancelAck, &r.cancelReason, &r.logTruncated, &r.requestHash, &r.payloadSent, &r.allowedScopes, &r.RootEventID, &r.Progress, &r.TriggeredBySessionID, &r.queuePriority)
 	return
 }
 

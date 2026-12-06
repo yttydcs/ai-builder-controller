@@ -37,6 +37,9 @@ func decodeFeishuEvent(raw []byte, botUserID string) (eventEmitInput, string, er
 		}
 		Message struct {
 			ID       string `json:"message_id"`
+			ParentID string `json:"parent_id"`
+			RootID   string `json:"root_id"`
+			ThreadID string `json:"thread_id"`
 			ChatID   string `json:"chat_id"`
 			ChatType string `json:"chat_type"`
 			Type     string `json:"message_type"`
@@ -53,6 +56,11 @@ func decodeFeishuEvent(raw []byte, botUserID string) (eventEmitInput, string, er
 	message := event.Message
 	sender := event.Sender.ID.OpenID
 	in.Sender, in.DedupKey = sender, message.ID
+	in.conversationKeys = []string{message.ParentID, message.RootID, message.ThreadID}
+	in.threadKey = message.ThreadID
+	if event.Sender.Type == "user" {
+		_ = json.Unmarshal(header["app_id"], &in.feishuAppID)
+	}
 	if in.DedupKey == "" {
 		_ = json.Unmarshal(header["event_id"], &in.DedupKey)
 	}
@@ -60,6 +68,10 @@ func decodeFeishuEvent(raw []byte, botUserID string) (eventEmitInput, string, er
 		return in, "", invalid("Bot events require a provider message ID or sender.")
 	}
 	in.Summary = feishuMessageSummary(message.Type, message.Content, message.Mentions, botUserID)
+	if message.Type == "text" || message.Type == "" {
+		in.feishuCode = feishuIdentityCode.FindString(in.Summary)
+		in.feishuChatType = message.ChatType
+	}
 	replyTo := ""
 	switch message.ChatType {
 	case "p2p":
@@ -71,14 +83,22 @@ func decodeFeishuEvent(raw []byte, botUserID string) (eventEmitInput, string, er
 	delete(payload, "token")
 	delete(header, "token")
 	payload["header"], _ = json.Marshal(header)
-	payload["ai_builder"], _ = json.Marshal(map[string]string{
+	meta := map[string]string{
 		"chatId": message.ChatID, "chatType": message.ChatType, "messageId": message.ID,
 		"senderOpenId": sender, "replyTo": replyTo, "quoteReplyTo": message.ID,
-	})
+	}
+	for key, value := range map[string]string{"parentId": message.ParentID, "rootId": message.RootID, "threadId": message.ThreadID} {
+		if value != "" {
+			meta[key] = value
+		}
+	}
+	payload["ai_builder"], _ = json.Marshal(meta)
 	var err error
 	in.Payload, err = json.Marshal(payload)
 	return in, sender, err
 }
+
+var feishuIdentityCode = regexp.MustCompile(`\bAIB-[A-Z2-7]{16}\b`)
 
 var feishuMentionPlaceholder = regexp.MustCompile(`[ \t]*@_user_[0-9]+[ \t]*`)
 

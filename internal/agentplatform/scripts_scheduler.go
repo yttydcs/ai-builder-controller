@@ -71,7 +71,14 @@ func scriptMachineWorkspace(st *state, d ScriptDetail, logical, worker *machineR
 	return scriptWorkspace{}, false
 }
 
-func (s *Server) pickScriptMachine(st *state, d ScriptDetail, run ScriptRun) (logical, worker *machineRecord) {
+func scriptExecutorHasCapacity(limit, occupied int, bulk bool) bool {
+	if bulk && limit > 1 {
+		limit--
+	}
+	return occupied < limit
+}
+
+func (s *Server) pickScriptMachine(st *state, d ScriptDetail, run ScriptRun, bulk bool) (logical, worker *machineRecord) {
 	ids := sortedKeys(st.Machines)
 	if run.requestedMachine != "" {
 		ids = []string{run.requestedMachine}
@@ -100,7 +107,7 @@ func (s *Server) pickScriptMachine(st *state, d ScriptDetail, run ScriptRun) (lo
 			for _, workerID := range sortedKeys(st.Machines) {
 				w := st.Machines[workerID]
 				if w.HiddenClusterID != id || w.Draining || !w.Machine.ScriptExecution || !machineOnline(w.Machine, s.now()) ||
-					workerLiveSessions(st, workerID)+s.scriptActiveSlots(workerID) >= w.Machine.Capacity {
+					!scriptExecutorHasCapacity(w.Machine.Capacity, workerLiveSessions(st, workerID)+s.scriptActiveSlots(workerID), bulk) {
 					continue
 				}
 				if _, ok := scriptMachineWorkspace(st, d, m, w); ok {
@@ -115,7 +122,8 @@ func (s *Server) pickScriptMachine(st *state, d ScriptDetail, run ScriptRun) (lo
 		if !m.Machine.ScriptExecution || m.Draining {
 			continue
 		}
-		if machineOnline(m.Machine, s.now()) && occupiedSessionSlots(st, id)+s.scriptActiveSlots(id) < m.Machine.Capacity {
+		if machineOnline(m.Machine, s.now()) &&
+			scriptExecutorHasCapacity(m.Machine.Capacity, occupiedSessionSlots(st, id)+s.scriptActiveSlots(id), bulk) {
 			return m, m
 		}
 		if waiting == nil {
@@ -197,16 +205,17 @@ type scriptReservation struct {
 	id, script, project, user, authority, owner, logical, worker, instance, status string
 	deadline                                                                       *time.Time
 	payloadSent                                                                    bool
+	bulk                                                                           bool
 }
 
 func (s *Server) scriptReservations(ctx context.Context) ([]scriptReservation, error) {
 	rows, err := s.scripts.pg.Query(ctx, `SELECT id,script_id,project_id,triggered_by_user,authorized_by,owner_id,
-		machine_id,worker_machine_id,instance_id,status,deadline_at,payload_sent FROM aib_script_runs WHERE status IN `+scriptActiveStates)
+		machine_id,worker_machine_id,instance_id,status,deadline_at,payload_sent,`+scriptRunBulkPredicate+` FROM aib_script_runs WHERE status IN `+scriptActiveStates)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (r scriptReservation, err error) {
-		err = row.Scan(&r.id, &r.script, &r.project, &r.user, &r.authority, &r.owner, &r.logical, &r.worker, &r.instance, &r.status, &r.deadline, &r.payloadSent)
+		err = row.Scan(&r.id, &r.script, &r.project, &r.user, &r.authority, &r.owner, &r.logical, &r.worker, &r.instance, &r.status, &r.deadline, &r.payloadSent, &r.bulk)
 		return
 	})
 }
@@ -237,7 +246,8 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	active, byScript := map[string]int{}, map[string]int{}
+	active := map[string]int{}
+	byScript, bulkByScript := map[string]int{}, map[string]int{}
 	now := s.now().UTC()
 	for _, r := range reservations {
 		w := st.Machines[r.worker]
@@ -256,6 +266,9 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 		}
 		active[r.worker]++
 		byScript[r.script]++
+		if r.bulk {
+			bulkByScript[r.script]++
+		}
 		authorized := scriptRunAuthority(st, ScriptRun{ProjectID: r.project, TriggeredByUser: r.user, ownerID: r.owner, authorizedBy: r.authority}) &&
 			scriptMachineAllowed(st, ScriptDetail{OwnerID: r.owner, ProjectID: r.project}, r.authority, r.logical)
 		if r.status != "canceling" && (lost || !authorized || r.deadline != nil && !now.Before(*r.deadline)) {
@@ -270,8 +283,8 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 	}
 	d.active = active
 	rows, err := d.pg.Query(ctx, "SELECT "+scriptRunFields+` FROM (
-		SELECT DISTINCT ON(script_id) * FROM aib_script_runs WHERE status='queued' ORDER BY script_id,enqueue_seq
-	) head ORDER BY enqueue_seq`)
+		SELECT DISTINCT ON(script_id) * FROM aib_script_runs WHERE status='queued' ORDER BY script_id,queue_priority DESC,enqueue_seq
+	) head ORDER BY queue_priority DESC,enqueue_seq`)
 	if err != nil {
 		return err
 	}
@@ -297,10 +310,11 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 		if def.ConcurrencyPolicy == "parallel" {
 			limit = def.MaxParallel
 		}
-		if byScript[r.ScriptID] >= limit {
+		bulk := r.queuePriority < 0 || r.TriggeredByKind == "batch" || r.TriggeredByKind == "bulk"
+		if byScript[r.ScriptID] >= limit || bulk && limit > 1 && bulkByScript[r.ScriptID] >= limit-1 {
 			continue
 		}
-		logical, worker := s.pickScriptMachine(st, def, r)
+		logical, worker := s.pickScriptMachine(st, def, r, bulk)
 		if logical == nil {
 			continue
 		}
@@ -323,6 +337,9 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 		if tag.RowsAffected() > 0 {
 			active[worker.Machine.ID]++
 			byScript[r.ScriptID]++
+			if bulk {
+				bulkByScript[r.ScriptID]++
+			}
 			worker.LastActiveAt = now
 		}
 	}

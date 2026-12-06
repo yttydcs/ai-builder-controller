@@ -342,6 +342,12 @@ func (d *tableStore) commitTablePatchGroup(id string, patches []preparedTablePat
 	if err := updateTableMetadata(ctx, tx, t); err != nil {
 		return 0, false, err
 	}
+	t.collabNotice = tableRowWriteNotice(t, "patch", applied, updatedIDs, updates)
+	if d.messageRowsChanged != nil {
+		if err := d.messageRowsChanged(ctx, tx, t, actor, patches); err != nil {
+			return 0, false, err
+		}
+	}
 	tCommit := time.Now()
 	if err := tx.Commit(ctx); err != nil {
 		return 0, survivors > 1 && tablePatchCommitRejected(err), err
@@ -351,7 +357,6 @@ func (d *tableStore) commitTablePatchGroup(id string, patches []preparedTablePat
 			"prepareMs", tApply.Sub(started).Milliseconds(), "applyMs", tPersist.Sub(tApply).Milliseconds(),
 			"persistMs", tCommit.Sub(tPersist).Milliseconds(), "commitMs", time.Since(tCommit).Milliseconds())
 	}
-	t.collabNotice = tableRowWriteNotice(t, "patch", applied, updatedIDs, updates)
 	d.tableMutationCommitted(t, actor, "rows")
 	return t.Revision, false, nil
 }

@@ -22,6 +22,9 @@ func (s *Server) notifyRuntimeChanged() {
 		close(s.runtimeChanged)
 		s.runtimeChanged = nil
 	}
+	if s.messages != nil && s.messages.outboxDirty.Load() {
+		s.messages.signalOutbox()
+	}
 }
 func (s *Server) saveRuntimeState(next state) error {
 	encoded, err := json.Marshal(next)

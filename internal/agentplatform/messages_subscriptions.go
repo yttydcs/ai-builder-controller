@@ -68,6 +68,9 @@ func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src E
 	}
 	if remove {
 		_, err := db.Exec(ctx, "DELETE FROM aib_event_subscriptions WHERE id=$1", sub.ID)
+		if err == nil {
+			s.messages.refreshConsumerIndexAfterWrite(ctx)
+		}
 		return 200, map[string]bool{"ok": true}, err
 	}
 	var in eventSubscriptionInput
@@ -137,10 +140,17 @@ func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src E
 	}
 	sub.UpdatedAt = s.now()
 	if create {
-		return 201, map[string]any{"subscription": sub}, insertSubscription(ctx, db, sub)
+		err := insertSubscription(ctx, db, sub)
+		if err == nil {
+			s.messages.refreshConsumerIndexAfterWrite(ctx)
+		}
+		return 201, map[string]any{"subscription": sub}, err
 	}
 	_, err := db.Exec(ctx, `UPDATE aib_event_subscriptions SET name=$2,enabled=$3,filter=$4,target_config=$5,updated_at=$6,authorized_by=$7,paused_auth=$8,allowed_scopes=$9 WHERE id=$1`,
 		sub.ID, sub.Name, sub.Enabled, sub.Filter, sub.eventTargetConfig.stored(), sub.UpdatedAt, sub.authorizedBy, sub.Status == "paused_auth", sub.allowedScopes)
+	if err == nil {
+		s.messages.refreshConsumerIndexAfterWrite(ctx)
+	}
 	return 200, map[string]any{"subscription": sub}, err
 }
 
@@ -198,9 +208,17 @@ func (s *Server) suspendMemberSubscriptions(ctx context.Context, project, user s
 	}
 	_, err := s.messages.pg.Exec(ctx, `WITH suspended AS (
  UPDATE aib_event_subscriptions SET enabled=false,paused_auth=true,updated_at=$3 WHERE project_id=$1 AND authorized_by=$2 RETURNING id
+ ), route_targets AS (
+ UPDATE aib_route_targets t SET paused_auth=true,updated_at=$3 FROM aib_message_routes r
+ WHERE t.route_id=r.id AND r.project_id=$1 AND t.authorized_by=$2 RETURNING t.id
  ) UPDATE aib_event_deliveries SET status='paused_auth',last_error='Project authorization was removed.',updated_at=$3
- WHERE subscription_id IN (SELECT id FROM suspended) AND status IN ('pending','delivering')`, project, user, s.now())
-	return err
+ WHERE (subscription_id IN (SELECT id FROM suspended) OR route_target_id IN (SELECT id FROM route_targets))
+ AND status IN ('pending','delivering')`, project, user, s.now())
+	if err != nil {
+		return err
+	}
+	s.messages.refreshConsumerIndexAfterWrite(ctx)
+	return nil
 }
 
 var standardEventColumns = []struct {
@@ -268,6 +286,9 @@ func (s *Server) createStandardMessageTable(ctx context.Context, a moduleIdentit
 		}
 		return insertSubscription(ctx, tx, sub)
 	})
+	if err == nil {
+		s.messages.refreshConsumerIndexAfterWrite(ctx)
+	}
 	return 201, map[string]any{"table": table, "subscription": sub}, err
 }
 

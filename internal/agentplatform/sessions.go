@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -662,8 +663,9 @@ func (s *Server) permission(st *state, r *http.Request, raw []byte) (int, any, e
 	if !safeID(input.RequestID) || !safeID(input.OptionID) {
 		return 0, nil, invalid("Safe requestId and optionId values are required.")
 	}
+	source := runtimeSource(st, r)
 	if strings.HasPrefix(input.RequestID, "devperm_") {
-		if runtimeSource(st, r) != nil {
+		if source != nil {
 			return 0, nil, problem(403, "HUMAN_APPROVAL_REQUIRED", "Device execution approvals require human confirmation.")
 		}
 		if err := s.resolveDevicePermission(st, st.Sessions[r.PathValue("id")], input.RequestID, input.OptionID); err != nil {
@@ -675,25 +677,15 @@ func (s *Server) permission(st *state, r *http.Request, raw []byte) (int, any, e
 	if err != nil {
 		return 0, nil, err
 	}
-	if !record.Session.Capabilities.Permissions {
-		return 0, nil, problem(422, "UNSUPPORTED", "The negotiated Harness does not support permission responses.")
+	if source != nil && slices.Contains(record.PendingPermissions[input.RequestID], input.OptionID) &&
+		!pendingPermissionExternalAllowed(record, input.RequestID, input.OptionID) {
+		return 0, nil, problem(403, "HUMAN_APPROVAL_REQUIRED", "This permission option requires human confirmation.")
 	}
-	options := record.PendingPermissions[input.RequestID]
-	found := false
-	for _, option := range options {
-		if option == input.OptionID {
-			found = true
-		}
-	}
-	if !found || (record.Session.Status != "waiting_permission" && record.Session.Status != "running") {
-		return 0, nil, conflict("This request is not awaiting that option, or a response has already been submitted.")
-	}
-	command, err := s.queue(st, record, "permission", map[string]any{"requestId": input.RequestID, "optionId": input.OptionID})
+	command, err := s.submitNativePermissionLocked(st, record, input.RequestID, input.OptionID, actor(r).UserID, "web")
 	if err != nil {
 		return 0, nil, err
 	}
-	record.PendingPermissions[input.RequestID] = nil
-	if source := runtimeSource(st, r); source != nil && source.AutoHopCount > 0 {
+	if source != nil && source.AutoHopCount > 0 {
 		source.AutoHopCount--
 	}
 	return 202, map[string]string{"commandId": command.ID}, nil
@@ -705,6 +697,7 @@ func (s *Server) closeSession(st *state, r *http.Request, raw []byte) (int, any,
 		return 0, nil, err
 	}
 	if record := st.Sessions[r.PathValue("id")]; record != nil && record.WorktreeCleaned {
+		s.appendSessionCancellation(record)
 		record.Session.Status = "closed"
 		record.Session.UpdatedAt = s.now().UTC()
 		record.RuntimeTokenHash, record.TempDeviceGrants, record.Inbox = "", nil, nil
@@ -717,6 +710,7 @@ func (s *Server) closeSession(st *state, r *http.Request, raw []byte) (int, any,
 	if record.WaitingClusterWorker {
 		record.WaitingClusterWorker = false
 		record.PendingClusterMessage = nil
+		s.appendSessionCancellation(record)
 		record.Session.Status = "closed"
 		record.Hibernated = true
 		record.RuntimeTokenHash = ""
@@ -736,6 +730,7 @@ func (s *Server) closeSession(st *state, r *http.Request, raw []byte) (int, any,
 		return 0, nil, err
 	}
 	record.RuntimeTokenHash = ""
+	s.appendSessionCancellation(record)
 	if err := s.denyDevicePermissions(st, record); err != nil {
 		return 0, nil, err
 	}
@@ -814,6 +809,11 @@ func (s *Server) archiveSession(st *state, r *http.Request, raw []byte) (int, an
 	record.TempDeviceGrants = nil
 	record.Session.ArchivedAt = &now
 	record.Session.UpdatedAt = now
+	s.appendSessionCancellation(record)
+	if err := s.denyDevicePermissions(st, record); err != nil {
+		return 0, nil, err
+	}
+	clear(record.PendingPermissions)
 	m := st.Machines[executionMachineID(record)]
 	if !terminal(record.Session.Status) && !record.Hibernated && machineOnline(m.Machine, now) && record.InstanceID == m.Machine.InstanceID {
 		command, err := s.queue(st, record, "reclaim", map[string]any{})

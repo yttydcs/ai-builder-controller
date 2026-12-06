@@ -98,11 +98,15 @@ func (e channelHTTPError) Error() string {
 }
 
 func (d *messageStore) postChannelJSON(ctx context.Context, endpoint string, headers map[string]string, body any) ([]byte, error) {
+	return d.channelJSON(ctx, http.MethodPost, endpoint, headers, body)
+}
+
+func (d *messageStore) channelJSON(ctx context.Context, method, endpoint string, headers map[string]string, body any) ([]byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	r, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(raw))
+	r, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +152,7 @@ func (s *Server) sendChannel(ctx context.Context, c MessageChannel, in channelMe
 	db := s.messages.pg
 	if delivery != "" {
 		var prior string
-		err = db.QueryRow(ctx, "SELECT message_id FROM aib_channel_sends WHERE delivery_id=$1 AND status='succeeded'", delivery).Scan(&prior)
+		err = db.QueryRow(ctx, "SELECT message_id FROM aib_channel_sends WHERE id=$1 AND status='succeeded'", delivery).Scan(&prior)
 		if err == nil {
 			return prior, nil
 		}
@@ -166,6 +170,11 @@ func (s *Server) sendChannel(ctx context.Context, c MessageChannel, in channelMe
 	if !channelReady(c, cfg, false) {
 		return "", problem(422, "CHANNEL_UNCONFIGURED", "Complete the outbound channel configuration.")
 	}
+	if c.Provider == "email" && in.interactionID != "" && in.confirmOrigin != "" {
+		if err := s.attachEmailActions(ctx, cfg, &in, id); err != nil {
+			return "", err
+		}
+	}
 	messageID, sendErr := s.channelSendProvider(ctx, c, cfg, in, id)
 	now := s.now()
 	if sendErr != nil {
@@ -175,6 +184,7 @@ func (s *Server) sendChannel(ctx context.Context, c MessageChannel, in channelMe
 			sendErr = channelProviderError()
 		}
 	}
+	providerID := messageID
 	if messageID == "" && sendErr == nil {
 		messageID = id
 	}
@@ -185,11 +195,42 @@ func (s *Server) sendChannel(ctx context.Context, c MessageChannel, in channelMe
 		patch = map[string]any{"lastError": errorText}
 	}
 	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO aib_channel_sends(id,channel_id,delivery_id,message_id,status,last_error,created_at)
-   VALUES($1,$2,nullif($3,''),$4,$5,$6,$7)
-   ON CONFLICT (id) DO UPDATE SET message_id=excluded.message_id,status=excluded.status,last_error=excluded.last_error`,
-			id, c.ID, delivery, messageID, status, errorText, now); err != nil {
+		op, conversation, providerApp := "send", "", ""
+		if c.Provider == "feishu" {
+			providerApp = cfg.AppID
+			switch {
+			case strings.HasPrefix(in.To, "reply:") || strings.HasPrefix(in.To, "om_"):
+				op, conversation = "reply", strings.TrimPrefix(in.To, "reply:")
+			case strings.HasPrefix(in.To, "oc_"):
+				conversation = in.To
+			}
+		}
+		version := max(1, in.contentVersion)
+		var retryAt *time.Time
+		if in.interactionID != "" && providerID != "" && providerApp != "" {
+			var currentVersion int64
+			var currentStatus string
+			if err := tx.QueryRow(ctx, "SELECT version,status FROM aib_interactions WHERE id=$1 FOR UPDATE", in.interactionID).
+				Scan(&currentVersion, &currentStatus); err != nil {
+				return err
+			}
+			if currentVersion > int64(version) && currentStatus != "open" {
+				retryAt = &now
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO aib_channel_sends
+ (id,channel_id,delivery_id,message_id,status,last_error,created_at,provider_message_id,interaction_id,op,content_version,conversation_ref,recipient_ref,provider_app_id,card_retry_at)
+ VALUES($1,$2,nullif($3,''),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+ ON CONFLICT (id) DO UPDATE SET message_id=excluded.message_id,status=excluded.status,last_error=excluded.last_error,
+ provider_message_id=excluded.provider_message_id,content_version=excluded.content_version,card_retry_at=excluded.card_retry_at`,
+			id, c.ID, delivery, messageID, status, errorText, now, providerID, in.interactionID, op, version, conversation, in.To, providerApp, retryAt); err != nil {
 			return err
+		}
+		if c.Provider == "feishu" && providerID != "" && providerApp != "" && in.sessionID != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, providerID, in.sessionID, providerApp, now); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, "UPDATE aib_channels SET status_summary=status_summary || $3::jsonb WHERE id=$1 AND version=$2", c.ID, c.Version, patch)
 		return err
@@ -304,15 +345,11 @@ func (s *Server) sendFeishu(ctx context.Context, cfg channelConfig, in channelMe
 		body["content"] = value
 	}
 
-	raw, err := d.postChannelJSON(ctx, origin+"/open-apis/auth/v3/tenant_access_token/internal", nil, map[string]string{"app_id": cfg.AppID, "app_secret": cfg.AppSecret})
-	var auth struct {
-		Code  int
-		Token string `json:"tenant_access_token"`
+	token, err := s.feishuTenantToken(ctx, cfg)
+	if err != nil {
+		return "", err
 	}
-	if decodeErr := json.Unmarshal(raw, &auth); decodeErr != nil || err != nil || auth.Code != 0 || auth.Token == "" {
-		return "", feishuAuthError(auth.Code, err)
-	}
-	raw, err = d.postChannelJSON(ctx, endpoint, map[string]string{"Authorization": "Bearer " + auth.Token}, body)
+	raw, err := d.postChannelJSON(ctx, endpoint, map[string]string{"Authorization": "Bearer " + token}, body)
 	var result struct {
 		Code int
 		Data struct {
@@ -323,6 +360,18 @@ func (s *Server) sendFeishu(ctx context.Context, cfg channelConfig, in channelMe
 		return "", feishuSendError(result.Code, err)
 	}
 	return result.Data.ID, nil
+}
+
+func (s *Server) feishuTenantToken(ctx context.Context, cfg channelConfig) (string, error) {
+	raw, err := s.messages.postChannelJSON(ctx, "https://open.feishu.cn"+"/open-apis/auth/v3/tenant_access_token/internal", nil, map[string]string{"app_id": cfg.AppID, "app_secret": cfg.AppSecret})
+	var auth struct {
+		Code  int
+		Token string `json:"tenant_access_token"`
+	}
+	if decodeErr := json.Unmarshal(raw, &auth); decodeErr != nil || err != nil || auth.Code != 0 || auth.Token == "" {
+		return "", feishuAuthError(auth.Code, err)
+	}
+	return auth.Token, nil
 }
 
 func feishuCredentialCode(code int) bool {

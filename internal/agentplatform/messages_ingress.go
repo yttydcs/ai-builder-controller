@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -57,6 +58,8 @@ func (s *Server) handleMessageHook(w http.ResponseWriter, r *http.Request) {
 		hash := sha256.Sum256([]byte(token))
 		tokenAuthenticated = hmac.Equal([]byte(c.tokenHash), []byte(hex.EncodeToString(hash[:])))
 	}
+	var nonce string
+	var expiry time.Time
 	switch c.Provider {
 	case "webhook":
 		header := cfg.SignatureHeader
@@ -69,6 +72,7 @@ func (s *Server) handleMessageHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "feishu":
+		nonce, expiry = s.feishuSignedRequest(r, cfg, raw)
 		raw, err = verifyFeishuHook(r, cfg, raw, tokenAuthenticated)
 		if err != nil {
 			writeError(w, err)
@@ -79,6 +83,16 @@ func (s *Server) handleMessageHook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]string{"challenge": challenge.Challenge})
 			return
 		}
+		var action struct {
+			Header struct {
+				EventType string `json:"event_type"`
+			} `json:"header"`
+		}
+		if json.Unmarshal(raw, &action) == nil && action.Header.EventType == "card.action.trigger" {
+			writeError(w, webhookDenied())
+			return
+		}
+
 	case "dingtalk":
 		if !tokenAuthenticated && !s.verifyDingTalkHook(r, cfg) {
 			writeError(w, webhookDenied())
@@ -115,11 +129,21 @@ func (s *Server) handleMessageHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if in.Summary == "" {
-		writeJSON(w, 200, map[string]bool{"ok": true, "ignored": true})
-		return
+	var e PlatformEvent
+	var dedup bool
+	accept := func(ctx context.Context) error {
+		if in.Summary == "" {
+			return nil
+		}
+		var err error
+		e, dedup, err = s.receiveChannelEvent(ctx, c, cfg, in, senderID, nil)
+		return err
 	}
-	e, dedup, err := s.receiveChannelEvent(ctx, c, cfg, in, senderID, nil)
+	if nonce != "" && cfg.AppID != "" {
+		err = s.acceptSignedFeishuRequest(ctx, cfg.AppID, nonce, expiry, accept)
+	} else {
+		err = accept(ctx)
+	}
 	if err != nil {
 		writeError(w, messageDBError(err))
 		return
@@ -134,6 +158,64 @@ func (s *Server) handleMessageHook(w http.ResponseWriter, r *http.Request) {
 		status = 201
 	}
 	writeJSON(w, status, map[string]any{"ok": true, "event": e, "deduplicated": dedup})
+}
+
+func (s *Server) feishuSignedRequest(r *http.Request, cfg channelConfig, raw []byte) (string, time.Time) {
+	ts, nonce := r.Header.Get("X-Lark-Request-Timestamp"), r.Header.Get("X-Lark-Request-Nonce")
+	seconds, err := strconv.ParseInt(ts, 10, 64)
+	received := time.Unix(seconds, 0)
+	if cfg.EncryptKey == "" || err != nil || !label(nonce, 256) || s.now().Sub(received).Abs() > 5*time.Minute {
+		return "", time.Time{}
+	}
+	sum := sha256.Sum256(append([]byte(ts+nonce+cfg.EncryptKey), raw...))
+	if !hmac.Equal([]byte(hex.EncodeToString(sum[:])), []byte(r.Header.Get("X-Lark-Signature"))) {
+		return "", time.Time{}
+	}
+	return nonce, received.Add(5 * time.Minute)
+}
+
+// Reserve a signed request while processing it. Its nonce becomes a receipt
+// only after the downstream operation commits. A failed operation releases
+// the reservation and a crashed process leaves only a bounded lease.
+func (s *Server) acceptSignedFeishuRequest(ctx context.Context, appID, nonce string, expiry time.Time, accept func(context.Context) error) error {
+	id, err := newID("fclaim_")
+	if err != nil {
+		return err
+	}
+	now, proof := s.now(), digest([]byte(nonce))
+	db := s.messages.pg
+	tag, err := db.Exec(ctx, `WITH expired AS (
+ DELETE FROM aib_feishu_ingress_receipts WHERE (app_id,proof) IN (
+ SELECT app_id,proof FROM aib_feishu_ingress_receipts
+ WHERE expires_at<$4 AND (lease_until IS NULL OR lease_until<=$4) AND (app_id,proof)<>($1,$2)
+ ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED)
+ ) INSERT INTO aib_feishu_ingress_receipts(app_id,proof,expires_at,claim_id,lease_until) VALUES($1,$2,$3,$5,$6)
+ ON CONFLICT(app_id,proof) DO UPDATE SET expires_at=EXCLUDED.expires_at,claim_id=EXCLUDED.claim_id,lease_until=EXCLUDED.lease_until
+ WHERE aib_feishu_ingress_receipts.lease_until<=$4`, appID, proof, expiry, now, id, now.Add(time.Minute))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return webhookDenied()
+	}
+	business, cancelBusiness := context.WithTimeout(ctx, 30*time.Second)
+	err = accept(business)
+	cancelBusiness()
+	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelFinish()
+	if err != nil {
+		_, releaseErr := db.Exec(finish, "DELETE FROM aib_feishu_ingress_receipts WHERE app_id=$1 AND proof=$2 AND claim_id=$3", appID, proof, id)
+		return errors.Join(err, releaseErr)
+	}
+	tag, err = db.Exec(finish, `UPDATE aib_feishu_ingress_receipts SET claim_id='',lease_until=NULL
+ WHERE app_id=$1 AND proof=$2 AND claim_id=$3`, appID, proof, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return conflict("The Feishu request lease expired before it could be acknowledged.")
+	}
+	return nil
 }
 
 func verifyFeishuHook(r *http.Request, cfg channelConfig, raw []byte, tokenAuthenticated bool) ([]byte, error) {
@@ -153,7 +235,8 @@ func verifyFeishuHook(r *http.Request, cfg channelConfig, raw []byte, tokenAuthe
 			verified = verified || hmac.Equal([]byte(hex.EncodeToString(sum[:])), []byte(signature))
 		}
 	}
-	if envelope.Encrypt != "" {
+	encrypted := envelope.Encrypt != ""
+	if encrypted {
 		value, err := base64.StdEncoding.DecodeString(envelope.Encrypt)
 		if err != nil || len(value) < 2*aes.BlockSize || len(value)%aes.BlockSize != 0 || cfg.EncryptKey == "" {
 			return nil, webhookDenied()
@@ -183,7 +266,7 @@ func verifyFeishuHook(r *http.Request, cfg channelConfig, raw []byte, tokenAuthe
 	if verification == "" {
 		verification = cfg.Secret
 	}
-	if verification != "" && (cfg.EncryptKey == "" || envelope.Type == "url_verification") {
+	if verification != "" && (!encrypted || cfg.EncryptKey == "" || envelope.Type == "url_verification") {
 		token := envelope.Header.Token
 		if token == "" {
 			token = envelope.Token
@@ -280,6 +363,15 @@ func (s *Server) receiveChannelEvent(ctx context.Context, c MessageChannel, cfg 
 		}
 		return
 	}
+	if c.Provider == "feishu" && in.feishuCode != "" {
+		// Discard ownership codes from ordinary messages so they never enter
+		// route payloads or inboxes, including on rejected verification attempts.
+		if in.feishuStreamAuthenticated && in.feishuChatType == "p2p" && cfg.AppID != "" && in.feishuAppID == cfg.AppID &&
+			strings.HasPrefix(senderID, "ou_") && safeID(senderID) {
+			err = s.consumeFeishuIdentityChallenge(ctx, c, cfg, in)
+		}
+		return
+	}
 	err = pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
 		current, err := loadMessageChannel(ctx, tx, c.ID, true)
 		if err != nil {
@@ -308,6 +400,11 @@ func (s *Server) receiveChannelEvent(ctx context.Context, c MessageChannel, cfg 
 		if err != nil {
 			return err
 		}
+		if !dedup && c.Provider == "feishu" && cfg.AppID != "" && in.feishuAppID == cfg.AppID && len(in.conversationKeys) != 0 {
+			if err := s.linkFeishuReply(ctx, tx, c, cfg, in, e); err != nil {
+				return err
+			}
+		}
 		patch := map[string]any{"lastReceivedAt": s.now(), "status": "connected", "connected": true, "lastError": ""}
 		for k, v := range cursor {
 			patch[k] = v
@@ -319,4 +416,34 @@ func (s *Server) receiveChannelEvent(ctx context.Context, c MessageChannel, cfg 
 		s.messages.signal()
 	}
 	return
+}
+
+func (s *Server) linkFeishuReply(ctx context.Context, tx pgx.Tx, c MessageChannel, cfg channelConfig, in eventEmitInput, event PlatformEvent) error {
+	var sessionID string
+	err := tx.QueryRow(ctx, `SELECT session_id FROM aib_conversation_links
+ WHERE channel_id=$1 AND app_id=$2 AND thread_key=ANY($3)
+ ORDER BY array_position($3,thread_key) LIMIT 1`, c.ID, cfg.AppID, in.conversationKeys).Scan(&sessionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	for _, key := range []string{in.DedupKey, in.threadKey} {
+		if in.feishuStreamAuthenticated && key != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, key, sessionID, cfg.AppID, now); err != nil {
+				return err
+			}
+		}
+	}
+	id, err := newID("dlv_")
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO aib_event_deliveries
+ (id,event_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at,ingress_app_id,ingress_ws_verified)
+ VALUES($1,$2,$3,'session',$4,'realtime','pending',$5,$5,$5,$6,$7)`, id, event.ID, event.SourceID, sessionID, now, cfg.AppID, in.feishuStreamAuthenticated)
+	return err
 }

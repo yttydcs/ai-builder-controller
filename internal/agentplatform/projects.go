@@ -827,6 +827,7 @@ func (s *Server) stopUnboundSession(st *state, record *sessionRecord, hadClose b
 		}
 	}
 	record.Session.Status = "interrupted"
+	s.appendSessionCancellation(record)
 	if err := s.denyDevicePermissions(st, record); err != nil {
 		return err
 	}
