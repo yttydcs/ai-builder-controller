@@ -197,3 +197,115 @@ jobs:
           else
             gh release create "${TAG}" dist-bin/* --title "${TAG}" --generate-notes
           fi
+      - name: Send Feishu release approval card (optional)
+        if: env.PUBLISH_ELIGIBLE == 'true' && env.ACR_ENABLED == 'true'
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_RELEASE_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_RELEASE_APP_SECRET }}
+          FEISHU_RECEIVE_ID: ${{ secrets.FEISHU_RELEASE_RECEIVE_ID }}
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          COMMIT_ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${FEISHU_APP_ID}" ] || [ -z "${FEISHU_APP_SECRET}" ] || [ -z "${FEISHU_RECEIVE_ID}" ]; then
+            echo "Feishu release notification secrets not configured; skipping."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          app_id = os.environ["FEISHU_APP_ID"]
+          app_secret = os.environ["FEISHU_APP_SECRET"]
+          receive_id = os.environ["FEISHU_RECEIVE_ID"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "main")
+          sha = os.environ.get("GITHUB_SHA", "")[:7]
+          commit_title = (os.environ.get("COMMIT_MSG", "").splitlines() or ["(no message)"])[0][:120]
+          actor = os.environ.get("COMMIT_ACTOR", "")
+          run_url = os.environ.get("RUN_URL", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          tag = ref_name if ref_name.startswith("v") else f"sha-{sha}"
+          for line in os.environ.get("META_TAGS", "").splitlines():
+              if ":sha-" in line and not ref_name.startswith("v"):
+                  tag = line.rsplit(":", 1)[1].strip()
+                  break
+
+          def post(url, payload, token=None):
+              hdr = {"Content-Type": "application/json"}
+              if token:
+                  hdr["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=hdr)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          tok_resp = post(
+              "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+              {"app_id": app_id, "app_secret": app_secret},
+          )
+          if tok_resp.get("code") != 0:
+              raise SystemExit(f"Feishu auth failed: code={tok_resp.get('code')} msg={tok_resp.get('msg')}")
+          token = tok_resp["tenant_access_token"]
+
+          receive_type = "chat_id" if receive_id.startswith("oc_") else "open_id"
+          card = {
+              "config": {"wide_screen_mode": True, "update_multi": True},
+              "header": {
+                  "template": "blue",
+                  "title": {"tag": "plain_text", "content": f"📦 Controller 构建完成 · 待确认发版 ({tag})"},
+              },
+              "elements": [
+                  {
+                      "tag": "div",
+                      "text": {
+                          "tag": "lark_md",
+                          "content": (
+                              f"**仓库**：`{repo}`\n"
+                              f"**分支/标签**：`{ref_name}`\n"
+                              f"**提交**：`{sha}` · {commit_title}\n"
+                              f"**提交人**：{actor}\n"
+                              f"**镜像标签**：`ai-builder-controller:{tag}`（已推至杭州阿里云 ACR）\n"
+                              f"**CI 记录**：[查看 GitHub Actions]({run_url})"
+                          ),
+                      },
+                  },
+                  {"tag": "hr"},
+                  {
+                      "tag": "action",
+                      "actions": [
+                          {
+                              "tag": "button",
+                              "type": "primary",
+                              "text": {"tag": "plain_text", "content": f"✅ 发布到湖北正式服 ({tag})"},
+                              "value": {"action": "deploy", "service": "controller", "tag": tag},
+                          },
+                          {
+                              "tag": "button",
+                              "type": "danger",
+                              "text": {"tag": "plain_text", "content": "⏪ 回滚上一版"},
+                              "value": {"action": "rollback", "service": "controller"},
+                          },
+                          {
+                              "tag": "button",
+                              "type": "default",
+                              "text": {"tag": "plain_text", "content": "📊 查看状态"},
+                              "value": {"action": "status"},
+                          },
+                      ],
+                  },
+                  {
+                      "tag": "note",
+                      "elements": [{"tag": "plain_text", "content": "点击发布后由湖北独立服务 aib-release-bot 拉取镜像、重启容器并校验 /healthz（失败自动回滚）"}],
+                  },
+              ],
+          }
+
+          send_resp = post(
+              f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={receive_type}",
+              {"receive_id": receive_id, "msg_type": "interactive", "content": json.dumps(card, ensure_ascii=False)},
+              token=token,
+          )
+          if send_resp.get("code") != 0:
+              raise SystemExit(f"Feishu send card failed: code={send_resp.get('code')} msg={send_resp.get('msg')}")
+          print(f"Sent Feishu release approval card for controller:{tag}")
+          PY
