@@ -233,8 +233,13 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 				return "", false, err
 			}
 			if c.Provider == "feishu" {
+				if item.SubjectName == "" {
+					if rec := st.Sessions[item.SubjectID]; rec != nil {
+						item.SubjectName = rec.Session.Title
+					}
+				}
 				callbacks := channelCapabilities(c, cfg).CardCallback && channelCapabilities(c, cfg).UpdateCard
-				in.Payload, err = json.Marshal(map[string]any{"msg_type": "interactive", "card": feishuInteractionCard(item, callbacks)})
+				in.Payload, err = json.Marshal(map[string]any{"msg_type": "interactive", "card": feishuInteractionCardWithOrigin(item, callbacks, s.auth.publicOrigin)})
 				if err != nil {
 					return "", false, err
 				}

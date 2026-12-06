@@ -22,6 +22,31 @@ type nativePermissionOption struct {
 	Kind string `json:"kind,omitempty"`
 }
 
+func normalizePermissionTitle(raw string) string {
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range strings.TrimSpace(raw) {
+		if r == 0 || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return ""
+		}
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	normalized := strings.TrimSpace(b.String())
+	if normalized == "" {
+		return ""
+	}
+	normalized, _ = truncateRunes(normalized, 2047)
+	return normalized
+}
+
 func (s *Server) events(st *state, r *http.Request, raw []byte) (int, any, error) {
 	record := st.Sessions[r.PathValue("id")]
 	if record == nil {
@@ -245,9 +270,14 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 		}
 	case "permission_request":
 		var data nativePermissionRequest
-		if err := decodeMap(incoming.Data, &data); err != nil || !safeID(data.RequestID) || !label(data.Title, 2048) || len(data.Options) == 0 || len(data.Options) > 32 {
+		if err := decodeMap(incoming.Data, &data); err != nil {
 			return invalid("permission_request needs a safe requestId, title and 1..32 options.")
 		}
+		data.Title = normalizePermissionTitle(data.Title)
+		if !safeID(data.RequestID) || !label(data.Title, 2048) || len(data.Options) == 0 || len(data.Options) > 32 {
+			return invalid("permission_request needs a safe requestId, title and 1..32 options.")
+		}
+		incoming.Data["title"] = data.Title
 		seen := map[string]bool{}
 		options := make([]string, 0, len(data.Options))
 		optionMetas := make([]PermissionOptionMeta, 0, len(data.Options))
