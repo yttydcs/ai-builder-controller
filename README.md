@@ -2,8 +2,9 @@
 
 # AI Builder Controller
 
-**One control plane. Every coding agent. Every machine.**<br/>
-一个控制面，统一调度你所有机器上的所有编码 Agent。
+**English** · [简体中文](README.zh-CN.md)
+
+**One control plane. Every coding agent. Every machine.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yttydcs/ai-builder-controller/ci.yml?branch=main&label=CI&logo=githubactions)](https://github.com/yttydcs/ai-builder-controller/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/yttydcs/ai-builder-controller?sort=date&logo=github)](https://github.com/yttydcs/ai-builder-controller/releases/latest) [![Go 1.25](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)](go.mod) [![GHCR](https://img.shields.io/badge/GHCR-controller-2496ED?logo=docker&logoColor=white)](https://github.com/yttydcs/ai-builder-controller/releases/tag/v0.0.0) [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
