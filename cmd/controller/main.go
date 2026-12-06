@@ -20,6 +20,11 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Printf("ai-builder-controller %s (channel=%s commit=%s built=%s)\n",
+			agentplatform.BuildVersion, agentplatform.BuildChannel, agentplatform.BuildCommit, agentplatform.BuildTime)
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("controller stopped", "error", err)
 		os.Exit(1)
@@ -74,7 +79,7 @@ func run() error {
 	defer stop()
 	failures := make(chan error, 1)
 	go func() {
-		slog.Info("starting agent platform controller", "address", address)
+		slog.Info("starting agent platform controller", "address", address, "version", agentplatform.BuildVersion, "channel", agentplatform.BuildChannel)
 		if certFile != "" {
 			failures <- server.ListenAndServeTLS(certFile, keyFile)
 		} else {

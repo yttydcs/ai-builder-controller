@@ -95,9 +95,19 @@ jobs:
       - name: Build multi-platform binaries (GOAMD64=v1)
         run: |
           mkdir -p dist-bin
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-bin/ai-builder-controller-linux-amd64 ./cmd/controller
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist-bin/ai-builder-controller-linux-arm64 ./cmd/controller
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-bin/ai-builder-controller-windows-amd64.exe ./cmd/controller
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_CHANNEL="stable"
+            APP_VERSION="${GITHUB_REF_NAME}"
+          else
+            RELEASE_CHANNEL="dev"
+            APP_VERSION="dev-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          fi
+          LDFLAGS="-s -w -X github.com/ai-builder/controller/internal/agentplatform.BuildVersion=${APP_VERSION} -X github.com/ai-builder/controller/internal/agentplatform.BuildChannel=${RELEASE_CHANNEL} -X github.com/ai-builder/controller/internal/agentplatform.BuildCommit=${SHORT_SHA} -X github.com/ai-builder/controller/internal/agentplatform.BuildTime=${BUILD_TIME}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-linux-amd64 ./cmd/controller
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-linux-arm64 ./cmd/controller
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-windows-amd64.exe ./cmd/controller
           (cd dist-bin && sha256sum * > SHA256SUMS)
           cat dist-bin/SHA256SUMS
       - uses: actions/upload-artifact@v4
@@ -116,7 +126,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Resolve image names and publish eligibility
+      - name: Resolve image names, version channel, and publish eligibility
         env:
           ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
           ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
@@ -125,8 +135,19 @@ jobs:
         run: |
           IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}/controller"
           echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
-          SHORT_SHA="${GITHUB_SHA::12}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_CHANNEL="stable"
+            APP_VERSION="${GITHUB_REF_NAME}"
+          else
+            RELEASE_CHANNEL="dev"
+            APP_VERSION="dev-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          fi
           echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "BUILD_TIME=${BUILD_TIME}" >> "$GITHUB_ENV"
+          echo "RELEASE_CHANNEL=${RELEASE_CHANNEL}" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
           ELIGIBLE="false"
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && { [ "${GITHUB_REF}" = "refs/heads/main" ] || [[ "${GITHUB_REF}" == refs/tags/v* ]]; }; then
             ELIGIBLE="true"
@@ -165,8 +186,15 @@ jobs:
           images: ${{ env.ALL_IMAGES }}
           tags: |
             type=sha,prefix=sha-,format=short
+            type=raw,value=${{ env.APP_VERSION }},enable=${{ env.RELEASE_CHANNEL == 'dev' }}
+            type=raw,value=dev,enable=${{ env.RELEASE_CHANNEL == 'dev' }}
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=tag
+            type=raw,value=stable,enable=${{ env.RELEASE_CHANNEL == 'stable' }}
+          labels: |
+            org.opencontainers.image.version=${{ env.APP_VERSION }}
+            org.ai-builder.version=${{ env.APP_VERSION }}
+            org.ai-builder.channel=${{ env.RELEASE_CHANNEL }}
       - name: Build (and push on main/tag) multi-arch image
         uses: docker/build-push-action@v6
         with:
@@ -176,6 +204,11 @@ jobs:
           push: ${{ env.PUBLISH_ELIGIBLE == 'true' }}
           provenance: false
           sbom: false
+          build-args: |
+            APP_VERSION=${{ env.APP_VERSION }}
+            APP_CHANNEL=${{ env.RELEASE_CHANNEL }}
+            APP_COMMIT=${{ env.SHORT_SHA }}
+            BUILD_TIME=${{ env.BUILD_TIME }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -225,11 +258,14 @@ jobs:
           run_url = os.environ.get("RUN_URL", "")
           repo = os.environ.get("GITHUB_REPOSITORY", "")
 
-          tag = ref_name if ref_name.startswith("v") else f"sha-{sha}"
-          for line in os.environ.get("META_TAGS", "").splitlines():
-              if ":sha-" in line and not ref_name.startswith("v"):
-                  tag = line.rsplit(":", 1)[1].strip()
-                  break
+          # Use the exact immutable version tag (vX.Y.Z for stable, dev-<run>-<sha> for dev)
+          channel = os.environ.get("RELEASE_CHANNEL", "dev")
+          tag = os.environ.get("APP_VERSION") or (ref_name if ref_name.startswith("v") else f"sha-{sha}")
+          is_stable = channel == "stable"
+          header_template = "green" if is_stable else "blue"
+          channel_badge = "🏆 稳定版 (stable)" if is_stable else "🧪 快速迭代版 (dev)"
+          header_title = f"🏆 [稳定版] Controller {tag} · 待确认发版" if is_stable else f"🧪 [快速迭代] Controller {tag} · 待确认发版"
+          deploy_btn = f"🏆 发布稳定版到湖北 ({tag})" if is_stable else f"🧪 发布迭代版到湖北 ({tag})"
 
           def post(url, payload, token=None):
               hdr = {"Content-Type": "application/json"}
@@ -251,8 +287,8 @@ jobs:
           card = {
               "config": {"wide_screen_mode": True, "update_multi": True},
               "header": {
-                  "template": "blue",
-                  "title": {"tag": "plain_text", "content": f"📦 Controller 构建完成 · 待确认发版 ({tag})"},
+                  "template": header_template,
+                  "title": {"tag": "plain_text", "content": header_title},
               },
               "elements": [
                   {
@@ -260,11 +296,11 @@ jobs:
                       "text": {
                           "tag": "lark_md",
                           "content": (
-                              f"**仓库**：`{repo}`\n"
-                              f"**分支/标签**：`{ref_name}`\n"
-                              f"**提交**：`{sha}` · {commit_title}\n"
-                              f"**提交人**：{actor}\n"
-                              f"**镜像标签**：`ai-builder-controller:{tag}`（已推至杭州阿里云 ACR）\n"
+                              f"**发布通道**：{channel_badge}\n"
+                              f"**版本号**：`{tag}`\n"
+                              f"**仓库**：`{repo}` (`{ref_name}`)\n"
+                              f"**提交**：`{sha}` · {commit_title}（{actor}）\n"
+                              f"**镜像**：`ai-builder-controller:{tag}`（已推至杭州阿里云 ACR）\n"
                               f"**CI 记录**：[查看 GitHub Actions]({run_url})"
                           ),
                       },
@@ -276,7 +312,7 @@ jobs:
                           {
                               "tag": "button",
                               "type": "primary",
-                              "text": {"tag": "plain_text", "content": f"✅ 发布到湖北正式服 ({tag})"},
+                              "text": {"tag": "plain_text", "content": deploy_btn},
                               "value": {"action": "deploy", "service": "controller", "tag": tag},
                           },
                           {
@@ -295,7 +331,7 @@ jobs:
                   },
                   {
                       "tag": "note",
-                      "elements": [{"tag": "plain_text", "content": "点击发布后由湖北独立服务 aib-release-bot 拉取镜像、重启容器并校验 /healthz（失败自动回滚）"}],
+                      "elements": [{"tag": "plain_text", "content": "点击发布后由湖北独立服务 aib-release-bot 拉取镜像、锁定不可变版本并校验 /healthz（失败自动回滚）"}],
                   },
               ],
           }

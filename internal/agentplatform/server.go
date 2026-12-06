@@ -326,7 +326,20 @@ func (s *Server) routes() {
 	s.remoteRoutes()
 	s.storageRoutes()
 	health := func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "product": "ai-builder-agent-platform", "version": "1"})
+		payload := map[string]any{
+			"status":       "ok",
+			"product":      "ai-builder-agent-platform",
+			"version":      "1",
+			"buildVersion": BuildVersion,
+			"channel":      BuildChannel,
+		}
+		if BuildCommit != "" {
+			payload["commit"] = BuildCommit
+		}
+		if BuildTime != "" {
+			payload["buildTime"] = BuildTime
+		}
+		writeJSON(w, 200, payload)
 	}
 	s.mux.HandleFunc("GET /healthz", health)
 	s.mux.HandleFunc("GET /api/v1/healthz", health)
