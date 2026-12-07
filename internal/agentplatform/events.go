@@ -105,6 +105,10 @@ func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any,
 		return 0, nil, problem(403, "SESSION_FORBIDDEN", "This session belongs to another machine.")
 	}
 	for _, incoming := range input.Events {
+		// Old durable outboxes may still contain optional observations.
+		if incoming.Type == "catalog_observed" {
+			continue
+		}
 		incoming.Text = strings.Map(func(r rune) rune {
 			if r != 0 && unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
 				return -1

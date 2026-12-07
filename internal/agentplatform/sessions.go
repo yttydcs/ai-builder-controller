@@ -884,6 +884,10 @@ func (s *Server) queue(st *state, session *sessionRecord, kind string, payload m
 		}
 		delete(payload, "sessionToken")
 	}
+	if kind == "open" {
+		session.CatalogOpenID = id
+		session.CatalogGen = catalogGeneration(st, session.Session.MachineID, session.Session.HarnessID)
+	}
 	st.Commands = append(st.Commands, record)
 	return command, nil
 }

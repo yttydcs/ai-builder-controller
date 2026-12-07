@@ -1,6 +1,8 @@
 package agentplatform
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -322,6 +324,9 @@ func (s *Server) patchClusterMachine(st *state, r *http.Request, raw []byte) (in
 		return 0, nil, conflict("Drain existing workers before changing cluster device or namespace.")
 	}
 	rotatePods := !maps.Equal(cfg.Env, m.Machine.ClusterConfig.Env) || cfg.Image != m.Machine.ClusterConfig.Image || cfg.ControllerURL != m.Machine.ClusterConfig.ControllerURL
+	if cfg.Image != m.Machine.ClusterConfig.Image {
+		invalidateCatalog(st, m.Machine.ID, "")
+	}
 	m.Machine.ClusterConfig = &cfg
 	m.Machine.Capacity = cfg.MaxReplicas
 	m.Machine.MetadataVersion++
@@ -396,7 +401,7 @@ func (s *Server) clusterWorkerCount(st *state, id string) int {
 	return n
 }
 func (s *Server) clusterMachineView(st *state, m *machineRecord) Machine {
-	view := m.Machine
+	view := machineCatalogRevisions(st, m.Machine)
 	status := ClusterMachineStatus{Workers: []ClusterWorkerSummary{}, RelayConnected: s.hasConnectedClusterRelayLocked(st, m)}
 	if m.Machine.ClusterStatus != nil {
 		status.LastError = m.Machine.ClusterStatus.LastError
@@ -412,6 +417,9 @@ func (s *Server) clusterMachineView(st *state, m *machineRecord) Machine {
 		}
 		online := machineOnline(w.Machine, s.now())
 		active := workerBusySessions(st, id) + s.scriptActiveSlots(id)
+		if w.CatalogProbeLease != nil {
+			active++
+		}
 		phase := "ready"
 		if !online {
 			phase = "error"
@@ -426,7 +434,7 @@ func (s *Server) clusterMachineView(st *state, m *machineRecord) Machine {
 		if online && !w.Draining {
 			status.ReadyReplicas++
 		}
-		if workerLiveSessions(st, id)+s.scriptActiveSlots(id) > 0 {
+		if w.CatalogProbeLease != nil || workerLiveSessions(st, id)+s.scriptActiveSlots(id) > 0 {
 			assigned++
 		}
 		accounts := map[string]string{}
@@ -438,6 +446,7 @@ func (s *Server) clusterMachineView(st *state, m *machineRecord) Machine {
 					if label == "" {
 						label = a.Name
 					}
+					accounts[b.HarnessID] = label
 					accounts[b.Vendor] = label
 				}
 			}
@@ -458,7 +467,32 @@ func (s *Server) clusterMachineView(st *state, m *machineRecord) Machine {
 			waiting++
 		}
 	}
-	status.DesiredReplicas = max(m.Machine.ClusterConfig.MinReplicas, min(m.Machine.ClusterConfig.MaxReplicas, assigned+waiting+s.scriptPendingSlots(m.Machine.ID)))
+	status.DesiredReplicas = clusterCatalogDesired(m, assigned+waiting+s.scriptPendingSlots(m.Machine.ID), s.now())
+	for i := range view.Harnesses {
+		h := &view.Harnesses[i]
+		fingerprint := sha256.New()
+		for _, worker := range status.Workers {
+			w := st.Machines[worker.MachineID]
+			if w == nil || !catalogWorkerTransportReady(st, w, h.ID, s.now()) {
+				continue
+			}
+			fingerprint.Write([]byte(w.Machine.ID + "\x00" + w.Machine.InstanceID + "\x00"))
+			if b := st.AccountBindings[w.Machine.ID+":"+h.ID]; b != nil {
+				fingerprint.Write([]byte(b.CloudAccountID + "\x00" + b.SyncedPayloadHash + "\x00" + b.BindingGeneration + "\x00"))
+				if s.hasUsablePoolBinding(b, w.Machine.OwnerID, accountVendor(*h)) {
+					fingerprint.Write([]byte{1})
+				} else {
+					fingerprint.Write([]byte{0})
+				}
+			}
+			if hasPendingPoolSwitch(st, w.Machine.ID) {
+				fingerprint.Write([]byte{1})
+			} else {
+				fingerprint.Write([]byte{0})
+			}
+		}
+		h.ReadinessRevision = binary.BigEndian.Uint64(fingerprint.Sum(nil)) & maxCatalogRevision
+	}
 	view.ClusterStatus = &status
 	view.Online = !view.Revoked && (status.ReadyReplicas > 0 || status.RelayConnected)
 	return view
@@ -480,7 +514,7 @@ func (s *Server) bindClusterWorkerForMessage(st *state, r *sessionRecord, messag
 	}
 	for _, id := range ids {
 		w := st.Machines[id]
-		if w == nil || w.HiddenClusterID != cluster.Machine.ID || w.Draining || !machineOnline(w.Machine, s.now()) || workerLiveSessions(st, id)+s.scriptActiveSlots(id) > 0 {
+		if w == nil || w.HiddenClusterID != cluster.Machine.ID || w.Draining || w.CatalogProbeLease != nil || !machineOnline(w.Machine, s.now()) || workerLiveSessions(st, id)+s.scriptActiveSlots(id) > 0 {
 			continue
 		}
 		if needsCloudSkills && !w.Machine.CloudSkills {
@@ -650,6 +684,7 @@ func refreshClusterHarnesses(st *state, id string) {
 	}
 }
 func (s *Server) advanceClusterSessions(st *state) error {
+	s.expireCatalogProbes(st)
 	for _, id := range sortedKeys(st.Machines) {
 		m := st.Machines[id]
 		if m.Machine.Kind != "kubernetes_cluster" || m.Machine.Revoked {
@@ -666,13 +701,13 @@ func (s *Server) clusterQueryWorker(st *state, cluster, cwd string) *machineReco
 	for _, id := range sortedKeys(st.Sessions) {
 		r := st.Sessions[id]
 		worker := st.Machines[r.WorkerMachineID]
-		if r.Session.MachineID == cluster && r.Session.Cwd == cwd && worker != nil && !worker.Draining && machineOnline(worker.Machine, s.now()) {
+		if r.Session.MachineID == cluster && r.Session.Cwd == cwd && s.liveCatalogSession(st, r) && worker != nil && worker.CatalogProbeLease == nil {
 			return worker
 		}
 	}
 	for _, id := range sortedKeys(st.Machines) {
 		w := st.Machines[id]
-		if w.HiddenClusterID == cluster && !w.Draining && machineOnline(w.Machine, s.now()) {
+		if w.HiddenClusterID == cluster && !w.Draining && w.CatalogProbeLease == nil && machineOnline(w.Machine, s.now()) {
 			return w
 		}
 	}

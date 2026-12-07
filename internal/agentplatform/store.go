@@ -125,6 +125,9 @@ func openStore(path, adminToken string) (*store, error) {
 }
 
 func validateState(s state) error {
+	if err := validateCatalogRecords(s); err != nil {
+		return err
+	}
 	if err := validateAccountSyncState(s); err != nil {
 		return err
 	}
@@ -136,6 +139,12 @@ func validateState(s state) error {
 	}
 	for id, m := range s.Machines {
 		if m != nil {
+			if err := validateCatalogProbe(s, m); err != nil {
+				return err
+			}
+			if m.CatalogWarmupUntil != nil && (m.Machine.Kind != "kubernetes_cluster" || m.CatalogWarmupUntil.IsZero()) {
+				return errors.New("invalid catalog warmup")
+			}
 			if m.Machine.Kind != "" && m.Machine.Kind != "node" && m.Machine.Kind != "kubernetes_cluster" {
 				return errors.New("invalid machine kind")
 			}
@@ -198,8 +207,16 @@ func validateState(s state) error {
 				return errors.New("invalid persisted native configuration state")
 			}
 		}
-		if r == nil || r.Session.ID != id || !safeID(id) || s.Machines[r.Session.MachineID] == nil || !validStatus(r.Session.Status) || !safeID(r.Session.HarnessID) || !safeID(r.InstanceID) || !label(r.Session.Title, 256) || !label(r.Session.Cwd, 4096) || r.Session.CreatedAt.IsZero() || r.Session.UpdatedAt.IsZero() || r.Events == nil || r.EventHashes == nil || r.PendingPermissions == nil || len(r.Events) != len(r.EventHashes) {
+		if r == nil || r.Session.ID != id || !safeID(id) || s.Machines[r.Session.MachineID] == nil || !validStatus(r.Session.Status) || !safeID(r.Session.HarnessID) || !safeID(r.InstanceID) || !label(r.Session.Title, 256) || !label(r.Session.Cwd, 4096) || r.Session.CreatedAt.IsZero() || r.Session.UpdatedAt.IsZero() || r.Events == nil || r.EventHashes == nil || r.PendingPermissions == nil || len(r.EventHashes) < len(r.Events) || len(r.EventHashes)-len(r.Events) > maxCatalogEventsPerSession {
 			return errors.New("invalid session record")
+		}
+		if r.CatalogOpenID != "" && !safeID(r.CatalogOpenID) || r.CatalogGen > catalogGeneration(&s, r.Session.MachineID, r.Session.HarnessID) {
+			return errors.New("invalid persisted session catalog environment")
+		}
+		for eventID, hash := range r.EventHashes {
+			if !safeID(eventID) || !validHash(hash) {
+				return errors.New("invalid event receipt")
+			}
 		}
 		seenEvents := map[string]bool{}
 		for i, event := range r.Events {

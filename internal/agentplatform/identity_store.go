@@ -227,6 +227,12 @@ func validateIdentityState(st state) error {
 		if o == nil || o.Operation.ID != id || !safeID(id) || !exists(o.OwnerID) || st.Machines[o.Operation.MachineID] == nil || o.Operation.ProjectID != "" && st.Projects[o.Operation.ProjectID] == nil || !inspectKind(o.Operation.Kind) || o.Operation.CreatedAt.IsZero() || !o.Operation.ExpiresAt.After(o.Operation.CreatedAt) {
 			return errors.New("invalid inspection ownership")
 		}
+		if !bounded(o.CatalogModelID, 256) || o.CatalogSessionID != "" && !safeID(o.CatalogSessionID) ||
+			o.CatalogOpenID != "" && (!safeID(o.CatalogOpenID) || o.CatalogSessionID == "") ||
+			o.CatalogRevision > maxCatalogRevision || o.CatalogSeq > st.CatalogSeq || o.CatalogGen > catalogGeneration(&st, o.Operation.MachineID, o.Operation.HarnessID) ||
+			o.Operation.Kind != "catalog" && (o.CatalogModelID != "" || o.CatalogSessionID != "" || o.CatalogRevision != 0 || o.CatalogSeq != 0 || o.CatalogWarmCluster || o.CatalogGen != 0 || o.CatalogForce || o.CatalogDirectoryRead) {
+			return errors.New("invalid persisted catalog inspection metadata")
+		}
 		if o.Operation.Kind == "account" && (o.Operation.ProjectID != "" || len(o.CursorCipher) != 0) {
 			return errors.New("native account inspection cannot have a project scope or provider cursor")
 		}

@@ -161,11 +161,20 @@ func (s *Server) runtimeTargetsHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, id := range sortedKeys(st.Operations) {
 				op := st.Operations[id]
 				o := op.Operation
-				if op.OwnerID == actor(r).UserID && o.MachineID == target.MachineID && o.HarnessID == harness && o.ProjectID == project && op.Cwd == target.Cwd && o.Kind == "catalog" && s.now().Before(o.ExpiresAt) && (o.Status == "succeeded" || o.Status == "pending") {
-					targetMachine := st.Machines[target.MachineID]
-					if targetMachine != nil && targetMachine.Machine.Kind == "kubernetes_cluster" && o.Status == "succeeded" {
-						inspectionID = id
-						break
+				if op.OwnerID == actor(r).UserID && op.CatalogModelID == "" && op.CatalogSessionID == "" && o.MachineID == target.MachineID && o.HarnessID == harness && o.ProjectID == project && op.Cwd == target.Cwd && o.Kind == "catalog" && s.now().Before(o.ExpiresAt) && (o.Status == "succeeded" || o.Status == "pending") {
+					if o.Status == "succeeded" && o.Result != nil && o.Result.Catalog != nil {
+						record := st.CatalogRecords[catalogKey(o.MachineID, o.HarnessID)]
+						if record != nil && !record.Invalidated && o.Result.Catalog.State == "ready" && o.Result.Catalog.Revision == record.Revision {
+							inspectionID = id
+							break
+						}
+						continue
+					}
+					for _, worker := range st.Machines {
+						if lease := worker.CatalogProbeLease; lease != nil && lease.InspectionID == id {
+							inspectionID = id
+							break
+						}
 					}
 					for _, c := range st.Commands {
 						execMachine := st.Machines[c.Command.MachineID]
@@ -189,7 +198,7 @@ func (s *Server) runtimeTargetsHTTP(w http.ResponseWriter, r *http.Request) {
 				request := r.Clone(r.Context())
 				request.SetPathValue("id", target.MachineID)
 				request.SetPathValue("harnessId", harness)
-				body, _ := json.Marshal(map[string]any{"kind": "catalog", "cwd": target.Cwd, "projectId": project})
+				body, _ := json.Marshal(map[string]any{"kind": "catalog", "cwd": target.Cwd, "projectId": project, "refreshPolicy": "auto"})
 				_, response, inspectErr := s.inspect(&next, request, body)
 				if inspectErr == nil {
 					inspectErr = s.saveRuntimeState(next)

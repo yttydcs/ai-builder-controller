@@ -107,7 +107,7 @@ func (s *Server) pickScriptMachine(st *state, d ScriptDetail, run ScriptRun, bul
 			for _, workerID := range sortedKeys(st.Machines) {
 				w := st.Machines[workerID]
 				if w.HiddenClusterID != id || w.Draining || !w.Machine.ScriptExecution || !machineOnline(w.Machine, s.now()) ||
-					!scriptExecutorHasCapacity(w.Machine.Capacity, workerLiveSessions(st, workerID)+s.scriptActiveSlots(workerID), bulk) {
+					w.CatalogProbeLease != nil || !scriptExecutorHasCapacity(w.Machine.Capacity, workerLiveSessions(st, workerID)+s.scriptActiveSlots(workerID), bulk) {
 					continue
 				}
 				if _, ok := scriptMachineWorkspace(st, d, m, w); ok {

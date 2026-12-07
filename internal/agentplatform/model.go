@@ -13,12 +13,14 @@ type Capabilities struct {
 }
 
 type Harness struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	Protocol     string       `json:"protocol"`
-	Available    bool         `json:"available"`
-	Reason       string       `json:"reason,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	ReadinessRevision uint64       `json:"readinessRevision,omitempty"`
+	CatalogRevision   uint64       `json:"catalogRevision,omitempty"`
+	ID                string       `json:"id"`
+	Name              string       `json:"name"`
+	Protocol          string       `json:"protocol"`
+	Available         bool         `json:"available"`
+	Reason            string       `json:"reason,omitempty"`
+	Capabilities      Capabilities `json:"capabilities"`
 }
 
 type Machine struct {
@@ -128,12 +130,16 @@ type machineRecord struct {
 	Draining               bool                               `json:"draining,omitempty"`
 	LastActiveAt           time.Time                          `json:"lastActiveAt,omitempty"`
 	ClusterProvisioning    map[string]*clusterWorkerProvision `json:"clusterProvisioning,omitempty"`
-	ClusterCatalog         map[string]*InspectResult          `json:"clusterCatalog,omitempty"`
+	CatalogWarmupUntil     *time.Time                         `json:"catalogWarmupUntil,omitempty"`
+	CatalogEpochs          map[string]uint64                  `json:"catalogEpochs,omitempty"`
+	CatalogProbeLease      *catalogProbeLease                 `json:"catalogProbeLease,omitempty"`
 	Machine                Machine                            `json:"machine"`
 	TokenHash              string                             `json:"tokenHash"`
 }
 
 type sessionRecord struct {
+	CatalogOpenID             string                           `json:"catalogOpenId,omitempty"`
+	CatalogGen                uint64                           `json:"catalogGen,omitempty"`
 	LastWorkerMachineID       string                           `json:"lastWorkerMachineId,omitempty"`
 	WorkerMachineID           string                           `json:"workerMachineId,omitempty"`
 	ClusterRestoreContext     string                           `json:"clusterRestoreContext,omitempty"`
@@ -222,11 +228,11 @@ type commandRecord struct {
 	GitCredentialCipher  []byte         `json:"gitCredentialCipher,omitempty"`
 	GitCredentialsCipher []byte         `json:"gitCredentialsCipher,omitempty"`
 	RuntimeTokenCipher   []byte         `json:"runtimeTokenCipher,omitempty"`
-	ReceiptOnly         bool           `json:"receiptOnly,omitempty"`
-	Command             Command        `json:"command"`
-	InstanceID          string         `json:"instanceId"`
-	Retired             bool           `json:"retired,omitempty"`
-	Result              *commandResult `json:"result,omitempty"`
+	ReceiptOnly          bool           `json:"receiptOnly,omitempty"`
+	Command              Command        `json:"command"`
+	InstanceID           string         `json:"instanceId"`
+	Retired              bool           `json:"retired,omitempty"`
+	Result               *commandResult `json:"result,omitempty"`
 }
 
 type enrollment struct {
@@ -248,6 +254,8 @@ type replay struct {
 }
 
 type state struct {
+	CatalogSeq        uint64                              `json:"catalogSeq,omitempty"`
+	CatalogRecords    map[string]*catalogRecord           `json:"catalogRecords,omitempty"`
 	SessionShares     map[string]*sessionShareRecord      `json:"sessionShares"`
 	AccountBindings   map[string]*MachineAccountBinding   `json:"accountBindings,omitempty"`
 	AccountSync       map[string]*accountSyncRecord       `json:"accountSync,omitempty"`

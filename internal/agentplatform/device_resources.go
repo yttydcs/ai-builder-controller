@@ -50,6 +50,7 @@ type subscriptionAccount struct {
 	PulledAt        *time.Time           `json:"pulledAt,omitempty"`
 	Pool            string               `json:"pool,omitempty"`
 	Tags            []string             `json:"tags,omitempty"`
+	QuotaCheckedAt  *time.Time           `json:"quotaCheckedAt,omitempty"`
 	LastQuota       *AccountQuotaSummary `json:"lastQuota,omitempty"`
 }
 
@@ -246,6 +247,7 @@ func inventoryDTO(record personalResource, content *inventoryContent) map[string
 		put("pool", a.Pool, a.Pool != "")
 		put("tags", a.Tags, len(a.Tags) > 0)
 		put("lastQuota", a.LastQuota, a.LastQuota != nil)
+		put("quotaCheckedAt", a.QuotaCheckedAt, a.QuotaCheckedAt != nil)
 	} else {
 		result["type"], result["hasSecret"] = record.CredentialType, true
 		if record.Username != "" {

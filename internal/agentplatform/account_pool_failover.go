@@ -22,15 +22,15 @@ type AccountFailureInfo struct {
 	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
 }
 type pendingSessionPrompt struct {
-	Text           string              `json:"text"`
-	RawUserText    string              `json:"rawUserText"`
-	Attachments    []MessageAttachment `json:"attachments,omitempty"`
-	FileReferences []string            `json:"fileReferences,omitempty"`
+	Text           string                  `json:"text"`
+	RawUserText    string                  `json:"rawUserText"`
+	Attachments    []MessageAttachment     `json:"attachments,omitempty"`
+	FileReferences []string                `json:"fileReferences,omitempty"`
 	ModelID        string                  `json:"modelId,omitempty"`
 	SkillIDs       []string                `json:"skillIds,omitempty"`
 	CloudSkills    []CloudSkillCommandItem `json:"cloudSkills,omitempty"`
 	ConfigOptions  map[string]string       `json:"configOptions,omitempty"`
-	AutoApprove    *bool               `json:"autoApprove,omitempty"`
+	AutoApprove    *bool                   `json:"autoApprove,omitempty"`
 }
 type pendingPoolSwitch struct {
 	AccountSyncOpID    string         `json:"accountSyncOpId"`
@@ -177,6 +177,9 @@ func poolSlotKey(record *sessionRecord) string {
 	return executionMachineID(record) + ":" + record.Session.HarnessID
 }
 func poolSlotBusy(st *state, record *sessionRecord) bool {
+	if worker := st.Machines[executionMachineID(record)]; worker != nil && worker.CatalogProbeLease != nil {
+		return true
+	}
 	for _, other := range st.Sessions {
 		if other != record && poolSlotKey(other) == poolSlotKey(record) && other.PendingPoolSwitch != nil && !other.PendingPoolSwitch.WaitingForSlot {
 			return true
@@ -191,11 +194,18 @@ func (s *Server) reusablePoolAccount(st *state, record *sessionRecord, pool *Acc
 	}
 	s.resources.mu.Lock()
 	defer s.resources.mu.Unlock()
-	a := s.resources.state.Records[b.CloudAccountID]
-	if a.Kind != "subscription_account" || a.OwnerID != pool.OwnerID || a.Subscription == nil || !a.Subscription.HasPayload || a.Subscription.Provider != pool.Provider || a.Subscription.PayloadHash != b.SyncedPayloadHash || !accountHealthy(s.resources.state.AccountHealth[a.ID], s.now()) || quotaExhausted(a.Subscription.LastQuota, s.now()) {
+	if !s.hasUsablePoolBinding(b, pool.OwnerID, pool.Provider) {
 		return personalResource{}
 	}
-	return a
+	return s.resources.state.Records[b.CloudAccountID]
+}
+
+// The caller holds the resource store lock.
+func (s *Server) hasUsablePoolBinding(b *MachineAccountBinding, owner, provider string) bool {
+	a := s.resources.state.Records[b.CloudAccountID]
+	return b.SyncedPayloadHash != "" && a.Kind == "subscription_account" && a.OwnerID == owner && a.Subscription != nil &&
+		a.Subscription.HasPayload && a.Subscription.Provider == provider && a.Subscription.PayloadHash == b.SyncedPayloadHash &&
+		accountHealthy(s.resources.state.AccountHealth[a.ID], s.now()) && !quotaExhausted(a.Subscription.LastQuota, s.now())
 }
 func (s *Server) startPoolSwitch(st *state, record *sessionRecord, pool *AccountPool, pending *pendingPoolSwitch) error {
 	record.PendingPoolSwitch = pending

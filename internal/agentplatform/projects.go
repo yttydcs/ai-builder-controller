@@ -119,6 +119,7 @@ func canReadMachine(st *state, userID, machineID string) bool {
 	return false
 }
 func publicMachine(st *state, userID string, machine Machine) Machine {
+	machine = machineCatalogRevisions(st, machine)
 	if machine.OwnerID == userID {
 		return machine
 	}
@@ -305,13 +306,17 @@ func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pa
 	}
 	if strings.HasPrefix(pattern, "POST /api/v1/machines/{id}/harnesses/") {
 		var input struct {
-			ProjectID string `json:"projectId"`
-			Cwd       string `json:"cwd"`
-			Kind      string `json:"kind"`
-			NativeID  string `json:"nativeSessionId"`
+			ProjectID   string `json:"projectId"`
+			Cwd         string `json:"cwd"`
+			Kind        string `json:"kind"`
+			NativeID    string `json:"nativeSessionId"`
+			WarmCluster bool   `json:"warmCluster"`
 		}
 		if err := jsonFields(raw, &input); err != nil {
 			return err
+		}
+		if m := st.Machines[r.PathValue("id")]; input.WarmCluster && m != nil && m.Machine.OwnerID != p.UserID {
+			return problem(403, "CATALOG_WARMUP_FORBIDDEN", "Only the cluster owner can warm a dynamic cluster.")
 		}
 		if input.Kind == "account" {
 			if err := accountInspectionAccess(st, p, r.PathValue("id"), input.ProjectID); err != nil {

@@ -675,6 +675,9 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			record.Result = &result
 			op := st.AccountSync[record.Command.ID]
 			ok := op != nil && op.Operation.Status == "succeeded" && op.Operation.Result != nil && op.Operation.Result.Supported && op.Operation.Result.Applied
+			if err := s.advanceCatalogProbe(st, record, ok); err != nil {
+				return 0, nil, err
+			}
 			if err := s.advancePendingPoolSwitches(st, record.Command.ID, ok); err != nil {
 				return 0, nil, err
 			}
@@ -684,25 +687,25 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			op := st.Operations[record.Command.ID]
 			if op == nil || op.Operation.Status != "pending" || !s.now().Before(op.Operation.ExpiresAt) {
 				record.Result = &result
+				s.expireCatalogProbes(st)
 				return 200, map[string]bool{"ok": true}, nil
 			}
-			if result.OK {
+			if worker := st.Machines[record.Command.MachineID]; op.Operation.Kind == "catalog" && worker.Draining {
+				op.Operation.Status, op.Operation.Error = "failed", "The Worker was rotated before the catalog inspection finished."
+			} else if result.OK {
 				if input.Data == nil {
 					return 0, nil, invalid("Successful inspection requires typed result data.")
 				}
 				if err := validateInspection(op.Operation.Kind, input.Data); err != nil {
 					return 0, nil, invalid(err.Error())
 				}
-				if err := validateInspectionScope(st, op, input.Data); err != nil {
+				if err := s.publishInspection(st, op, input.Data); err != nil {
 					return 0, nil, err
 				}
-				if logical := st.Machines[op.Operation.MachineID]; logical != nil && logical.Machine.Kind == "kubernetes_cluster" && input.Data.Kind == "catalog" {
-					if logical.ClusterCatalog == nil {
-						logical.ClusterCatalog = map[string]*InspectResult{}
-					}
-					logical.ClusterCatalog[op.Operation.HarnessID] = input.Data
-				}
-				if err := s.publishInspection(st, op, input.Data); err != nil {
+			} else if op.Operation.Kind == "catalog" {
+				warning := "The Node could not complete this catalog inspection."
+				data := &InspectResult{Kind: "catalog", Catalog: &InspectCatalogState{State: "unloaded", Error: warning}, Warnings: []string{warning}}
+				if err := s.publishInspection(st, op, data); err != nil {
 					return 0, nil, err
 				}
 			} else {
@@ -713,6 +716,7 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 				}
 			}
 			record.Result = &result
+			s.releaseInspectionProbe(st, op.Operation.ID)
 			return 200, map[string]bool{"ok": true}, nil
 		}
 		if record.Command.Type == "harness_sync" {
@@ -720,6 +724,9 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 				return 0, nil, err
 			}
 			record.Result = &result
+			if sync := st.ResourceSync[record.Command.ID]; sync != nil && sync.Operation.Status == "succeeded" {
+				invalidateAccountCatalog(st, sync.Operation.MachineID, sync.Operation.HarnessID)
+			}
 			if err := s.advanceConfigurationSync(st, st.ResourceSync[record.Command.ID]); err != nil {
 				return 0, nil, err
 			}

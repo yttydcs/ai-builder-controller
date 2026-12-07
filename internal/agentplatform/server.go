@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -369,6 +370,7 @@ func (s *Server) routes() {
 	s.route("POST /api/v1/sessions/{id}/unarchive", "admin", true, s.unarchiveSession)
 	s.route("GET /api/v1/sessions/{id}/events", "admin", false, s.events)
 	s.route("POST /api/v1/machines/{id}/sessions/{sessionId}/events", "node", true, s.appendEvents)
+	s.route(catalogObservationRoute, "node", true, s.receiveCatalogObservation)
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { writeError(w, missing()) })
 }
 
@@ -501,7 +503,7 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 			writeError(w, err)
 			return
 		}
-		if mutates {
+		if mutates && pattern != catalogObservationRoute {
 			if err := s.advanceClusterSessions(current); err != nil {
 				writeError(w, err)
 				return
@@ -544,6 +546,11 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 			}
 			if len(candidate) > limit {
 				writeError(w, errStateLimit)
+				return
+			}
+			if (pattern == "POST /api/v1/machines/{id}/sessions/{sessionId}/events" || pattern == catalogObservationRoute) && reflect.DeepEqual(next, s.store.state) {
+				w.WriteHeader(status)
+				_, _ = w.Write(encoded)
 				return
 			}
 			if err := s.store.save(next, candidate); err != nil {

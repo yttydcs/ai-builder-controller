@@ -242,6 +242,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 			spec.EnrollmentToken = string(raw)
 			tasks = append(tasks, clusterPodTask{spec: spec, createdAt: p.CreatedAt})
 		}
+		s.expireCatalogProbes(&next)
 		live, assigned, waiting := 0, 0, 0
 		for _, r := range next.Sessions {
 			if r.Session.MachineID == id && r.WaitingClusterWorker {
@@ -254,6 +255,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 				continue
 			}
 			if !machineOnline(w.Machine, now) && now.Sub(w.Machine.LastSeen) > 2*time.Minute && !w.Machine.Revoked {
+				finishCatalogProbe(&next, w, "failed", "Catalog probe Worker went offline.", now)
 				w.Machine.Revoked = true
 				w.Machine.Online = false
 				for _, r := range next.Sessions {
@@ -274,13 +276,14 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 				}
 			}
 			if m.Machine.Revoked {
+				finishCatalogProbe(&next, w, "cancelled", "Catalog probe cluster was revoked.", now)
 				w.Machine.Revoked = true
 				w.Machine.Online = false
 				w.Draining = true
 			}
 			if !w.Machine.Revoked {
 				live++
-				if workerLiveSessions(&next, workerID)+s.scriptActiveSlots(workerID) > 0 {
+				if w.CatalogProbeLease != nil || workerLiveSessions(&next, workerID)+s.scriptActiveSlots(workerID) > 0 {
 					assigned++
 				}
 			}
@@ -288,7 +291,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 				w.Draining = false
 			}
 			scriptWaiting := s.scriptPendingSlots(id) > 0 && w.Machine.ScriptExecution && !w.Draining
-			if !w.Machine.Revoked && !scriptWaiting && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && (w.Draining || now.Sub(w.LastActiveAt) >= time.Duration(m.Machine.ClusterConfig.IdleTTLSeconds)*time.Second) && live+len(m.ClusterProvisioning) > m.Machine.ClusterConfig.MinReplicas {
+			if !w.Machine.Revoked && w.CatalogProbeLease == nil && !scriptWaiting && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && (w.Draining || now.Sub(w.LastActiveAt) >= time.Duration(m.Machine.ClusterConfig.IdleTTLSeconds)*time.Second) && live+len(m.ClusterProvisioning) > clusterCatalogDesired(m, 0, now) {
 				w.Draining = true
 				for _, r := range next.Sessions {
 					if sessionRunsOn(r, workerID) && r.Session.Status == "idle" && !r.Hibernated && r.ClusterReclaimCommandID == "" {
@@ -312,6 +315,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 				}
 			}
 			if w.Machine.Revoked && !w.PodDeleted {
+				finishCatalogProbe(&next, w, "failed", "Catalog probe Worker was revoked.", now)
 				for _, r := range next.Sessions {
 					if sessionRunsOn(r, workerID) {
 						r.RuntimeTokenHash = ""
@@ -335,7 +339,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 			}
 		}
 		if !m.Machine.Revoked {
-			desired := max(m.Machine.ClusterConfig.MinReplicas, min(m.Machine.ClusterConfig.MaxReplicas, assigned+waiting))
+			desired := clusterCatalogDesired(m, assigned+waiting, now)
 			for live+len(m.ClusterProvisioning) < desired {
 				worker, err := newID("w-")
 				if err != nil {
@@ -622,6 +626,7 @@ func pruneDeletedClusterWorkers(st *state, clusterID string) {
 				r.RuntimeTokenHash = ""
 			}
 		}
+		finishCatalogProbe(st, worker, "failed", "Cluster Worker was deleted.", worker.LastActiveAt)
 		commands := st.Commands[:0]
 		for _, command := range st.Commands {
 			if command.Command.MachineID == id {
@@ -669,6 +674,11 @@ func pruneDeletedClusterWorkers(st *state, clusterID string) {
 		for hash, enrollment := range st.Enrollments {
 			if enrollment.ClusterMachineID == clusterID && enrollment.WorkerID == worker.WorkerID {
 				delete(st.Enrollments, hash)
+			}
+		}
+		for key := range st.CatalogRecords {
+			if strings.HasPrefix(key, id+"\x00") {
+				delete(st.CatalogRecords, key)
 			}
 		}
 		delete(st.Machines, id)

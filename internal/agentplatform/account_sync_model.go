@@ -72,6 +72,7 @@ type AccountQuotaSummary struct {
 }
 
 type MachineAccountBinding struct {
+	BindingGeneration   string               `json:"bindingGeneration,omitempty"`
 	PoolID              string               `json:"poolId,omitempty"`
 	MachineID           string               `json:"machineId"`
 	HarnessID           string               `json:"harnessId"`
@@ -514,6 +515,9 @@ func validateAccountSyncState(st state) error {
 		if b == nil || key != b.MachineID+":"+b.HarnessID || !safeID(b.HarnessID) || b.PoolID != "" && !safeID(b.PoolID) || st.Machines[b.MachineID] == nil || b.CloudAccountID != "" && !safeID(b.CloudAccountID) || b.SyncedPayloadHash != "" && !validHash(b.SyncedPayloadHash) || b.UpdatedAt.IsZero() || b.CloudAccountID != "" && b.CloudAccountVersion < 1 || b.CloudAccountID == "" && (b.CloudAccountVersion != 0 || b.SyncedPayloadHash != "") || b.LastBackupID != "" && !safeID(b.LastBackupID) || b.LastOperationID != "" && !safeID(b.LastOperationID) || b.LastAction != "" && !accountAction(b.LastAction) {
 			return errors.New("invalid machine account binding")
 		}
+		if b.BindingGeneration != "" && (!safeID(b.BindingGeneration) || b.CloudAccountID == "" || !validHash(b.SyncedPayloadHash)) {
+			return errors.New("invalid account binding generation")
+		}
 		if b.LastObserved != nil && validateMachineAccountState(b.LastObserved) != nil {
 			return errors.New("invalid observed account state")
 		}
@@ -528,7 +532,7 @@ func validateAccountSyncState(st state) error {
 			return errors.New("invalid account sync operation")
 		}
 		switch op.Status {
-		case "pending", "succeeded", "failed", "expired":
+		case "pending", "succeeded", "failed", "expired", "cancelled":
 		default:
 			return errors.New("invalid account sync status")
 		}

@@ -562,6 +562,9 @@ func (s *Server) clearPoolReferences(st *state, id string) error {
 }
 
 func accountPoolSlotActive(st *state, machine *machineRecord, harness string) bool {
+	if machine.CatalogProbeLease != nil {
+		return true
+	}
 	for _, r := range st.Sessions {
 		if executionMachineID(r) != machine.Machine.ID || r.Session.HarnessID != harness {
 			continue

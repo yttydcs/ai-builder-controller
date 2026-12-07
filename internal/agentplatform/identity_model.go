@@ -103,12 +103,13 @@ type InspectCapabilities struct {
 	ModelSelection bool `json:"modelSelection"`
 }
 type InspectModel struct {
-	ID            string                `json:"id"`
-	Name          string                `json:"name"`
-	Description   string                `json:"description,omitempty"`
-	IsDefault     bool                  `json:"isDefault,omitempty"`
-	Hidden        bool                  `json:"hidden,omitempty"`
-	ConfigOptions []InspectConfigOption `json:"configOptions,omitempty"`
+	ConfigOptionsLoaded bool                  `json:"configOptionsLoaded,omitempty"`
+	ID                  string                `json:"id"`
+	Name                string                `json:"name"`
+	Description         string                `json:"description,omitempty"`
+	IsDefault           bool                  `json:"isDefault,omitempty"`
+	Hidden              bool                  `json:"hidden,omitempty"`
+	ConfigOptions       []InspectConfigOption `json:"configOptions,omitzero"`
 }
 type InspectToken struct {
 	ID          string `json:"id"`
@@ -136,15 +137,16 @@ type NativeSessionDetail struct {
 	Messages  []NativeMessage `json:"messages"`
 }
 type InspectResult struct {
+	DefaultModelID string                `json:"defaultModelId,omitempty"`
 	Kind           string                `json:"kind"`
 	Capabilities   InspectCapabilities   `json:"capabilities"`
-	Models         []InspectModel        `json:"models,omitempty"`
+	Models         []InspectModel        `json:"models,omitzero"`
 	Tokens         []InspectToken        `json:"tokens,omitempty"`
 	NativeSessions []NativeSession       `json:"nativeSessions,omitempty"`
 	NativeSession  *NativeSessionDetail  `json:"nativeSession,omitempty"`
 	NextCursor     string                `json:"nextCursor,omitempty"`
 	Warnings       []string              `json:"warnings,omitempty"`
-	ConfigOptions  []InspectConfigOption `json:"configOptions,omitempty"`
+	ConfigOptions  []InspectConfigOption `json:"configOptions,omitzero"`
 	Catalog        *InspectCatalogState  `json:"catalog,omitempty"`
 	HarnessKey     string                `json:"harnessKey,omitempty"`
 	Account        *NativeAccount        `json:"account,omitempty"`
@@ -180,8 +182,17 @@ type Operation struct {
 	Error     string         `json:"error,omitempty"`
 }
 type operationRecord struct {
-	Operation    Operation `json:"operation"`
-	OwnerID      string    `json:"ownerId"`
-	Cwd          string    `json:"cwd"`
-	CursorCipher []byte    `json:"cursorCipher,omitempty"`
+	CatalogDirectoryRead bool      `json:"catalogDirectoryRead,omitempty"`
+	CatalogGen           uint64    `json:"catalogGen,omitempty"`
+	CatalogForce         bool      `json:"catalogForce,omitempty"`
+	CatalogOpenID        string    `json:"catalogOpenId,omitempty"`
+	CatalogModelID       string    `json:"catalogModelId,omitempty"`
+	CatalogSessionID     string    `json:"catalogSessionId,omitempty"`
+	CatalogSeq           uint64    `json:"catalogSeq,omitempty"`
+	CatalogWarmCluster   bool      `json:"catalogWarmCluster,omitempty"`
+	CatalogRevision      uint64    `json:"catalogRevision,omitempty"`
+	Operation            Operation `json:"operation"`
+	OwnerID              string    `json:"ownerId"`
+	Cwd                  string    `json:"cwd"`
+	CursorCipher         []byte    `json:"cursorCipher,omitempty"`
 }

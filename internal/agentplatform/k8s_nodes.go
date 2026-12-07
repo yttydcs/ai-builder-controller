@@ -101,7 +101,7 @@ func (s *Server) validateOwnedK8sNodeConfig(owner, machineID string, c *K8sNodeC
 }
 
 func (s *Server) k8sNodeMachineView(st *state, m *machineRecord) Machine {
-	view := m.Machine
+	view := machineCatalogRevisions(st, m.Machine)
 	online := machineOnline(m.Machine, s.now()) && !m.Machine.Revoked
 	relayConnected := false
 	if m.Machine.K8sNodeConfig != nil {

@@ -22,6 +22,9 @@ type InspectConfigOption struct {
 	Options      []InspectConfigChoice `json:"options"`
 }
 type InspectCatalogState struct {
+	Activity      string `json:"activity,omitempty"`
+	ErrorCode     string `json:"errorCode,omitempty"`
+	Revision      uint64 `json:"revision,omitempty"`
 	State         string `json:"state"`
 	ModelID       string `json:"modelId,omitempty"`
 	FetchedAt     string `json:"fetchedAt,omitempty"`
@@ -147,6 +150,18 @@ func confirmNativeMessage(session *Session, payload map[string]any) error {
 }
 
 func validateCatalogMetadata(result *InspectResult) error {
+	if result.DefaultModelID != "" {
+		found := false
+		for _, model := range result.Models {
+			if model.ID == result.DefaultModelID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("native default model is missing from the catalog")
+		}
+	}
 	if result.HarnessKey != "" {
 		protocol, vendor, found := strings.Cut(result.HarnessKey, ":")
 		if !found || (protocol != "acp" && protocol != "codex-app-server" && protocol != "pi-rpc") || !safeID(vendor) || len(result.HarnessKey) > 128 {
@@ -166,8 +181,24 @@ func validateCatalogMetadata(result *InspectResult) error {
 		if catalog.State != "unloaded" && catalog.State != "ready" && catalog.State != "stale" || !bounded(catalog.ModelID, 256) || !bounded(catalog.Error, 4096) {
 			return errors.New("invalid native catalog freshness")
 		}
+		switch catalog.Activity {
+		case "", "idle", "refreshing", "awaiting_worker", "awaiting_credentials", "failed":
+		default:
+			return errors.New("invalid native catalog activity")
+		}
+		switch catalog.ErrorCode {
+		case "", "auth_required", "startup_failed", "timeout", "unsupported", "model_unavailable":
+		default:
+			return errors.New("invalid native catalog error code")
+		}
+		if catalog.Revision > maxCatalogRevision {
+			return errors.New("native catalog revision exceeds its limit")
+		}
 		for _, timestamp := range []string{catalog.FetchedAt, catalog.LastAttemptAt} {
 			if timestamp != "" {
+				if len(timestamp) > 40 {
+					return errors.New("invalid native catalog timestamp")
+				}
 				if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil {
 					return errors.New("invalid native catalog timestamp")
 				}
@@ -201,6 +232,13 @@ func (s *Server) cancelInspection(st *state, r *http.Request, raw []byte) (int, 
 	if operation.Operation.Status != "pending" || !s.now().Before(operation.Operation.ExpiresAt) {
 		return 200, map[string]bool{"ok": true, "cancelled": false}, nil
 	}
+	for _, worker := range st.Machines {
+		if lease := worker.CatalogProbeLease; lease != nil && lease.InspectionID == operation.Operation.ID {
+			operation.Operation.Status, operation.Operation.Error = "cancelled", "Native catalog refresh was cancelled."
+			s.releaseInspectionProbe(st, operation.Operation.ID)
+			return 202, map[string]bool{"ok": true, "cancelled": true}, nil
+		}
+	}
 	var instance string
 	executionID := operation.Operation.MachineID
 	for _, command := range st.Commands {
@@ -223,5 +261,6 @@ func (s *Server) cancelInspection(st *state, r *http.Request, raw []byte) (int, 
 	}
 	operation.Operation.Status, operation.Operation.Error = "cancelled", "Native catalog refresh was cancelled."
 	st.Commands = append(st.Commands, &commandRecord{Command: Command{ID: id, MachineID: machine.Machine.ID, Type: "inspect_cancel", Payload: map[string]any{"inspectionId": operation.Operation.ID}, CreatedAt: s.now().UTC()}, InstanceID: instance})
+	s.releaseInspectionProbe(st, operation.Operation.ID)
 	return 202, map[string]bool{"ok": true, "cancelled": true}, nil
 }

@@ -9,6 +9,7 @@ import (
 )
 
 func (s *Server) accountSyncRoutes() {
+	s.route("POST /api/v1/machines/{id}/account-quota", "node", true, s.receiveAccountQuota)
 	for _, action := range []string{"inspect", "pull", "push", "rollback", "clear"} {
 		s.route("POST /api/v1/account-sync/"+action, "admin", true, s.startAccountSync)
 	}
@@ -29,6 +30,9 @@ func (s *Server) accountSyncMachine(st *state, owner, machineID, harnessID strin
 	m, err := ownedSyncMachine(st, owner, machineID, harnessID)
 	if err != nil {
 		return nil, "", err
+	}
+	if m.CatalogProbeLease != nil {
+		return nil, "", conflict("Wait for the Worker catalog probe to finish before synchronizing accounts.")
 	}
 	if !machineOnline(m.Machine, s.now()) {
 		return nil, "", conflict("Wait for the owned machine to reconnect before synchronizing accounts.")
@@ -73,6 +77,7 @@ func (s *Server) accountBinding(st *state, machine, harness, vendor string) *Mac
 	return b
 }
 func unbindAccount(b *MachineAccountBinding) {
+	b.BindingGeneration = ""
 	b.CloudAccountID, b.CloudAccountVersion, b.SyncedPayloadHash = "", 0, ""
 	b.LastSyncedAt = nil
 }
@@ -167,13 +172,16 @@ func (s *Server) startAccountSync(st *state, r *http.Request, raw []byte) (int, 
 		return 0, nil, invalid("Invalid account synchronization JSON.")
 	}
 	owner := actor(r).UserID
-	if _, err := ownedSyncMachine(st, owner, input.MachineID, input.HarnessID); err != nil {
+	if machine, err := ownedSyncMachine(st, owner, input.MachineID, input.HarnessID); err != nil {
 		return 0, nil, err
+	} else if machine.CatalogProbeLease != nil {
+		return 0, nil, conflict("Wait for the Worker catalog probe to finish before synchronizing accounts.")
 	}
 	if action == "clear" && input.UnbindOnly {
 		b := s.accountBinding(st, input.MachineID, input.HarnessID, "")
 		cancelAccountTransfers(st, input.MachineID, input.HarnessID)
 		unbindAccount(b)
+		invalidateAccountCatalog(st, b.MachineID, b.HarnessID)
 		return 200, map[string]any{"ok": true, "binding": b}, nil
 	}
 	m, vendor, err := s.accountSyncMachine(st, owner, input.MachineID, input.HarnessID)
@@ -305,8 +313,10 @@ func (s *Server) startAccountPush(st *state, r *http.Request, raw []byte) (int, 
 	}
 	sources := map[string]bool{}
 	for _, source := range input.MigrateFrom {
-		if _, err := ownedSyncMachine(st, owner, source.MachineID, source.HarnessID); err != nil {
+		if machine, err := ownedSyncMachine(st, owner, source.MachineID, source.HarnessID); err != nil {
 			return 0, nil, err
+		} else if machine.CatalogProbeLease != nil {
+			return 0, nil, conflict("Wait for the Worker catalog probe to finish before migrating accounts.")
 		}
 		key := source.MachineID + ":" + source.HarnessID
 		if sources[key] || targets[key] {
@@ -347,6 +357,7 @@ func (s *Server) startAccountPush(st *state, r *http.Request, raw []byte) (int, 
 		}
 		cancelAccountTransfers(st, source.MachineID, source.HarnessID)
 		unbindAccount(b)
+		invalidateAccountCatalog(st, b.MachineID, b.HarnessID)
 		b.UpdatedAt = s.now().UTC()
 	}
 	bound := map[string]bool{}
@@ -629,6 +640,8 @@ func (s *Server) receiveAccountSyncPayload(st *state, r *http.Request, raw []byt
 	record.PayloadHash, record.PayloadReceived = receipt.PayloadHash, true
 	record.CapturedProviders = sortedKeys(input.Payload.Providers)
 	b := s.accountBinding(st, record.Operation.MachineID, record.Operation.HarnessID, record.Vendor)
+	b.BindingGeneration = ""
+	invalidateAccountCatalog(st, b.MachineID, b.HarnessID)
 	b.CloudAccountID, b.CloudAccountVersion, b.SyncedPayloadHash = receipt.AccountID, receipt.AccountVersion, receipt.PayloadHash
 	b.LastObserved, b.LastOperationID, b.LastAction = input.State, record.Operation.ID, "pull"
 	now := s.now().UTC()
@@ -755,9 +768,23 @@ func (s *Server) publishAccountSyncResult(st *state, command *commandRecord, ok 
 	if result.Supported {
 		switch op.Action {
 		case "push":
+			logical := op.MachineID
+			worker := st.Machines[op.MachineID]
+			if worker.HiddenClusterID != "" {
+				logical = worker.HiddenClusterID
+			}
+			before := catalogGeneration(st, logical, op.HarnessID)
+			invalidateAccountCatalog(st, op.MachineID, op.HarnessID)
+			if lease := worker.CatalogProbeLease; lease != nil && lease.SyncID == op.ID {
+				if inspection := st.Operations[lease.InspectionID]; inspection != nil && inspection.CatalogGen == before {
+					inspection.CatalogGen = catalogGeneration(st, logical, op.HarnessID)
+				}
+			}
+			b.BindingGeneration = op.ID
 			b.CloudAccountID, b.CloudAccountVersion, b.SyncedPayloadHash = account.ID, account.Version, record.PayloadHash
 		case "clear", "rollback":
 			unbindAccount(b)
+			invalidateAccountCatalog(st, b.MachineID, b.HarnessID)
 		}
 		if op.Action == "push" || op.Action == "pull" {
 			now := s.now().UTC()
@@ -806,6 +833,7 @@ func (s *Server) cleanupDeletedAccountBindings(id string) error {
 	for _, b := range next.AccountBindings {
 		if b.CloudAccountID == id {
 			unbindAccount(b)
+			invalidateAccountCatalog(&next, b.MachineID, b.HarnessID)
 			b.UpdatedAt = s.now().UTC()
 			changed = true
 		}
