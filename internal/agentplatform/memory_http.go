@@ -423,6 +423,7 @@ func (s *Server) memoryRoutes() {
 		"POST /api/v1/memory/items/{id}/restore",
 		"POST /api/v1/memory/items/{id}/delete",
 		"GET /api/v1/memory/index",
+		"GET /api/v1/memory/tree",
 		"POST /api/v1/memory/search",
 		"GET /api/v1/account/tokens",
 		"POST /api/v1/account/tokens",
@@ -636,6 +637,27 @@ func (s *Server) memoryReplayResponse(a *memoryAccess, replayKey string, replay 
 		// Go's JSON encoder escapes quotes inside user text, so this exact
 		// field can only occur as an item status in these receipts.
 		body = bytes.Replace(body, []byte(`"status":"draft"`), []byte(`"status":"archived"`), 1)
+		switch replay.Action {
+		case memoryActionItemCreate, memoryActionItemUpdate, memoryActionItemRestore:
+			var result struct {
+				Item MemoryItemDetail `json:"item"`
+			}
+			if err := json.Unmarshal(body, &result); err != nil {
+				return memoryWritten{}, err
+			}
+			view := s.memories.graphView(a)
+			item := view.items[replay.ItemID]
+			parsed := view.graph.bodies[item.ID]
+			if s.memories.content[item.ID] != result.Item.Content {
+				parsed.headings = extractMemoryHeadings(result.Item.Content)
+				parsed.links = parseMemoryLinks(result.Item.Content)
+			}
+			result.Item = view.enrichDetail(result.Item, parsed.headings, view.graph.resolveLinks(item, parsed.links))
+			body, err = json.Marshal(result)
+			if err != nil {
+				return memoryWritten{}, err
+			}
+		}
 	}
 	return memoryWritten{status: replay.Status, body: body}, nil
 }
@@ -685,7 +707,28 @@ func (s *Server) memoryMutateLocked(a *memoryAccess, key, requestHash string, fn
 	if err := m.commit(); err != nil {
 		return memoryWritten{}, err
 	}
+	// Store the original item revision in receipts. Derive graph fields under
+	// the current access on both the initial response and a replay.
+	if enriched := s.memoryMutationDetail(a, payload); enriched != nil {
+		encoded, err = json.Marshal(enriched)
+		if err != nil {
+			return memoryWritten{}, err
+		}
+	}
 	return memoryWritten{status: status, body: encoded, activity: m.activity}, nil
+}
+
+func (s *Server) memoryMutationDetail(access *memoryAccess, payload any) map[string]any {
+	result, ok := payload.(map[string]any)
+	if !ok {
+		return nil
+	}
+	detail, ok := result["item"].(MemoryItemDetail)
+	if !ok {
+		return nil
+	}
+	view := s.memories.graphView(access)
+	return map[string]any{"item": view.detail(view.items[detail.ID], detail.Content)}
 }
 
 // memoryApply is the replay-free variant used by MCP tool calls.
@@ -704,6 +747,9 @@ func (s *Server) memoryApply(access *memoryAccess, fn func(a *memoryAccess, m *m
 		}
 		if err := m.commit(); err != nil {
 			return applied{}, err
+		}
+		if enriched := s.memoryMutationDetail(a, payload); enriched != nil {
+			payload = enriched
 		}
 		return applied{status, payload, m.activity}, nil
 	})
@@ -773,13 +819,18 @@ func (s *Server) memoryDispatch(access *memoryAccess, r *http.Request, raw []byt
 		})
 	case "GET /api/v1/memory/items/{id}":
 		id := r.PathValue("id")
+		query, err := memoryQuery(r, "section")
+		if err != nil {
+			return 0, nil, err
+		}
 		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
-			return s.memoryItemPayload(a, id)
+			return s.memoryItemPayload(a, id, query.Get("section"))
 		})
 	case "POST /api/v1/memory/items/batch-read":
 		var input struct {
 			IDs         []string `json:"ids"`
 			BudgetBytes int      `json:"budgetBytes,omitempty"`
+			Section     string   `json:"section,omitempty"`
 		}
 		if err := decodeMemoryBody(raw, &input); err != nil {
 			return 0, nil, err
@@ -789,7 +840,7 @@ func (s *Server) memoryDispatch(access *memoryAccess, r *http.Request, raw []byt
 			return 0, nil, err
 		}
 		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
-			return s.memoryReadPayload(a, input.IDs, budget)
+			return s.memoryReadPayload(a, input.IDs, budget, input.Section)
 		})
 	case "GET /api/v1/memory/items/{id}/history":
 		id := r.PathValue("id")
@@ -827,6 +878,14 @@ func (s *Server) memoryDispatch(access *memoryAccess, r *http.Request, raw []byt
 		}
 		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
 			return s.memoryIndexPayload(a, query)
+		})
+	case "GET /api/v1/memory/tree":
+		query, err := parseMemoryTreeQuery(r)
+		if err != nil {
+			return 0, nil, err
+		}
+		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
+			return s.memoryTreePayload(a, query)
 		})
 	case "POST /api/v1/memory/search":
 		var input memorySearchInput
@@ -887,7 +946,10 @@ func memoryBudget(value, min, max, fallback int) (int, error) {
 }
 
 func memoryQuery(r *http.Request, allowed ...string) (url.Values, error) {
-	query := r.URL.Query()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, invalid("Memory query parameters must be URL encoded.")
+	}
 	for key := range query {
 		known := false
 		for _, candidate := range allowed {
@@ -1058,6 +1120,7 @@ func (s *Server) memoryListPayload(access *memoryAccess, query memoryListQuery) 
 		}
 	}
 	items := []MemoryItemSummary{}
+	view := s.memories.graphView(access)
 	for _, item := range s.memories.state.Items {
 		if item.Status != query.Status || !access.canRead(item) {
 			continue
@@ -1074,7 +1137,7 @@ func (s *Server) memoryListPayload(access *memoryAccess, query memoryListQuery) 
 		if query.Tag != "" && !memoryHasTag(item.Tags, query.Tag) {
 			continue
 		}
-		items = append(items, memorySummary(item))
+		items = append(items, view.summary(item, false))
 	}
 	sortMemorySummaries(items)
 	total := len(items)
@@ -1104,13 +1167,8 @@ func memoryHasTag(tags []string, tag string) bool {
 
 func sortMemorySummaries(items []MemoryItemSummary) {
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].Pinned != items[j].Pinned {
-			return items[i].Pinned
-		}
-		if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {
-			return items[i].UpdatedAt.After(items[j].UpdatedAt)
-		}
-		return items[i].ID < items[j].ID
+		left, right := items[i], items[j]
+		return memoryItemLess(left.Pinned, right.Pinned, left.SortOrder, right.SortOrder, left.UpdatedAt, right.UpdatedAt, left.ID, right.ID)
 	})
 }
 
@@ -1169,6 +1227,7 @@ func (s *Server) memoryIndexPayload(access *memoryAccess, query memoryIndexQuery
 		}
 	}
 	items := []MemoryItemSummary{}
+	view := s.memories.graphView(access)
 	for _, item := range s.memories.state.Items {
 		if item.Status != "active" || !access.canRead(item) {
 			continue
@@ -1182,7 +1241,7 @@ func (s *Server) memoryIndexPayload(access *memoryAccess, query memoryIndexQuery
 		if query.Tag != "" && !memoryHasTag(item.Tags, query.Tag) {
 			continue
 		}
-		items = append(items, memorySummary(item))
+		items = append(items, view.summary(item, false))
 	}
 	sortMemorySummaries(items)
 	total := len(items)
@@ -1216,9 +1275,19 @@ type memorySearchInput struct {
 	Tags          []string `json:"tags,omitempty"`
 	Limit         int      `json:"limit,omitempty"`
 	BudgetBytes   int      `json:"budgetBytes,omitempty"`
+	SubtreeID     string   `json:"subtreeId,omitempty"`
+	ExpandLinks   int      `json:"expandLinks,omitempty"`
 }
 
 func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInput) (any, error) {
+	if input.ExpandLinks != 0 && input.ExpandLinks != 1 {
+		return nil, invalid("expandLinks must be 0 or 1.")
+	}
+	view := s.memories.graphView(access)
+	subtree, err := view.subtree(input.SubtreeID)
+	if err != nil {
+		return nil, err
+	}
 	if err := memoryRecallTarget(input.ProjectID, input.LibraryID); err != nil {
 		return nil, err
 	}
@@ -1275,7 +1344,7 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 				projects = append(projects, id)
 			}
 		}
-	} else if !includeGlobal && input.LibraryID == "" {
+	} else if !includeGlobal && input.LibraryID == "" && subtree == nil {
 		return nil, invalid("Select a projectId, libraryId or allProjects, or include global memory.")
 	}
 	librarySet := map[string]bool{}
@@ -1298,13 +1367,14 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 	}
 	allowed := map[string]bool{}
 	for id, item := range s.memories.state.Items {
-		if item.Status != status || !access.canRead(item) {
+		if item.Status != status || !access.canRead(item) || subtree != nil && !subtree[id] {
 			continue
 		}
 		inGlobal := includeGlobal && item.Scope == "global" && item.OwnerID == access.userID && access.tokenAllowsScope("global", "")
 		inProject := item.Scope == "project" && projectSet[item.ProjectID] && access.roles[item.ProjectID] != ""
 		inLibrary := item.Scope == "library" && librarySet[item.LibraryID]
-		if !inGlobal && !inProject && !inLibrary {
+		subtreeScope := subtree != nil && input.ProjectID == "" && input.LibraryID == "" && !input.AllProjects && item.Scope != "global"
+		if !inGlobal && !inProject && !inLibrary && !subtreeScope {
 			continue
 		}
 		if len(tags) > 0 {
@@ -1327,10 +1397,7 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 			return scored[i].Score > scored[j].Score
 		}
 		left, right := s.memories.state.Items[scored[i].ID], s.memories.state.Items[scored[j].ID]
-		if !left.UpdatedAt.Equal(right.UpdatedAt) {
-			return left.UpdatedAt.After(right.UpdatedAt)
-		}
-		return scored[i].ID < scored[j].ID
+		return memoryItemLess(left.Pinned, right.Pinned, left.SortOrder, right.SortOrder, left.UpdatedAt, right.UpdatedAt, left.ID, right.ID)
 	})
 	total := len(scored)
 	truncated := false
@@ -1343,10 +1410,13 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 	hits := make([]MemorySearchHit, 0, len(scored))
 	for _, result := range scored {
 		item := s.memories.state.Items[result.ID]
-		hits = append(hits, MemorySearchHit{Item: memorySummary(item), Score: result.Score, Snippet: memorySnippet(s.memories.content[result.ID], queryText), MatchedBy: result.MatchedBy})
+		hits = append(hits, MemorySearchHit{Item: view.summary(item, false), Score: result.Score, Snippet: memorySnippet(s.memories.content[result.ID], queryText), MatchedBy: result.MatchedBy})
 	}
 	selected := []MemorySearchHit{}
 	response := map[string]any{"hits": selected, "totalMatched": total, "truncated": truncated}
+	if input.ExpandLinks == 1 {
+		response["related"] = []MemoryRelatedHit{}
+	}
 	for _, hit := range hits {
 		response["hits"] = append(selected, hit)
 		if memoryJSONSize(response) > budget {
@@ -1357,21 +1427,49 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 		selected = append(selected, hit)
 	}
 	response["hits"] = selected
+	if input.ExpandLinks == 1 {
+		related, cut := view.relatedHits(selected, budget-memoryJSONSize(response))
+		response["related"] = related
+		truncated = truncated || cut
+	}
 	response["truncated"] = truncated
 	return response, nil
 }
 
-func (s *Server) memoryItemPayload(access *memoryAccess, id string) (any, error) {
+func (s *Server) memoryItemPayload(access *memoryAccess, id, section string) (any, error) {
 	item, ok := s.memories.state.Items[id]
 	if !safeID(id) || !ok || !access.canRead(item) {
 		return nil, missing()
 	}
-	return map[string]any{"item": memoryDetail(item, s.memories.content[id])}, nil
+	detail := s.memories.graphView(access).detail(item, s.memories.content[id])
+	response := map[string]any{"item": detail}
+	if section != "" {
+		var matched bool
+		detail.Content, matched = extractMemorySection(detail.Content, section)
+		response["item"], response["section"], response["sectionMatched"] = detail, section, matched
+	}
+	if excess := memoryJSONSize(response) - memoryReadBudgetDef; excess > 0 {
+		excess = trimMemoryReadDetail(excess, &detail)
+		response["item"] = detail
+		if excess > 0 && section != "" {
+			// A long selector can consume the remaining budget when echoed.
+			// Match the full selector and shorten only its echo.
+			response["section"] = memoryMarkdownField(section)
+			excess = memoryJSONSize(response) - memoryReadBudgetDef
+		}
+		if excess > 0 {
+			return nil, problem(500, "MEMORY_READ_TOO_LARGE", "The memory item exceeds the single-item read budget.")
+		}
+	}
+	return response, nil
 }
 
-func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget int) (any, error) {
+func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget int, section string) (any, error) {
 	if len(ids) == 0 || len(ids) > memoryMaxBatchIDs {
 		return nil, invalid("Select 1..10 memory item ids.")
+	}
+	if section != "" && len(ids) != 1 {
+		return nil, invalid("section requires exactly one memory item id.")
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -1385,37 +1483,78 @@ func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget in
 	}
 	details := []MemoryItemDetail{}
 	missingIDs := []string{}
+	view := s.memories.graphView(access)
+	sectionMatched := false
+	truncated := false
 	for _, id := range ids {
 		item, ok := s.memories.state.Items[id]
 		if !ok || !access.canRead(item) {
 			missingIDs = append(missingIDs, id)
 			continue
 		}
-		details = append(details, memoryDetail(item, s.memories.content[id]))
+		detail := view.detail(item, s.memories.content[id])
+		if section != "" {
+			detail.Content, sectionMatched = extractMemorySection(detail.Content, section)
+		}
+		truncated = truncated || len(detail.Children) < detail.ChildCount || len(detail.Backlinks) < detail.BacklinkCount
+		details = append(details, detail)
 	}
-	// The budget bounds the complete serialized response, envelope included. The
-	// default (256 KiB) always fits a maximum-size item, while a deliberately tiny
-	// budget trims missingIds first and then items, always reporting truncation.
-	truncated := false
-	response := map[string]any{"items": details, "missingIds": missingIDs, "truncated": false}
-	for len(missingIDs) > 0 && memoryJSONSize(response) > budget {
-		missingIDs = missingIDs[:len(missingIDs)-1]
-		response["missingIds"] = missingIDs
-		truncated = true
+	response := map[string]any{"items": details, "missingIds": missingIDs, "truncated": truncated}
+	if section != "" {
+		response["section"], response["sectionMatched"] = section, sectionMatched
+		if memoryJSONSize(map[string]any{"items": []MemoryItemDetail{}, "missingIds": []string{}, "truncated": true, "section": section, "sectionMatched": sectionMatched}) > budget {
+			return nil, invalid("section is too long for budgetBytes.")
+		}
 	}
-	for len(details) > 0 && memoryJSONSize(response) > budget {
-		details = details[:len(details)-1]
-		response["items"] = details
-		truncated = true
+	excess := memoryJSONSize(response) - budget
+	if excess <= 0 {
+		return response, nil
 	}
-	if details == nil {
-		details = []MemoryItemDetail{}
+	if !truncated {
+		excess-- // "true" is one byte shorter than "false".
 	}
-	if missingIDs == nil {
-		missingIDs = []string{}
+	response["truncated"] = true
+	for excess > 0 && len(missingIDs) > 0 {
+		last := len(missingIDs) - 1
+		excess -= memoryJSONSize(missingIDs[last])
+		if last > 0 {
+			excess--
+		}
+		missingIDs = missingIDs[:last]
 	}
-	response["items"], response["missingIds"], response["truncated"] = details, missingIDs, truncated
+	// Keep full bodies and counts. Trim optional graph data from the last
+	// requested items first so earlier results retain more context.
+	for i := len(details) - 1; i >= 0 && excess > 0; i-- {
+		excess = trimMemoryReadDetail(excess, &details[i])
+	}
+	for excess > 0 && len(details) > 0 {
+		last := len(details) - 1
+		excess -= memoryJSONSize(details[last])
+		if last > 0 {
+			excess--
+		}
+		details = details[:last]
+	}
+	response["items"], response["missingIds"] = details, missingIDs
 	return response, nil
+}
+
+func trimMemoryReadDetail(excess int, detail *MemoryItemDetail) int {
+	excess = trimMemoryReadArray(excess, "backlinks", &detail.Backlinks)
+	excess = trimMemoryReadArray(excess, "children", &detail.Children)
+	excess = trimMemoryReadArray(excess, "links", &detail.Links)
+	excess = trimMemoryReadArray(excess, "headings", &detail.Headings)
+	return trimMemoryReadArray(excess, "ancestors", &detail.Ancestors)
+}
+
+func trimMemoryReadArray[T any](excess int, key string, field *[]T) int {
+	if excess <= 0 || len(*field) == 0 {
+		return excess
+	}
+	// omitempty removes the array and its field name, colon and comma.
+	excess -= memoryJSONSize(*field) + len(key) + len(`,"":`)
+	*field = nil
+	return excess
 }
 
 func (s *Server) memoryHistoryPayload(access *memoryAccess, id string) (any, error) {
@@ -1435,18 +1574,21 @@ func (s *Server) memoryHistoryPayload(access *memoryAccess, id string) (any, err
 }
 
 type memorySaveInput struct {
-	LibraryID       string   `json:"libraryId,omitempty"`
-	Scope           string   `json:"scope,omitempty"`
-	ProjectID       string   `json:"projectId,omitempty"`
-	ID              string   `json:"id,omitempty"`
-	ExpectedVersion int      `json:"expectedVersion,omitempty"`
-	Title           string   `json:"title"`
-	Summary         string   `json:"summary"`
-	Tags            []string `json:"tags,omitempty"`
-	Content         string   `json:"content"`
-	Status          string   `json:"status,omitempty"`
-	Pinned          *bool    `json:"pinned,omitempty"`
-	SourceSessionID string   `json:"sourceSessionId,omitempty"`
+	LibraryID       string    `json:"libraryId,omitempty"`
+	Scope           string    `json:"scope,omitempty"`
+	ProjectID       string    `json:"projectId,omitempty"`
+	ID              string    `json:"id,omitempty"`
+	ExpectedVersion int       `json:"expectedVersion,omitempty"`
+	Title           string    `json:"title"`
+	Summary         string    `json:"summary"`
+	Tags            []string  `json:"tags,omitempty"`
+	Content         string    `json:"content"`
+	Status          string    `json:"status,omitempty"`
+	Pinned          *bool     `json:"pinned,omitempty"`
+	ParentID        *string   `json:"parentId,omitempty"`
+	SortOrder       *int      `json:"sortOrder,omitempty"`
+	Aliases         *[]string `json:"aliases,omitempty"`
+	SourceSessionID string    `json:"sourceSessionId,omitempty"`
 }
 
 func (s *Server) memoryValidateSourceSession(access *memoryAccess, sessionID string) error {
@@ -1557,6 +1699,22 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 	if input.Pinned != nil {
 		pinned = *input.Pinned
 	}
+	parentID, sortOrder, aliases := current.ParentID, current.SortOrder, current.Aliases
+	if input.ParentID != nil {
+		parentID = *input.ParentID
+	}
+	if input.SortOrder != nil {
+		if err := validateMemorySortOrder(*input.SortOrder); err != nil {
+			return 0, nil, err
+		}
+		sortOrder = *input.SortOrder
+	}
+	if input.Aliases != nil {
+		aliases, err = memoryAliases(*input.Aliases)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
 	if !updating {
 		if len(m.next.Items) >= limits.MaxTotalItems {
 			return 0, nil, problem(507, "MEMORY_QUOTA", "Shared memory reached the total item limit; archive or delete unused items.")
@@ -1575,15 +1733,18 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		if err != nil {
 			return 0, nil, err
 		}
-		blobID, hash, size, err := m.writeContent(content)
-		if err != nil {
-			return 0, nil, err
-		}
 		record := memoryItemRecord{
 			ID: id, Scope: input.Scope, ProjectID: input.ProjectID, LibraryID: input.LibraryID, OwnerID: access.userID, Status: status,
-			Title: title, Summary: summary, Tags: tags, Pinned: pinned, Size: size, Version: 1,
-			BlobID: blobID, Hash: hash, SourceSessionID: input.SourceSessionID,
+			Title: title, Summary: summary, Tags: tags, Pinned: pinned, Version: 1,
+			ParentID: parentID, SortOrder: sortOrder, Aliases: aliases, SourceSessionID: input.SourceSessionID,
 			CreatedBy: access.userID, UpdatedBy: access.userID, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := validateMemoryAncestry(m.next.Items, record); err != nil {
+			return 0, nil, err
+		}
+		record.BlobID, record.Hash, record.Size, err = m.writeContent(content)
+		if err != nil {
+			return 0, nil, err
 		}
 		m.next.Items[id] = record
 		m.content[id] = content
@@ -1592,10 +1753,19 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		return 201, map[string]any{"item": memoryDetail(record, content)}, nil
 	}
 	versioned := current.Title != title || current.Summary != summary || !tagsEqual(current.Tags, tags) || currentContent != content || current.Status != status
-	metadata := current.Pinned != pinned
+	metadata := current.Pinned != pinned || current.ParentID != parentID || current.SortOrder != sortOrder || !tagsEqual(current.Aliases, aliases)
 	if !versioned && !metadata {
 		m.action, m.scope, m.projectID, m.itemID = memoryActionItemUpdate, current.Scope, current.ProjectID, current.ID
 		return 200, map[string]any{"item": memoryDetail(current, currentContent)}, nil
+	}
+	if current.ParentID != parentID {
+		current.ParentID = parentID
+		m.next.Items[current.ID] = current
+		for id := range m.store.graph.descendants(current.ID) {
+			if err := validateMemoryAncestry(m.next.Items, m.next.Items[id]); err != nil {
+				return 0, nil, err
+			}
+		}
 	}
 	if versioned {
 		snapshot := memoryRevisionRecord{Version: current.Version, Title: current.Title, Summary: current.Summary, Tags: current.Tags, Size: current.Size, BlobID: current.BlobID, Hash: current.Hash, UpdatedBy: current.UpdatedBy, SavedAt: now}
@@ -1622,6 +1792,7 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		action = "deleted"
 	}
 	current.Status, current.Pinned = status, pinned
+	current.SortOrder, current.Aliases = sortOrder, aliases
 	current.UpdatedBy, current.UpdatedAt = access.userID, now
 	m.next.Items[input.ID] = current
 	m.activity = memoryActivity(action, current)
@@ -1696,7 +1867,17 @@ func (s *Server) memoryDelete(m *memoryMutation, access *memoryAccess, id string
 	}
 	m.scope, m.projectID, m.itemID = item.Scope, item.ProjectID, item.ID
 	if permanent {
+		now := s.now().UTC()
 		m.activity = memoryActivity("deleted", item)
+		for _, childID := range m.store.graph.children[id] {
+			child := m.next.Items[childID]
+			child.ParentID = item.ParentID
+			if child.Version < 1<<53-1 {
+				child.Version++
+			}
+			child.UpdatedBy, child.UpdatedAt = access.userID, now
+			m.next.Items[childID] = child
+		}
 		delete(m.next.Items, id)
 		delete(m.content, id)
 		m.retired = append(m.retired, item.BlobID)

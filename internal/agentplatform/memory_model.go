@@ -1,6 +1,7 @@
 package agentplatform
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,6 +14,18 @@ import (
 // authenticates and encrypts replay receipts (sealedBody + per-credential scope).
 // It is intentionally independent from the Controller state schema, which stays v3.
 const memoryManifestVersion = 2
+
+const (
+	memoryMinSortOrder = -1_000_000
+	memoryMaxSortOrder = 1_000_000
+)
+
+func validateMemorySortOrder(order int) error {
+	if order < memoryMinSortOrder || order > memoryMaxSortOrder {
+		return invalid(fmt.Sprintf("sortOrder must be between %d and %d.", memoryMinSortOrder, memoryMaxSortOrder))
+	}
+	return nil
+}
 
 const (
 	maxMemoryManifest         = 32 << 20
@@ -90,29 +103,79 @@ type MemoryLibrary struct {
 }
 
 type MemoryItemSummary struct {
-	LibraryID       string    `json:"libraryId,omitempty"`
-	ID              string    `json:"id"`
-	Scope           string    `json:"scope"`
-	ProjectID       string    `json:"projectId,omitempty"`
-	OwnerID         string    `json:"ownerId"`
-	Status          string    `json:"status"`
-	Title           string    `json:"title"`
-	Summary         string    `json:"summary"`
-	Tags            []string  `json:"tags"`
-	Pinned          bool      `json:"pinned"`
-	Size            int       `json:"size"`
-	Version         int       `json:"version"`
-	HistoryCount    int       `json:"historyCount"`
-	SourceSessionID string    `json:"sourceSessionId,omitempty"`
-	CreatedBy       string    `json:"createdBy"`
-	UpdatedBy       string    `json:"updatedBy"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	ParentID        string          `json:"parentId,omitempty"`
+	SortOrder       int             `json:"sortOrder,omitempty"`
+	Aliases         []string        `json:"aliases,omitempty"`
+	ChildCount      int             `json:"childCount,omitempty"`
+	LinkCount       int             `json:"linkCount,omitempty"`
+	BacklinkCount   int             `json:"backlinkCount,omitempty"`
+	Headings        []MemoryHeading `json:"headings,omitempty"`
+	LibraryID       string          `json:"libraryId,omitempty"`
+	ID              string          `json:"id"`
+	Scope           string          `json:"scope"`
+	ProjectID       string          `json:"projectId,omitempty"`
+	OwnerID         string          `json:"ownerId"`
+	Status          string          `json:"status"`
+	Title           string          `json:"title"`
+	Summary         string          `json:"summary"`
+	Tags            []string        `json:"tags"`
+	Pinned          bool            `json:"pinned"`
+	Size            int             `json:"size"`
+	Version         int             `json:"version"`
+	HistoryCount    int             `json:"historyCount"`
+	SourceSessionID string          `json:"sourceSessionId,omitempty"`
+	CreatedBy       string          `json:"createdBy"`
+	UpdatedBy       string          `json:"updatedBy"`
+	CreatedAt       time.Time       `json:"createdAt"`
+	UpdatedAt       time.Time       `json:"updatedAt"`
 }
 
 type MemoryItemDetail struct {
 	MemoryItemSummary
-	Content string `json:"content"`
+	Content   string          `json:"content"`
+	Ancestors []MemoryNodeRef `json:"ancestors,omitempty"`
+	Children  []MemoryNodeRef `json:"children,omitempty"`
+	Links     []MemoryLinkRef `json:"links,omitempty"`
+	Backlinks []MemoryNodeRef `json:"backlinks,omitempty"`
+}
+
+type MemoryHeading struct {
+	Level int    `json:"level"`
+	Text  string `json:"text"`
+	Slug  string `json:"slug"`
+	Line  int    `json:"line"`
+}
+
+type MemoryLinkRef struct {
+	Kind         string `json:"kind"`
+	TargetID     string `json:"targetId"`
+	Label        string `json:"label"`
+	Resolved     bool   `json:"resolved"`
+	Title        string `json:"title,omitempty"`
+	Summary      string `json:"summary,omitempty"`
+	FromWikilink bool   `json:"fromWikilink,omitempty"`
+}
+
+type MemoryNodeRef struct {
+	ID         string `json:"id"`
+	Scope      string `json:"scope,omitempty"`
+	ProjectID  string `json:"projectId,omitempty"`
+	LibraryID  string `json:"libraryId,omitempty"`
+	ParentID   string `json:"parentId,omitempty"`
+	Title      string `json:"title"`
+	Summary    string `json:"summary,omitempty"`
+	ChildCount int    `json:"childCount,omitempty"`
+}
+
+type MemoryTreeNode struct {
+	MemoryItemSummary
+	Children []MemoryTreeNode `json:"children"`
+}
+
+type MemoryRelatedHit struct {
+	Item     MemoryItemSummary `json:"item"`
+	Relation string            `json:"relation"`
+	ViaIDs   []string          `json:"viaIds"`
 }
 
 type MemoryRevision struct {
@@ -165,6 +228,9 @@ type MemoryToken struct {
 // lives in an independently encrypted blob so the manifest stays small and
 // memory content never appears in plaintext metadata.
 type memoryItemRecord struct {
+	ParentID        string                 `json:"parentId,omitempty"`
+	SortOrder       int                    `json:"sortOrder,omitempty"`
+	Aliases         []string               `json:"aliases,omitempty"`
 	LibraryID       string                 `json:"libraryId,omitempty"`
 	ID              string                 `json:"id"`
 	Scope           string                 `json:"scope"`
@@ -244,6 +310,7 @@ func memorySummary(record memoryItemRecord) MemoryItemSummary {
 	return MemoryItemSummary{
 		LibraryID: record.LibraryID, ID: record.ID, Scope: record.Scope, ProjectID: record.ProjectID, OwnerID: record.OwnerID,
 		Status: record.Status, Title: record.Title, Summary: record.Summary, Tags: tags,
+		ParentID: record.ParentID, SortOrder: record.SortOrder, Aliases: record.Aliases,
 		Pinned: record.Pinned, Size: record.Size, Version: record.Version, HistoryCount: len(record.History),
 		SourceSessionID: record.SourceSessionID, CreatedBy: record.CreatedBy, UpdatedBy: record.UpdatedBy,
 		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,

@@ -320,7 +320,7 @@ func (s *Server) memoryMCPHandle(access *memoryAccess, request mcpRequest) (any,
 			"protocolVersion": protocol,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "ai-builder-memory", "version": "1.0.0"},
-			"instructions":    "Use memory_list_scopes, then memory_index (L0) to discover compact items, memory_search (L1) for ranked snippets, and memory_read (L2) only for the IDs you actually need. Write with memory_save and archive with memory_delete. Every response is deterministic; there is no background LLM.",
+			"instructions":    "Use memory_list_scopes, then memory_tree to browse the hierarchy or memory_index (L0) for a compact catalog. Use memory_search (L1) for ranked snippets, optionally within a subtree or with linked items. Use memory_read (L2) for the IDs or section you need. Write with memory_save and archive with memory_delete.",
 		}, nil
 	case "ping":
 		if len(request.Params) > 0 {
@@ -509,11 +509,26 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 			query.Tag = tags[0]
 		}
 		return s.memoryIndexPayloadGuarded(access, query)
+	case "memory_tree":
+		var query memoryTreeQuery
+		if err := decodeMCPStrict(arguments, &query); err != nil {
+			return nil, err
+		}
+		if query.Depth != nil && (*query.Depth < 1 || *query.Depth > 8) {
+			return nil, mcpParams("Invalid params: depth must be an integer between 1 and 8.")
+		}
+		if query.BudgetBytes != nil && (*query.BudgetBytes < memoryIndexBudgetMin || *query.BudgetBytes > memoryIndexBudgetMax) {
+			return nil, mcpParams("Invalid params: budgetBytes must be an integer between 1024 and 65536.")
+		}
+		return memoryGuarded(s, access, func(a *memoryAccess) (any, error) {
+			return s.memoryTreePayload(a, query)
+		})
 	case "memory_read":
 		var input struct {
 			ID          *string       `json:"id,omitempty"`
 			IDs         mcpStringList `json:"ids,omitempty"`
 			BudgetBytes *int          `json:"budgetBytes,omitempty"`
+			Section     string        `json:"section,omitempty"`
 		}
 		if err := decodeMCPStrict(arguments, &input); err != nil {
 			return nil, err
@@ -529,6 +544,9 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		if len(ids) < 1 || len(ids) > memoryMaxBatchIDs {
 			return nil, mcpParams("Invalid params: provide id or 1..10 memory item ids.")
 		}
+		if input.Section != "" && len(ids) != 1 {
+			return nil, mcpParams("Invalid params: section requires exactly one memory item id.")
+		}
 		budget := memoryReadBudgetDef
 		if input.BudgetBytes != nil {
 			if *input.BudgetBytes < memoryReadBudgetMin || *input.BudgetBytes > memoryReadBudgetMax {
@@ -536,7 +554,7 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 			}
 			budget = *input.BudgetBytes
 		}
-		return s.memoryReadPayloadGuarded(access, ids, budget)
+		return s.memoryReadPayloadGuarded(access, ids, budget, input.Section)
 	case "memory_search":
 		var input struct {
 			Status        string        `json:"status,omitempty"`
@@ -547,6 +565,8 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 			AllProjects   *bool         `json:"allProjects,omitempty"`
 			Tags          mcpStringList `json:"tags,omitempty"`
 			Limit         *int          `json:"limit,omitempty"`
+			SubtreeID     string        `json:"subtreeId,omitempty"`
+			ExpandLinks   int           `json:"expandLinks,omitempty"`
 		}
 		if err := decodeMCPStrict(arguments, &input); err != nil {
 			return nil, err
@@ -560,7 +580,13 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		if len(input.Tags) > memoryMaxTagCount {
 			return nil, mcpParams("Invalid params: tags may contain at most 12 entries.")
 		}
-		search := memorySearchInput{Query: *input.Query, IncludeGlobal: input.IncludeGlobal, Tags: []string(input.Tags)}
+		if input.ExpandLinks != 0 && input.ExpandLinks != 1 {
+			return nil, mcpParams("Invalid params: expandLinks must be 0 or 1.")
+		}
+		search := memorySearchInput{
+			Query: *input.Query, IncludeGlobal: input.IncludeGlobal, Tags: []string(input.Tags),
+			SubtreeID: input.SubtreeID, ExpandLinks: input.ExpandLinks,
+		}
 		if input.LibraryID != nil {
 			search.LibraryID = strings.TrimSpace(*input.LibraryID)
 		}
@@ -579,17 +605,20 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		return s.memorySearchPayloadGuarded(access, search)
 	case "memory_save":
 		var input struct {
-			Scope           string        `json:"scope"`
-			LibraryID       string        `json:"libraryId,omitempty"`
-			ProjectID       string        `json:"projectId,omitempty"`
-			ID              string        `json:"id,omitempty"`
-			ExpectedVersion *int          `json:"expectedVersion,omitempty"`
-			Title           string        `json:"title"`
-			Summary         string        `json:"summary"`
-			Tags            mcpStringList `json:"tags,omitempty"`
-			Content         string        `json:"content"`
-			Status          string        `json:"status,omitempty"`
-			Pinned          *bool         `json:"pinned,omitempty"`
+			Scope           string         `json:"scope"`
+			LibraryID       string         `json:"libraryId,omitempty"`
+			ProjectID       string         `json:"projectId,omitempty"`
+			ID              string         `json:"id,omitempty"`
+			ExpectedVersion *int           `json:"expectedVersion,omitempty"`
+			Title           string         `json:"title"`
+			Summary         string         `json:"summary"`
+			Tags            mcpStringList  `json:"tags,omitempty"`
+			Content         string         `json:"content"`
+			Status          string         `json:"status,omitempty"`
+			Pinned          *bool          `json:"pinned,omitempty"`
+			ParentID        *string        `json:"parentId,omitempty"`
+			SortOrder       *int           `json:"sortOrder,omitempty"`
+			Aliases         *mcpStringList `json:"aliases,omitempty"`
 		}
 		if err := decodeMCPStrict(arguments, &input); err != nil {
 			return nil, err
@@ -624,10 +653,19 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		if input.ID == "" && input.ExpectedVersion != nil {
 			return nil, mcpParams("Invalid params: expectedVersion can only be supplied when updating an existing id.")
 		}
+		if input.SortOrder != nil {
+			if err := validateMemorySortOrder(*input.SortOrder); err != nil {
+				return nil, mcpParams("Invalid params: " + err.Error())
+			}
+		}
 		save := memorySaveInput{
 			Scope: input.Scope, ProjectID: input.ProjectID, LibraryID: input.LibraryID, ID: input.ID, ExpectedVersion: expectedVersion,
 			Title: input.Title, Summary: input.Summary, Tags: []string(input.Tags), Content: input.Content,
-			Status: input.Status, Pinned: input.Pinned,
+			Status: input.Status, Pinned: input.Pinned, ParentID: input.ParentID, SortOrder: input.SortOrder,
+		}
+		if input.Aliases != nil {
+			aliases := []string(*input.Aliases)
+			save.Aliases = &aliases
 		}
 		_, payload, err := s.memoryApply(access, func(a *memoryAccess, m *memoryMutation) (int, any, error) {
 			return s.memorySave(m, a, save)
@@ -671,9 +709,9 @@ func (s *Server) memoryIndexPayloadGuarded(access *memoryAccess, query memoryInd
 	})
 }
 
-func (s *Server) memoryReadPayloadGuarded(access *memoryAccess, ids []string, budget int) (any, error) {
+func (s *Server) memoryReadPayloadGuarded(access *memoryAccess, ids []string, budget int, section string) (any, error) {
 	return memoryGuarded(s, access, func(a *memoryAccess) (any, error) {
-		return s.memoryReadPayload(a, ids, budget)
+		return s.memoryReadPayload(a, ids, budget, section)
 	})
 }
 
@@ -717,6 +755,24 @@ func memoryMCPTools() []any {
 			},
 		},
 		map[string]any{
+			"name":        "memory_tree",
+			"description": "Browse active memory items as a bounded hierarchy, optionally under one root.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"libraryId":       stringSchema("Optional independent library; cannot be combined with projectId."),
+					"projectId":       stringSchema("Optional project whose default and bound libraries are included."),
+					"includeGlobal":   map[string]any{"type": "boolean", "default": true},
+					"rootId":          stringSchema("Optional memory item ID selecting a subtree."),
+					"depth":           map[string]any{"type": "integer", "minimum": 1, "maximum": 8, "default": 6},
+					"tag":             stringSchema("Optional normalized tag filter."),
+					"includeHeadings": map[string]any{"type": "boolean", "default": false},
+					"budgetBytes":     map[string]any{"type": "integer", "minimum": 1024, "maximum": 65536, "default": 32768},
+				},
+				"additionalProperties": false,
+			},
+		},
+		map[string]any{
 			"name":        "memory_read",
 			"description": "L2 read of explicit memory IDs (pass id for one item or ids for 1..10 items) with a tool-payload (structuredContent) byte budget. Inaccessible IDs are reported in missingIds.",
 			"inputSchema": map[string]any{
@@ -725,6 +781,7 @@ func memoryMCPTools() []any {
 					"id":          stringSchema("Optional single memory ID alias when reading one item."),
 					"ids":         map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": map[string]any{"type": "string"}},
 					"budgetBytes": map[string]any{"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Byte budget for the tool result JSON payload (structuredContent). Defaults to 524288."},
+					"section":     stringSchema("Optional heading text or slug, valid when reading one item."),
 				},
 				"additionalProperties": false,
 			},
@@ -743,6 +800,8 @@ func memoryMCPTools() []any {
 					"allProjects":   map[string]any{"type": "boolean", "description": "Search every readable project. Defaults to false."},
 					"tags":          map[string]any{"type": "array", "maxItems": 12, "items": map[string]any{"type": "string"}},
 					"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum hits. Defaults to 10."},
+					"subtreeId":     stringSchema("Optional memory item ID selecting a subtree."),
+					"expandLinks":   map[string]any{"type": "integer", "minimum": 0, "maximum": 1, "default": 0},
 				},
 				"required":             []string{"query"},
 				"additionalProperties": false,
@@ -765,6 +824,9 @@ func memoryMCPTools() []any {
 					"content":         stringSchema("Markdown body, 1..65536 UTF-8 bytes."),
 					"status":          map[string]any{"type": "string", "enum": []string{"active"}},
 					"pinned":          map[string]any{"type": "boolean"},
+					"parentId":        stringSchema("Optional parent in the same scope. Set to an empty string to move to the root."),
+					"sortOrder":       map[string]any{"type": "integer", "minimum": memoryMinSortOrder, "maximum": memoryMaxSortOrder},
+					"aliases":         map[string]any{"type": "array", "maxItems": 16, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 60}},
 				},
 				"required":             []string{"scope", "title", "summary", "content"},
 				"additionalProperties": false,
@@ -789,7 +851,7 @@ func memoryMCPTools() []any {
 
 func memoryMCPKnownTool(name string) bool {
 	switch name {
-	case "memory_list_scopes", "memory_index", "memory_read", "memory_search", "memory_save", "memory_delete":
+	case "memory_list_scopes", "memory_index", "memory_tree", "memory_read", "memory_search", "memory_save", "memory_delete":
 		return true
 	}
 	return false

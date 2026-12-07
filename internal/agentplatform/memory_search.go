@@ -15,6 +15,7 @@ const (
 	memoryBM25B         = 0.75
 	memoryTitleBoost    = 1.5
 	memoryTagBoost      = 2.0
+	memoryAliasBoost    = 2.2
 	memoryLiteralTitle  = 2.0
 	memoryLiteralBody   = 1.0
 	memoryMinLiteralLen = 1
@@ -39,6 +40,9 @@ type memoryDoc struct {
 	Title    string
 	BodyTF   map[string]int
 	TitleTF  map[string]int
+	AliasTF  map[string]int
+	Aliases  []string
+	AliasLen int
 	Tags     map[string]bool
 	BodyLen  int
 	TitleLen int
@@ -56,7 +60,7 @@ func newMemorySearchIndex() *memorySearchIndex {
 
 func (x *memorySearchIndex) upsert(record memoryItemRecord, content string) {
 	x.remove(record.ID)
-	doc := &memoryDoc{ID: record.ID, Title: record.Title, BodyTF: map[string]int{}, TitleTF: map[string]int{}, Tags: map[string]bool{}}
+	doc := &memoryDoc{ID: record.ID, Title: record.Title, BodyTF: map[string]int{}, TitleTF: map[string]int{}, AliasTF: map[string]int{}, Tags: map[string]bool{}}
 	titleTokens, titleLen := memoryTokenizeDocument(record.Title)
 	doc.TitleLen = titleLen
 	for _, token := range titleTokens {
@@ -72,12 +76,23 @@ func (x *memorySearchIndex) upsert(record memoryItemRecord, content string) {
 	for _, tag := range record.Tags {
 		doc.Tags[tag] = true
 	}
+	for _, alias := range record.Aliases {
+		doc.Aliases = append(doc.Aliases, memoryFoldString(alias))
+		tokens, length := memoryTokenizeDocument(alias)
+		doc.AliasLen += length
+		for _, token := range tokens {
+			doc.AliasTF[token]++
+		}
+	}
 	x.docs[doc.ID] = doc
 	x.totalBodyLen += doc.BodyLen
 	for term := range doc.BodyTF {
 		x.link(term, doc.ID)
 	}
 	for term := range doc.TitleTF {
+		x.link(term, doc.ID)
+	}
+	for term := range doc.AliasTF {
 		x.link(term, doc.ID)
 	}
 }
@@ -102,6 +117,9 @@ func (x *memorySearchIndex) remove(id string) {
 		x.unlink(term, id)
 	}
 	for term := range doc.TitleTF {
+		x.unlink(term, id)
+	}
+	for term := range doc.AliasTF {
 		x.unlink(term, id)
 	}
 }
@@ -202,6 +220,11 @@ func (x *memorySearchIndex) score(query string, allowed map[string]bool, content
 				score += memoryTitleBoost * idf * float64(tf) * (memoryBM25K1 + 1) / denom
 				matched = addMatch(matched, "title")
 			}
+			if tf := doc.AliasTF[term]; tf > 0 {
+				denom := float64(tf) + memoryBM25K1*(1-memoryBM25B+memoryBM25B*float64(doc.AliasLen)/math.Max(1, avgBody))
+				score += memoryAliasBoost * idf * float64(tf) * (memoryBM25K1 + 1) / denom
+				matched = addMatch(matched, "alias")
+			}
 			if doc.Tags[term] {
 				score += memoryTagBoost
 				matched = addMatch(matched, "tag")
@@ -209,6 +232,13 @@ func (x *memorySearchIndex) score(query string, allowed map[string]bool, content
 		}
 		body := content[id]
 		if literal != "" {
+			for _, alias := range doc.Aliases {
+				if strings.Contains(alias, literal) {
+					score += memoryAliasBoost
+					matched = addMatch(addMatch(matched, "alias"), "literal")
+					break
+				}
+			}
 			if strings.Contains(memoryFoldString(doc.Title), literal) {
 				score += memoryLiteralTitle
 				matched = addMatch(matched, "literal")
@@ -536,11 +566,16 @@ func memoryJSONSize(payload any) int {
 
 // reindex re-tokenizes only the items that changed since the last commit.
 func (s *memoryStore) reindex(previous, next memoryState) {
+	graphDirty := s.graph == nil || len(previous.Items) != len(next.Items)
 	for id, item := range next.Items {
 		old, existed := previous.Items[id]
-		if existed && old.Version == item.Version && old.BlobID == item.BlobID && old.Title == item.Title && old.Summary == item.Summary && old.Status == item.Status && len(old.Tags) == len(item.Tags) && tagsEqual(old.Tags, item.Tags) {
+		if existed && old.Version == item.Version && old.Hash == item.Hash && old.Title == item.Title &&
+			old.Summary == item.Summary && old.Status == item.Status && old.ParentID == item.ParentID &&
+			old.SortOrder == item.SortOrder && old.Pinned == item.Pinned && old.UpdatedAt.Equal(item.UpdatedAt) &&
+			tagsEqual(old.Tags, item.Tags) && tagsEqual(old.Aliases, item.Aliases) {
 			continue
 		}
+		graphDirty = true
 		s.index.upsert(item, s.content[id])
 	}
 	for id := range previous.Items {
@@ -548,9 +583,13 @@ func (s *memoryStore) reindex(previous, next memoryState) {
 			s.index.remove(id)
 		}
 	}
+	if graphDirty {
+		s.graph = buildMemoryGraph(next.Items, s.content, s.graph)
+	}
 }
 
 func (s *memoryStore) reindexAll() {
+	s.graph = buildMemoryGraph(s.state.Items, s.content, s.graph)
 	s.index.reset()
 	for _, item := range s.state.Items {
 		s.index.upsert(item, s.content[item.ID])

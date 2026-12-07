@@ -33,6 +33,7 @@ type memoryStore struct {
 	// revisions stay encrypted on disk and are decrypted on demand.
 	content map[string]string
 	index   *memorySearchIndex
+	graph   *memoryGraphIndex
 	// tokensByHash keeps authentication O(1) without scanning the manifest.
 	tokensByHash map[string]string
 	touchDirty   bool
@@ -332,6 +333,15 @@ func (s *memoryStore) validate() error {
 		}
 		if tags, err := memoryTags(item.Tags); err != nil || len(tags) != len(item.Tags) {
 			return errors.New("invalid persisted memory tags")
+		}
+		if aliases, err := memoryAliases(item.Aliases); err != nil || !slices.Equal(aliases, item.Aliases) {
+			return fmt.Errorf("invalid persisted aliases for memory item %q", id)
+		}
+		if err := validateMemorySortOrder(item.SortOrder); err != nil {
+			return fmt.Errorf("invalid persisted sort order for memory item %q: %w", id, err)
+		}
+		if err := validateMemoryAncestry(s.state.Items, item); err != nil {
+			return fmt.Errorf("invalid persisted hierarchy for memory item %q: %w", id, err)
 		}
 		if item.Version < 1 || item.Size < 1 || item.Size > s.limits.MaxContentBytes || !validHash(item.Hash) || !safeID(item.BlobID) || item.CreatedAt.IsZero() || item.UpdatedAt.IsZero() || item.UpdatedAt.Before(item.CreatedAt) {
 			return errors.New("invalid persisted memory item metadata")
@@ -670,6 +680,7 @@ func cloneMemoryState(original memoryState) memoryState {
 		next.Libraries[id] = library
 	}
 	for id, item := range original.Items {
+		item.Aliases = slices.Clone(item.Aliases)
 		if item.Tags != nil {
 			item.Tags = append([]string(nil), item.Tags...)
 		}

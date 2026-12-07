@@ -592,9 +592,9 @@ func TestMemoryMCPProtocolAndTools(t *testing.T) {
 	status, raw, _ = call(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	expect(t, status, 200, memoryDecode(t, raw))
 	tools := memoryDecode(t, raw)["result"].(map[string]any)["tools"].([]any)
-	wanted := map[string]bool{"memory_list_scopes": true, "memory_index": true, "memory_read": true, "memory_search": true, "memory_save": true, "memory_delete": true}
+	wanted := map[string]bool{"memory_list_scopes": true, "memory_index": true, "memory_tree": true, "memory_read": true, "memory_search": true, "memory_save": true, "memory_delete": true}
 	if len(tools) != len(wanted) {
-		t.Fatalf("expected exactly six MCP tools, got %d", len(tools))
+		t.Fatalf("expected %d MCP tools, got %d", len(wanted), len(tools))
 	}
 	for _, entry := range tools {
 		tool := entry.(map[string]any)
