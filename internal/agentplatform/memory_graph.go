@@ -277,8 +277,8 @@ func (v memoryGraphView) node(item memoryItemRecord) MemoryNodeRef {
 	}
 }
 
-func (v memoryGraphView) detail(item memoryItemRecord, content string) MemoryItemDetail {
-	return v.enrichDetail(memoryDetail(item, content), v.graph.bodies[item.ID].headings, v.graph.outLinks[item.ID])
+func (v memoryGraphView) detail(item memoryItemRecord, content string, includeSources bool) MemoryItemDetail {
+	return v.enrichDetail(memoryDetail(item, content, includeSources), v.graph.bodies[item.ID].headings, v.graph.outLinks[item.ID])
 }
 
 func (v memoryGraphView) enrichDetail(detail MemoryItemDetail, headings []MemoryHeading, links []MemoryLinkRef) MemoryItemDetail {

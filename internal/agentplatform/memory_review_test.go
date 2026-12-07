@@ -486,7 +486,7 @@ func TestMemoryAuthorizationGenerationRefreshesSnapshot(t *testing.T) {
 		t.Fatal("removing a project member did not bump authGeneration")
 	}
 	_, err = memoryGuarded(f.server, stale, func(a *memoryAccess) (any, error) {
-		return f.server.memoryItemPayload(a, id, "")
+		return f.server.memoryItemPayload(a, id, "", false)
 	})
 	var declared *apiError
 	if !errors.As(err, &declared) || declared.status != 404 {

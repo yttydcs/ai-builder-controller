@@ -336,7 +336,7 @@ func TestMemoryLibraryProjectRecallRolesTokensReferencesAndRevocation(t *testing
 	}
 	status, result = owner.withKey("PATCH", "/api/v1/projects/"+project, map[string]any{"memoryLibraryIds": []string{}}, f.key())
 	expect(t, status, 200, result)
-	payload, err := f.server.memoryReadPayloadGuarded(access, []string{shared["id"].(string)}, 32768, "")
+	payload, err := f.server.memoryReadPayloadGuarded(access, []string{shared["id"].(string)}, 32768, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

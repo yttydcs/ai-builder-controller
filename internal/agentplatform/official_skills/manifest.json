@@ -5,7 +5,7 @@
       "key": "official-skill:kb-curator",
       "slug": "kb-curator",
       "name": "知识库整理与维护",
-      "description": "面向所有项目的知识库建库与持续维护方法：从活产物起草、多站位查缺口、从纠偏与高返工会话提纯规则、原地覆盖防膨胀。",
+      "description": "面向所有项目的知识库建库与持续维护方法：写自包含的活知识、按主题自然拆细、双链克制、原生 sources 隐藏溯源、持续提纯与原地覆盖。",
       "path": "skills/kb-curator",
       "files": [
         "SKILL.md"

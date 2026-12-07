@@ -32,6 +32,9 @@ const (
 	memoryOrdinaryManifestMax = 28 << 20
 	memoryMaxTagCount         = 12
 	memoryMaxTagRunes         = 40
+	memoryMaxSourceCount      = 32
+	memoryMaxSourcePathRunes  = 512
+	memoryMaxSourceLabelRunes = 160
 	memoryMaxTitleRunes       = 160
 	memoryMaxSummaryRunes     = 240
 	memoryMaxQueryRunes       = 500
@@ -102,10 +105,17 @@ type MemoryLibrary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
+type MemorySourceRef struct {
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Label string `json:"label,omitempty"`
+}
+
 type MemoryItemSummary struct {
 	ParentID        string          `json:"parentId,omitempty"`
 	SortOrder       int             `json:"sortOrder,omitempty"`
 	Aliases         []string        `json:"aliases,omitempty"`
+	SourceCount     int             `json:"sourceCount,omitempty"`
 	ChildCount      int             `json:"childCount,omitempty"`
 	LinkCount       int             `json:"linkCount,omitempty"`
 	BacklinkCount   int             `json:"backlinkCount,omitempty"`
@@ -132,11 +142,12 @@ type MemoryItemSummary struct {
 
 type MemoryItemDetail struct {
 	MemoryItemSummary
-	Content   string          `json:"content"`
-	Ancestors []MemoryNodeRef `json:"ancestors,omitempty"`
-	Children  []MemoryNodeRef `json:"children,omitempty"`
-	Links     []MemoryLinkRef `json:"links,omitempty"`
-	Backlinks []MemoryNodeRef `json:"backlinks,omitempty"`
+	Content   string            `json:"content"`
+	Sources   []MemorySourceRef `json:"sources,omitempty"`
+	Ancestors []MemoryNodeRef   `json:"ancestors,omitempty"`
+	Children  []MemoryNodeRef   `json:"children,omitempty"`
+	Links     []MemoryLinkRef   `json:"links,omitempty"`
+	Backlinks []MemoryNodeRef   `json:"backlinks,omitempty"`
 }
 
 type MemoryHeading struct {
@@ -179,14 +190,15 @@ type MemoryRelatedHit struct {
 }
 
 type MemoryRevision struct {
-	Version   int       `json:"version"`
-	Title     string    `json:"title"`
-	Summary   string    `json:"summary"`
-	Tags      []string  `json:"tags"`
-	Content   string    `json:"content"`
-	Size      int       `json:"size"`
-	UpdatedBy string    `json:"updatedBy"`
-	SavedAt   time.Time `json:"savedAt"`
+	Version   int               `json:"version"`
+	Title     string            `json:"title"`
+	Summary   string            `json:"summary"`
+	Tags      []string          `json:"tags"`
+	Sources   []MemorySourceRef `json:"sources,omitempty"`
+	Content   string            `json:"content"`
+	Size      int               `json:"size"`
+	UpdatedBy string            `json:"updatedBy"`
+	SavedAt   time.Time         `json:"savedAt"`
 }
 
 type MemoryScopeInfo struct {
@@ -231,6 +243,7 @@ type memoryItemRecord struct {
 	ParentID        string                 `json:"parentId,omitempty"`
 	SortOrder       int                    `json:"sortOrder,omitempty"`
 	Aliases         []string               `json:"aliases,omitempty"`
+	Sources         []MemorySourceRef      `json:"sources,omitempty"`
 	LibraryID       string                 `json:"libraryId,omitempty"`
 	ID              string                 `json:"id"`
 	Scope           string                 `json:"scope"`
@@ -254,15 +267,16 @@ type memoryItemRecord struct {
 }
 
 type memoryRevisionRecord struct {
-	Version   int       `json:"version"`
-	Title     string    `json:"title"`
-	Summary   string    `json:"summary"`
-	Tags      []string  `json:"tags,omitempty"`
-	Size      int       `json:"size"`
-	BlobID    string    `json:"blobId"`
-	Hash      string    `json:"hash"`
-	UpdatedBy string    `json:"updatedBy"`
-	SavedAt   time.Time `json:"savedAt"`
+	Version   int               `json:"version"`
+	Title     string            `json:"title"`
+	Summary   string            `json:"summary"`
+	Tags      []string          `json:"tags,omitempty"`
+	Sources   []MemorySourceRef `json:"sources,omitempty"`
+	Size      int               `json:"size"`
+	BlobID    string            `json:"blobId"`
+	Hash      string            `json:"hash"`
+	UpdatedBy string            `json:"updatedBy"`
+	SavedAt   time.Time         `json:"savedAt"`
 }
 
 type memoryTokenRecord struct {
@@ -311,14 +325,19 @@ func memorySummary(record memoryItemRecord) MemoryItemSummary {
 		LibraryID: record.LibraryID, ID: record.ID, Scope: record.Scope, ProjectID: record.ProjectID, OwnerID: record.OwnerID,
 		Status: record.Status, Title: record.Title, Summary: record.Summary, Tags: tags,
 		ParentID: record.ParentID, SortOrder: record.SortOrder, Aliases: record.Aliases,
-		Pinned: record.Pinned, Size: record.Size, Version: record.Version, HistoryCount: len(record.History),
+		SourceCount: len(record.Sources),
+		Pinned:      record.Pinned, Size: record.Size, Version: record.Version, HistoryCount: len(record.History),
 		SourceSessionID: record.SourceSessionID, CreatedBy: record.CreatedBy, UpdatedBy: record.UpdatedBy,
 		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 	}
 }
 
-func memoryDetail(record memoryItemRecord, content string) MemoryItemDetail {
-	return MemoryItemDetail{MemoryItemSummary: memorySummary(record), Content: content}
+func memoryDetail(record memoryItemRecord, content string, includeSources bool) MemoryItemDetail {
+	detail := MemoryItemDetail{MemoryItemSummary: memorySummary(record), Content: content}
+	if includeSources && len(record.Sources) > 0 {
+		detail.Sources = cloneMemorySources(record.Sources)
+	}
+	return detail
 }
 
 func memoryRevisionDTO(revision memoryRevisionRecord, content string) MemoryRevision {
@@ -326,7 +345,75 @@ func memoryRevisionDTO(revision memoryRevisionRecord, content string) MemoryRevi
 	if tags == nil {
 		tags = []string{}
 	}
-	return MemoryRevision{Version: revision.Version, Title: revision.Title, Summary: revision.Summary, Tags: tags, Content: content, Size: revision.Size, UpdatedBy: revision.UpdatedBy, SavedAt: revision.SavedAt}
+	return MemoryRevision{
+		Version: revision.Version, Title: revision.Title, Summary: revision.Summary, Tags: tags,
+		Sources: cloneMemorySources(revision.Sources), Content: content, Size: revision.Size,
+		UpdatedBy: revision.UpdatedBy, SavedAt: revision.SavedAt,
+	}
+}
+
+func cloneMemorySources(values []MemorySourceRef) []MemorySourceRef {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]MemorySourceRef, len(values))
+	copy(out, values)
+	return out
+}
+
+func memorySources(values []MemorySourceRef) ([]MemorySourceRef, error) {
+	if len(values) > memoryMaxSourceCount {
+		return nil, invalid(fmt.Sprintf("At most %d sources are allowed per memory item.", memoryMaxSourceCount))
+	}
+	out := make([]MemorySourceRef, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, raw := range values {
+		kind := strings.ToLower(strings.TrimSpace(raw.Kind))
+		if kind == "" {
+			kind = "other"
+		}
+		switch kind {
+		case "code", "doc", "url", "session", "table", "other":
+		default:
+			return nil, invalid("Memory source kind must be one of code, doc, url, session, table, or other.")
+		}
+		path := strings.TrimSpace(raw.Path)
+		if !utf8.ValidString(path) || path == "" || utf8.RuneCountInString(path) > memoryMaxSourcePathRunes {
+			return nil, invalid(fmt.Sprintf("Memory source path must be 1..%d characters after trimming.", memoryMaxSourcePathRunes))
+		}
+		if strings.ContainsFunc(path, unicode.IsControl) {
+			return nil, invalid("Memory source paths must be single-line text without control characters.")
+		}
+		label := strings.TrimSpace(raw.Label)
+		if !utf8.ValidString(label) || utf8.RuneCountInString(label) > memoryMaxSourceLabelRunes {
+			return nil, invalid(fmt.Sprintf("Memory source label must be at most %d characters.", memoryMaxSourceLabelRunes))
+		}
+		if strings.ContainsFunc(label, unicode.IsControl) {
+			return nil, invalid("Memory source labels must be single-line text without control characters.")
+		}
+		key := kind + "\x00" + path
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, MemorySourceRef{Kind: kind, Path: path, Label: label})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func sourcesEqual(a, b []MemorySourceRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // memoryTitle trims and validates a title. Titles are single-line hints, so

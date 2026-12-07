@@ -525,10 +525,11 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		})
 	case "memory_read":
 		var input struct {
-			ID          *string       `json:"id,omitempty"`
-			IDs         mcpStringList `json:"ids,omitempty"`
-			BudgetBytes *int          `json:"budgetBytes,omitempty"`
-			Section     string        `json:"section,omitempty"`
+			ID             *string       `json:"id,omitempty"`
+			IDs            mcpStringList `json:"ids,omitempty"`
+			BudgetBytes    *int          `json:"budgetBytes,omitempty"`
+			Section        string        `json:"section,omitempty"`
+			IncludeSources bool          `json:"includeSources,omitempty"`
 		}
 		if err := decodeMCPStrict(arguments, &input); err != nil {
 			return nil, err
@@ -554,7 +555,7 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 			}
 			budget = *input.BudgetBytes
 		}
-		return s.memoryReadPayloadGuarded(access, ids, budget, input.Section)
+		return s.memoryReadPayloadGuarded(access, ids, budget, input.Section, input.IncludeSources)
 	case "memory_search":
 		var input struct {
 			Status        string        `json:"status,omitempty"`
@@ -605,20 +606,21 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 		return s.memorySearchPayloadGuarded(access, search)
 	case "memory_save":
 		var input struct {
-			Scope           string         `json:"scope"`
-			LibraryID       string         `json:"libraryId,omitempty"`
-			ProjectID       string         `json:"projectId,omitempty"`
-			ID              string         `json:"id,omitempty"`
-			ExpectedVersion *int           `json:"expectedVersion,omitempty"`
-			Title           string         `json:"title"`
-			Summary         string         `json:"summary"`
-			Tags            mcpStringList  `json:"tags,omitempty"`
-			Content         string         `json:"content"`
-			Status          string         `json:"status,omitempty"`
-			Pinned          *bool          `json:"pinned,omitempty"`
-			ParentID        *string        `json:"parentId,omitempty"`
-			SortOrder       *int           `json:"sortOrder,omitempty"`
-			Aliases         *mcpStringList `json:"aliases,omitempty"`
+			Scope           string             `json:"scope"`
+			LibraryID       string             `json:"libraryId,omitempty"`
+			ProjectID       string             `json:"projectId,omitempty"`
+			ID              string             `json:"id,omitempty"`
+			ExpectedVersion *int               `json:"expectedVersion,omitempty"`
+			Title           string             `json:"title"`
+			Summary         string             `json:"summary"`
+			Tags            mcpStringList      `json:"tags,omitempty"`
+			Content         string             `json:"content"`
+			Status          string             `json:"status,omitempty"`
+			Pinned          *bool              `json:"pinned,omitempty"`
+			ParentID        *string            `json:"parentId,omitempty"`
+			SortOrder       *int               `json:"sortOrder,omitempty"`
+			Aliases         *mcpStringList     `json:"aliases,omitempty"`
+			Sources         *[]MemorySourceRef `json:"sources,omitempty"`
 		}
 		if err := decodeMCPStrict(arguments, &input); err != nil {
 			return nil, err
@@ -667,6 +669,13 @@ func (s *Server) memoryTool(access *memoryAccess, name string, arguments json.Ra
 			aliases := []string(*input.Aliases)
 			save.Aliases = &aliases
 		}
+		if input.Sources != nil {
+			sources, err := memorySources(*input.Sources)
+			if err != nil {
+				return nil, mcpParams("Invalid params: " + err.Error())
+			}
+			save.Sources = &sources
+		}
 		_, payload, err := s.memoryApply(access, func(a *memoryAccess, m *memoryMutation) (int, any, error) {
 			return s.memorySave(m, a, save)
 		})
@@ -709,9 +718,9 @@ func (s *Server) memoryIndexPayloadGuarded(access *memoryAccess, query memoryInd
 	})
 }
 
-func (s *Server) memoryReadPayloadGuarded(access *memoryAccess, ids []string, budget int, section string) (any, error) {
+func (s *Server) memoryReadPayloadGuarded(access *memoryAccess, ids []string, budget int, section string, includeSources bool) (any, error) {
 	return memoryGuarded(s, access, func(a *memoryAccess) (any, error) {
-		return s.memoryReadPayload(a, ids, budget, section)
+		return s.memoryReadPayload(a, ids, budget, section, includeSources)
 	})
 }
 
@@ -778,10 +787,11 @@ func memoryMCPTools() []any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id":          stringSchema("Optional single memory ID alias when reading one item."),
-					"ids":         map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": map[string]any{"type": "string"}},
-					"budgetBytes": map[string]any{"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Byte budget for the tool result JSON payload (structuredContent). Defaults to 524288."},
-					"section":     stringSchema("Optional heading text or slug, valid when reading one item."),
+					"id":             stringSchema("Optional single memory ID alias when reading one item."),
+					"ids":            map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": map[string]any{"type": "string"}},
+					"budgetBytes":    map[string]any{"type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Byte budget for the tool result JSON payload (structuredContent). Defaults to 524288."},
+					"section":        stringSchema("Optional heading text or slug, valid when reading one item."),
+					"includeSources": map[string]any{"type": "boolean", "default": false, "description": "Include hidden provenance sources only when tracing back to original code, docs, or URLs."},
 				},
 				"additionalProperties": false,
 			},
@@ -826,7 +836,22 @@ func memoryMCPTools() []any {
 					"pinned":          map[string]any{"type": "boolean"},
 					"parentId":        stringSchema("Optional parent in the same scope. Set to an empty string to move to the root."),
 					"sortOrder":       map[string]any{"type": "integer", "minimum": memoryMinSortOrder, "maximum": memoryMaxSortOrder},
-					"aliases":         map[string]any{"type": "array", "maxItems": 16, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 60}},
+					"aliases": map[string]any{"type": "array", "maxItems": 16, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 60}},
+					"sources": map[string]any{
+						"type":        "array",
+						"maxItems":    memoryMaxSourceCount,
+						"description": "Optional hidden provenance sources (code/doc/url/session/table/other), omitted from normal reads unless includeSources=true.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"kind":  map[string]any{"type": "string", "enum": []string{"code", "doc", "url", "session", "table", "other"}},
+								"path":  stringSchema("Source path, repo directory, doc path, or URL (1..512 characters)."),
+								"label": stringSchema("Optional short description (at most 160 characters)."),
+							},
+							"required":             []string{"path"},
+							"additionalProperties": false,
+						},
+					},
 				},
 				"required":             []string{"scope", "title", "summary", "content"},
 				"additionalProperties": false,

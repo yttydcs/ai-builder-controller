@@ -728,7 +728,7 @@ func (s *Server) memoryMutationDetail(access *memoryAccess, payload any) map[str
 		return nil
 	}
 	view := s.memories.graphView(access)
-	return map[string]any{"item": view.detail(view.items[detail.ID], detail.Content)}
+	return map[string]any{"item": view.detail(view.items[detail.ID], detail.Content, true)}
 }
 
 // memoryApply is the replay-free variant used by MCP tool calls.
@@ -819,18 +819,23 @@ func (s *Server) memoryDispatch(access *memoryAccess, r *http.Request, raw []byt
 		})
 	case "GET /api/v1/memory/items/{id}":
 		id := r.PathValue("id")
-		query, err := memoryQuery(r, "section")
+		query, err := memoryQuery(r, "section", "includeSources")
+		if err != nil {
+			return 0, nil, err
+		}
+		includeSources, err := memoryBool(query.Get("includeSources"), false)
 		if err != nil {
 			return 0, nil, err
 		}
 		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
-			return s.memoryItemPayload(a, id, query.Get("section"))
+			return s.memoryItemPayload(a, id, query.Get("section"), includeSources)
 		})
 	case "POST /api/v1/memory/items/batch-read":
 		var input struct {
-			IDs         []string `json:"ids"`
-			BudgetBytes int      `json:"budgetBytes,omitempty"`
-			Section     string   `json:"section,omitempty"`
+			IDs            []string `json:"ids"`
+			BudgetBytes    int      `json:"budgetBytes,omitempty"`
+			Section        string   `json:"section,omitempty"`
+			IncludeSources bool     `json:"includeSources,omitempty"`
 		}
 		if err := decodeMemoryBody(raw, &input); err != nil {
 			return 0, nil, err
@@ -840,7 +845,7 @@ func (s *Server) memoryDispatch(access *memoryAccess, r *http.Request, raw []byt
 			return 0, nil, err
 		}
 		return s.memoryReadRoute(access, func(a *memoryAccess) (any, error) {
-			return s.memoryReadPayload(a, input.IDs, budget, input.Section)
+			return s.memoryReadPayload(a, input.IDs, budget, input.Section, input.IncludeSources)
 		})
 	case "GET /api/v1/memory/items/{id}/history":
 		id := r.PathValue("id")
@@ -1436,12 +1441,12 @@ func (s *Server) memorySearchPayload(access *memoryAccess, input memorySearchInp
 	return response, nil
 }
 
-func (s *Server) memoryItemPayload(access *memoryAccess, id, section string) (any, error) {
+func (s *Server) memoryItemPayload(access *memoryAccess, id, section string, includeSources bool) (any, error) {
 	item, ok := s.memories.state.Items[id]
 	if !safeID(id) || !ok || !access.canRead(item) {
 		return nil, missing()
 	}
-	detail := s.memories.graphView(access).detail(item, s.memories.content[id])
+	detail := s.memories.graphView(access).detail(item, s.memories.content[id], includeSources)
 	response := map[string]any{"item": detail}
 	if section != "" {
 		var matched bool
@@ -1464,7 +1469,7 @@ func (s *Server) memoryItemPayload(access *memoryAccess, id, section string) (an
 	return response, nil
 }
 
-func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget int, section string) (any, error) {
+func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget int, section string, includeSources bool) (any, error) {
 	if len(ids) == 0 || len(ids) > memoryMaxBatchIDs {
 		return nil, invalid("Select 1..10 memory item ids.")
 	}
@@ -1492,7 +1497,7 @@ func (s *Server) memoryReadPayload(access *memoryAccess, ids []string, budget in
 			missingIDs = append(missingIDs, id)
 			continue
 		}
-		detail := view.detail(item, s.memories.content[id])
+		detail := view.detail(item, s.memories.content[id], includeSources)
 		if section != "" {
 			detail.Content, sectionMatched = extractMemorySection(detail.Content, section)
 		}
@@ -1544,7 +1549,8 @@ func trimMemoryReadDetail(excess int, detail *MemoryItemDetail) int {
 	excess = trimMemoryReadArray(excess, "children", &detail.Children)
 	excess = trimMemoryReadArray(excess, "links", &detail.Links)
 	excess = trimMemoryReadArray(excess, "headings", &detail.Headings)
-	return trimMemoryReadArray(excess, "ancestors", &detail.Ancestors)
+	excess = trimMemoryReadArray(excess, "ancestors", &detail.Ancestors)
+	return trimMemoryReadArray(excess, "sources", &detail.Sources)
 }
 
 func trimMemoryReadArray[T any](excess int, key string, field *[]T) int {
@@ -1574,21 +1580,22 @@ func (s *Server) memoryHistoryPayload(access *memoryAccess, id string) (any, err
 }
 
 type memorySaveInput struct {
-	LibraryID       string    `json:"libraryId,omitempty"`
-	Scope           string    `json:"scope,omitempty"`
-	ProjectID       string    `json:"projectId,omitempty"`
-	ID              string    `json:"id,omitempty"`
-	ExpectedVersion int       `json:"expectedVersion,omitempty"`
-	Title           string    `json:"title"`
-	Summary         string    `json:"summary"`
-	Tags            []string  `json:"tags,omitempty"`
-	Content         string    `json:"content"`
-	Status          string    `json:"status,omitempty"`
-	Pinned          *bool     `json:"pinned,omitempty"`
-	ParentID        *string   `json:"parentId,omitempty"`
-	SortOrder       *int      `json:"sortOrder,omitempty"`
-	Aliases         *[]string `json:"aliases,omitempty"`
-	SourceSessionID string    `json:"sourceSessionId,omitempty"`
+	LibraryID       string             `json:"libraryId,omitempty"`
+	Scope           string             `json:"scope,omitempty"`
+	ProjectID       string             `json:"projectId,omitempty"`
+	ID              string             `json:"id,omitempty"`
+	ExpectedVersion int                `json:"expectedVersion,omitempty"`
+	Title           string             `json:"title"`
+	Summary         string             `json:"summary"`
+	Tags            []string           `json:"tags,omitempty"`
+	Content         string             `json:"content"`
+	Status          string             `json:"status,omitempty"`
+	Pinned          *bool              `json:"pinned,omitempty"`
+	ParentID        *string            `json:"parentId,omitempty"`
+	SortOrder       *int               `json:"sortOrder,omitempty"`
+	Aliases         *[]string          `json:"aliases,omitempty"`
+	Sources         *[]MemorySourceRef `json:"sources,omitempty"`
+	SourceSessionID string             `json:"sourceSessionId,omitempty"`
 }
 
 func (s *Server) memoryValidateSourceSession(access *memoryAccess, sessionID string) error {
@@ -1699,7 +1706,7 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 	if input.Pinned != nil {
 		pinned = *input.Pinned
 	}
-	parentID, sortOrder, aliases := current.ParentID, current.SortOrder, current.Aliases
+	parentID, sortOrder, aliases, sources := current.ParentID, current.SortOrder, current.Aliases, current.Sources
 	if input.ParentID != nil {
 		parentID = *input.ParentID
 	}
@@ -1711,6 +1718,12 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 	}
 	if input.Aliases != nil {
 		aliases, err = memoryAliases(*input.Aliases)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	if input.Sources != nil {
+		sources, err = memorySources(*input.Sources)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1736,7 +1749,7 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		record := memoryItemRecord{
 			ID: id, Scope: input.Scope, ProjectID: input.ProjectID, LibraryID: input.LibraryID, OwnerID: access.userID, Status: status,
 			Title: title, Summary: summary, Tags: tags, Pinned: pinned, Version: 1,
-			ParentID: parentID, SortOrder: sortOrder, Aliases: aliases, SourceSessionID: input.SourceSessionID,
+			ParentID: parentID, SortOrder: sortOrder, Aliases: aliases, Sources: sources, SourceSessionID: input.SourceSessionID,
 			CreatedBy: access.userID, UpdatedBy: access.userID, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := validateMemoryAncestry(m.next.Items, record); err != nil {
@@ -1750,13 +1763,13 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		m.content[id] = content
 		m.activity = memoryActivity("created", record)
 		m.action, m.scope, m.projectID, m.itemID = memoryActionItemCreate, record.Scope, record.ProjectID, id
-		return 201, map[string]any{"item": memoryDetail(record, content)}, nil
+		return 201, map[string]any{"item": memoryDetail(record, content, true)}, nil
 	}
-	versioned := current.Title != title || current.Summary != summary || !tagsEqual(current.Tags, tags) || currentContent != content || current.Status != status
+	versioned := current.Title != title || current.Summary != summary || !tagsEqual(current.Tags, tags) || !sourcesEqual(current.Sources, sources) || currentContent != content || current.Status != status
 	metadata := current.Pinned != pinned || current.ParentID != parentID || current.SortOrder != sortOrder || !tagsEqual(current.Aliases, aliases)
 	if !versioned && !metadata {
 		m.action, m.scope, m.projectID, m.itemID = memoryActionItemUpdate, current.Scope, current.ProjectID, current.ID
-		return 200, map[string]any{"item": memoryDetail(current, currentContent)}, nil
+		return 200, map[string]any{"item": memoryDetail(current, currentContent, true)}, nil
 	}
 	if current.ParentID != parentID {
 		current.ParentID = parentID
@@ -1768,7 +1781,7 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		}
 	}
 	if versioned {
-		snapshot := memoryRevisionRecord{Version: current.Version, Title: current.Title, Summary: current.Summary, Tags: current.Tags, Size: current.Size, BlobID: current.BlobID, Hash: current.Hash, UpdatedBy: current.UpdatedBy, SavedAt: now}
+		snapshot := memoryRevisionRecord{Version: current.Version, Title: current.Title, Summary: current.Summary, Tags: current.Tags, Sources: cloneMemorySources(current.Sources), Size: current.Size, BlobID: current.BlobID, Hash: current.Hash, UpdatedBy: current.UpdatedBy, SavedAt: now}
 		current.History = append([]memoryRevisionRecord{snapshot}, current.History...)
 		m.trimHistory(&current)
 	}
@@ -1792,12 +1805,12 @@ func (s *Server) memorySave(m *memoryMutation, access *memoryAccess, input memor
 		action = "deleted"
 	}
 	current.Status, current.Pinned = status, pinned
-	current.SortOrder, current.Aliases = sortOrder, aliases
+	current.SortOrder, current.Aliases, current.Sources = sortOrder, aliases, sources
 	current.UpdatedBy, current.UpdatedAt = access.userID, now
 	m.next.Items[input.ID] = current
 	m.activity = memoryActivity(action, current)
 	m.action, m.scope, m.projectID, m.itemID = memoryActionItemUpdate, current.Scope, current.ProjectID, current.ID
-	return 200, map[string]any{"item": memoryDetail(current, content)}, nil
+	return 200, map[string]any{"item": memoryDetail(current, content, true)}, nil
 }
 
 func (s *Server) memoryRestore(m *memoryMutation, access *memoryAccess, id string, expectedVersion, targetVersion int) (int, any, error) {
@@ -1832,14 +1845,14 @@ func (s *Server) memoryRestore(m *memoryMutation, access *memoryAccess, id strin
 		return 0, nil, problem(500, "MEMORY_CONTENT_UNAVAILABLE", "That historical memory revision is unavailable; restore the original owner secret and a matching private backup.")
 	}
 	now := s.now().UTC()
-	snapshot := memoryRevisionRecord{Version: current.Version, Title: current.Title, Summary: current.Summary, Tags: current.Tags, Size: current.Size, BlobID: current.BlobID, Hash: current.Hash, UpdatedBy: current.UpdatedBy, SavedAt: now}
+	snapshot := memoryRevisionRecord{Version: current.Version, Title: current.Title, Summary: current.Summary, Tags: current.Tags, Sources: cloneMemorySources(current.Sources), Size: current.Size, BlobID: current.BlobID, Hash: current.Hash, UpdatedBy: current.UpdatedBy, SavedAt: now}
 	history := append([]memoryRevisionRecord{snapshot}, current.History...)
 	blobID, hash, size, err := m.writeContent(string(content))
 	if err != nil {
 		return 0, nil, err
 	}
 	current.Version++
-	current.Title, current.Summary, current.Tags = target.Title, target.Summary, target.Tags
+	current.Title, current.Summary, current.Tags, current.Sources = target.Title, target.Summary, target.Tags, cloneMemorySources(target.Sources)
 	current.Size, current.BlobID, current.Hash = size, blobID, hash
 	current.UpdatedBy, current.UpdatedAt = access.userID, now
 	current.History = history
@@ -1848,7 +1861,7 @@ func (s *Server) memoryRestore(m *memoryMutation, access *memoryAccess, id strin
 	m.content[id] = string(content)
 	m.activity = memoryActivity("updated", current)
 	m.action, m.scope, m.projectID, m.itemID = memoryActionItemRestore, current.Scope, current.ProjectID, id
-	return 200, map[string]any{"item": memoryDetail(current, string(content))}, nil
+	return 200, map[string]any{"item": memoryDetail(current, string(content), true)}, nil
 }
 
 func (s *Server) memoryDelete(m *memoryMutation, access *memoryAccess, id string, expectedVersion int, permanent bool) (int, any, error) {
