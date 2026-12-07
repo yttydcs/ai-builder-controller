@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -94,6 +97,35 @@ func worktreeLocation(st *state, session Session) *ProjectLocation {
 	return nil
 }
 
+func (p Project) hasGitCredentials() bool {
+	return p.GitCredentialID != "" || len(p.GitCredentialIDs) > 0
+}
+
+func normalizeGitCredentialHost(raw string) (string, error) {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n\x00/?#@\\") || strings.Contains(host, "://") {
+		return "", invalid("gitCredentialIds keys must be valid host or host:port names.")
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", invalid("gitCredentialIds keys must be valid host or host:port names.")
+	}
+	name := u.Hostname()
+	if name == "" {
+		return "", invalid("gitCredentialIds keys must be valid host or host:port names.")
+	}
+	if net.ParseIP(name) == nil && !validDNSSubdomain(name) {
+		return "", invalid("gitCredentialIds keys must be valid host or host:port names.")
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return "", invalid("gitCredentialIds host port must be between 1 and 65535.")
+		}
+	}
+	return strings.ToLower(u.Host), nil
+}
+
 // The public device credential is stored as kind "credential" by the inventory.
 func (s *Server) validateGitCredential(owner, id string, otherOwners ...string) error {
 	if id == "" {
@@ -108,6 +140,39 @@ func (s *Server) validateGitCredential(owner, id string, otherOwners ...string) 
 	return validateGitCredentialResource(r)
 }
 
+func (s *Server) validateGitCredentialMap(owner string, ids map[string]string, otherOwners ...string) (map[string]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > 32 {
+		return nil, invalid("At most 32 host-scoped Git credentials are supported.")
+	}
+	normalized := make(map[string]string, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, rawHost := range sortedKeys(ids) {
+		credID := strings.TrimSpace(ids[rawHost])
+		host, err := normalizeGitCredentialHost(rawHost)
+		if err != nil {
+			return nil, err
+		}
+		if seen[host] {
+			return nil, invalid("Duplicate host key in gitCredentialIds: " + host)
+		}
+		seen[host] = true
+		if credID == "" {
+			continue
+		}
+		if err := s.validateGitCredential(owner, credID, otherOwners...); err != nil {
+			return nil, err
+		}
+		normalized[host] = credID
+	}
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	return normalized, nil
+}
+
 func validateGitCredentialResource(r personalResource) error {
 	if r.Kind != "credential" && r.Kind != "device_credential" {
 		return invalid("gitCredentialId must reference a device credential.")
@@ -118,27 +183,54 @@ func validateGitCredentialResource(r personalResource) error {
 	return nil
 }
 
+func (s *Server) resolveGitCredentialLocked(st *state, p Project, machineOwnerID, credID string) (map[string]any, error) {
+	r := s.resources.state.Records[credID]
+	if !manageable(projectRole(st, r.OwnerID, p.ID)) {
+		return nil, invalid("The bound Git credential must belong to a current project manager.")
+	}
+	if err := validateGitCredentialResource(r); err != nil {
+		return nil, err
+	}
+	if r.OwnerID != machineOwnerID {
+		return nil, problem(403, "CREDENTIAL_MACHINE_MISMATCH", "项目仓库凭据归属于其他管理者，无法下发到当前机器。")
+	}
+	content, err := s.readInventoryContent(r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"type": r.CredentialType, "username": r.Username, "secret": content.Secret}, nil
+}
+
 func (s *Server) gitCredentialPayload(st *state, p Project, machineOwnerID string, payload map[string]any) error {
-	if p.GitCredentialID == "" {
+	if !p.hasGitCredentials() {
 		return nil
 	}
 	s.resources.mu.Lock()
 	defer s.resources.mu.Unlock()
-	r := s.resources.state.Records[p.GitCredentialID]
-	if !manageable(projectRole(st, r.OwnerID, p.ID)) {
-		return invalid("The bound Git credential must belong to a current project manager.")
+	if p.GitCredentialID != "" {
+		cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, p.GitCredentialID)
+		if err != nil {
+			return err
+		}
+		payload["gitCredential"] = cred
 	}
-	if err := validateGitCredentialResource(r); err != nil {
-		return err
+	if len(p.GitCredentialIDs) > 0 {
+		byHost := make(map[string]any, len(p.GitCredentialIDs))
+		for _, host := range sortedKeys(p.GitCredentialIDs) {
+			credID := p.GitCredentialIDs[host]
+			if credID == "" {
+				continue
+			}
+			cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, credID)
+			if err != nil {
+				return err
+			}
+			byHost[host] = cred
+		}
+		if len(byHost) > 0 {
+			payload["gitCredentials"] = byHost
+		}
 	}
-	if r.OwnerID != machineOwnerID {
-		return problem(403, "CREDENTIAL_MACHINE_MISMATCH", "项目仓库凭据归属于其他管理者，无法下发到当前机器。")
-	}
-	content, err := s.readInventoryContent(r)
-	if err != nil {
-		return err
-	}
-	payload["gitCredential"] = map[string]any{"type": r.CredentialType, "username": r.Username, "secret": content.Secret}
 	return nil
 }
 

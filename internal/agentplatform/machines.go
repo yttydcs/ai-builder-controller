@@ -477,6 +477,18 @@ func (s *Server) commands(st *state, r *http.Request, raw []byte) (int, any, err
 				command.Payload = maps.Clone(command.Payload)
 				command.Payload["gitCredential"] = credential
 			}
+			if len(record.GitCredentialsCipher) > 0 {
+				raw, err := s.store.unseal(record.GitCredentialsCipher)
+				if err != nil {
+					return 0, nil, err
+				}
+				var credentials any
+				if err := json.Unmarshal(raw, &credentials); err != nil {
+					return 0, nil, err
+				}
+				command.Payload = maps.Clone(command.Payload)
+				command.Payload["gitCredentials"] = credentials
+			}
 			if len(record.RuntimeTokenCipher) > 0 {
 				secret, err := s.store.unseal(record.RuntimeTokenCipher)
 				if err != nil {

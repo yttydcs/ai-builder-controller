@@ -199,6 +199,7 @@ func (s *Server) patchProject(st *state, r *http.Request, raw []byte) (int, any,
 		DefaultWorktree     *bool                   `json:"defaultWorktree,omitempty"`
 		MemoryLibraryIDs    *[]string               `json:"memoryLibraryIds"`
 		GitCredentialID     *string                 `json:"gitCredentialId"`
+		GitCredentialIDs    *map[string]string      `json:"gitCredentialIds"`
 		Name                *string                 `json:"name"`
 		Description         *string                 `json:"description"`
 		DefaultMachineID    *string                 `json:"defaultMachineId"`
@@ -250,6 +251,16 @@ func (s *Server) patchProject(st *state, r *http.Request, raw []byte) (int, any,
 			return 0, nil, err
 		}
 		p.Project.GitCredentialID = *input.GitCredentialID
+	}
+	if fields["gitCredentialIds"] != nil {
+		if input.GitCredentialIDs == nil {
+			return 0, nil, invalid("gitCredentialIds must be an object.")
+		}
+		normalized, err := s.validateGitCredentialMap(p.Project.OwnerID, *input.GitCredentialIDs, actor(r).UserID)
+		if err != nil {
+			return 0, nil, err
+		}
+		p.Project.GitCredentialIDs = normalized
 	}
 	if input.Name != nil {
 		if !label(strings.TrimSpace(*input.Name), 128) {

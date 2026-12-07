@@ -219,8 +219,9 @@ type commandResult struct {
 }
 
 type commandRecord struct {
-	GitCredentialCipher []byte         `json:"gitCredentialCipher,omitempty"`
-	RuntimeTokenCipher  []byte         `json:"runtimeTokenCipher,omitempty"`
+	GitCredentialCipher  []byte         `json:"gitCredentialCipher,omitempty"`
+	GitCredentialsCipher []byte         `json:"gitCredentialsCipher,omitempty"`
+	RuntimeTokenCipher   []byte         `json:"runtimeTokenCipher,omitempty"`
 	ReceiptOnly         bool           `json:"receiptOnly,omitempty"`
 	Command             Command        `json:"command"`
 	InstanceID          string         `json:"instanceId"`

@@ -422,6 +422,14 @@ func (s *Server) projectFor(st *state, p *projectRecord, userID string) Project 
 			result.AccountPoolIDs[vendor] = id
 		}
 	}
+	if len(p.Project.GitCredentialIDs) > 0 {
+		result.GitCredentialIDs = make(map[string]string, len(p.Project.GitCredentialIDs))
+		for host, id := range p.Project.GitCredentialIDs {
+			result.GitCredentialIDs[host] = id
+		}
+	} else {
+		result.GitCredentialIDs = nil
+	}
 	return result
 }
 func (s *Server) listProjects(st *state, r *http.Request, _ []byte) (int, any, error) {
@@ -435,14 +443,15 @@ func (s *Server) listProjects(st *state, r *http.Request, _ []byte) (int, any, e
 }
 func (s *Server) createProject(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
-		DefaultAutoApprove bool            `json:"defaultAutoApprove,omitempty"`
-		DefaultWorktree    bool            `json:"defaultWorktree,omitempty"`
-		MemoryLibraryIDs   []string        `json:"memoryLibraryIds,omitempty"`
-		GitCredentialID    string          `json:"gitCredentialId,omitempty"`
-		Name               string          `json:"name"`
-		Description        string          `json:"description,omitempty"`
-		RepoManifest       *RepoManifest   `json:"repoManifest,omitempty"`
-		InitialLocations   []locationInput `json:"initialLocations,omitempty"`
+		DefaultAutoApprove bool              `json:"defaultAutoApprove,omitempty"`
+		DefaultWorktree    bool              `json:"defaultWorktree,omitempty"`
+		MemoryLibraryIDs   []string          `json:"memoryLibraryIds,omitempty"`
+		GitCredentialID    string            `json:"gitCredentialId,omitempty"`
+		GitCredentialIDs   map[string]string `json:"gitCredentialIds,omitempty"`
+		Name               string            `json:"name"`
+		Description        string            `json:"description,omitempty"`
+		RepoManifest       *RepoManifest     `json:"repoManifest,omitempty"`
+		InitialLocations   []locationInput   `json:"initialLocations,omitempty"`
 	}
 	if err := decodeBody(raw, &input); err != nil {
 		return 0, nil, err
@@ -457,6 +466,10 @@ func (s *Server) createProject(st *state, r *http.Request, raw []byte) (int, any
 		return 0, nil, err
 	}
 	if err := s.validateGitCredential(actor(r).UserID, input.GitCredentialID); err != nil {
+		return 0, nil, err
+	}
+	gitCredentialIDs, err := s.validateGitCredentialMap(actor(r).UserID, input.GitCredentialIDs)
+	if err != nil {
 		return 0, nil, err
 	}
 	libraryIDs, err := s.validateProjectMemoryLibraries(actor(r).UserID, input.MemoryLibraryIDs, nil)
@@ -476,6 +489,7 @@ func (s *Server) createProject(st *state, r *http.Request, raw []byte) (int, any
 	p.Project.DefaultAutoApprove = input.DefaultAutoApprove
 	p.Project.DefaultWorktree = input.DefaultWorktree
 	p.Project.GitCredentialID = input.GitCredentialID
+	p.Project.GitCredentialIDs = gitCredentialIDs
 	p.Project.MemoryLibraryIDs = libraryIDs
 	st.Projects[id] = p
 	for _, input := range input.InitialLocations {

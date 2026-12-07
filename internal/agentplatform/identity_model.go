@@ -30,6 +30,7 @@ type Project struct {
 	DefaultWorktree     bool              `json:"defaultWorktree,omitempty"`
 	MemoryLibraryIDs    []string          `json:"memoryLibraryIds,omitempty"`
 	GitCredentialID     string            `json:"gitCredentialId,omitempty"`
+	GitCredentialIDs    map[string]string `json:"gitCredentialIds,omitempty"`
 	Description         string            `json:"description,omitempty"`
 	DefaultMachineID    string            `json:"defaultMachineId,omitempty"`
 	DefaultHarnessID    string            `json:"defaultHarnessId,omitempty"`

@@ -186,7 +186,7 @@ func scriptRunAuthority(st *state, r ScriptRun) bool {
 }
 
 func scriptSensitive(st *state, d ScriptDetail) bool {
-	if p := st.Projects[d.ProjectID]; d.ExecMode == "repo" && p != nil && p.Project.GitCredentialID != "" {
+	if p := st.Projects[d.ProjectID]; d.ExecMode == "repo" && p != nil && p.Project.hasGitCredentials() {
 		return true
 	}
 	return slices.ContainsFunc(d.EnvVars, func(e scriptEnv) bool { return e.IsSecret })
@@ -203,7 +203,7 @@ func (a moduleIdentity) canEditScriptExecution(st *state, d ScriptDetail) bool {
 	if d.OwnerID != a.userID {
 		return false
 	}
-	if p := st.Projects[d.ProjectID]; d.ExecMode == "repo" && p != nil && p.Project.GitCredentialID != "" {
+	if p := st.Projects[d.ProjectID]; d.ExecMode == "repo" && p != nil && p.Project.hasGitCredentials() {
 		return false
 	}
 	for _, env := range d.EnvVars {

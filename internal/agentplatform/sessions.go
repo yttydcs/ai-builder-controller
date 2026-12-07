@@ -866,6 +866,17 @@ func (s *Server) queue(st *state, session *sessionRecord, kind string, payload m
 		}
 		delete(payload, "gitCredential")
 	}
+	if credentials, ok := payload["gitCredentials"]; ok {
+		raw, err := json.Marshal(credentials)
+		if err != nil {
+			return Command{}, err
+		}
+		record.GitCredentialsCipher, err = s.store.seal(raw)
+		if err != nil {
+			return Command{}, err
+		}
+		delete(payload, "gitCredentials")
+	}
 	if token, ok := payload["sessionToken"].(string); ok {
 		record.RuntimeTokenCipher, err = s.store.seal([]byte(token))
 		if err != nil {
