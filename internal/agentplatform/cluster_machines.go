@@ -334,6 +334,8 @@ func (s *Server) patchClusterMachine(st *state, r *http.Request, raw []byte) (in
 		for _, w := range st.Machines {
 			if w.HiddenClusterID == m.Machine.ID && !w.Machine.Revoked {
 				w.Draining = true
+				w.RotateOut = true
+				w.RotateReclaimAfter = nil
 			}
 		}
 	}

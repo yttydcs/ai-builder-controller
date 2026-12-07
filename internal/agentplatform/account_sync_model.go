@@ -417,8 +417,26 @@ func normalizeAntigravityTokenInput(raw string) string {
 					}
 					if strings.TrimSpace(method) != "" {
 						out["auth_method"] = strings.TrimSpace(method)
+					} else {
+						out["auth_method"] = "consumer"
 					}
 					if encoded, err := json.Marshal(out); err == nil {
+						return string(encoded)
+					}
+				}
+			} else {
+				var tok map[string]json.RawMessage
+				var refresh, method string
+				if json.Unmarshal(obj["token"], &tok) == nil && tok != nil {
+					_ = json.Unmarshal(tok["refresh_token"], &refresh)
+				}
+				_ = json.Unmarshal(obj["auth_method"], &method)
+				if strings.TrimSpace(refresh) != "" && strings.TrimSpace(method) == "" {
+					obj["auth_method"] = json.RawMessage(`"consumer"`)
+					if encoded, err := json.Marshal(obj); err == nil {
+						if canonical, err := canonicalAccountJSON(encoded, true); err == nil {
+							return string(canonical)
+						}
 						return string(encoded)
 					}
 				}
@@ -429,7 +447,7 @@ func normalizeAntigravityTokenInput(raw string) string {
 		}
 	}
 	if strings.HasPrefix(trimmed, "1//") && !strings.ContainsAny(trimmed, "\r\n\x00 \t") {
-		if encoded, err := json.Marshal(map[string]any{"token": map[string]any{"refresh_token": trimmed, "token_type": "Bearer"}}); err == nil {
+		if encoded, err := json.Marshal(map[string]any{"auth_method": "consumer", "token": map[string]any{"refresh_token": trimmed, "token_type": "Bearer"}}); err == nil {
 			return string(encoded)
 		}
 	}

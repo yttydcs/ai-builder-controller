@@ -267,11 +267,18 @@ func (s *Server) inspect(st *state, r *http.Request, raw []byte) (int, any, erro
 			}
 			force = force || !live && (!needsLocal || cached == nil || cached.Snapshot == nil)
 		}
-		if !force && executor.Machine.SessionConfig {
+		if !force && executor.Machine.CatalogProbe {
 			payload["allowColdProbe"] = true
 			if live {
 				payload["sessionId"] = input.SessionID
 				record.CatalogOpenID = session.CatalogOpenID
+			}
+		} else if !force && executor.Machine.SessionConfig {
+			// Legacy Nodes (pre-catalogProbe) reject allowColdProbe/sessionId via
+			// DisallowUnknownFields; fall back to forceRefresh when no snapshot is
+			// cached or model settings are requested, and plain local inspect otherwise.
+			if cached == nil || cached.Snapshot == nil || input.ModelID != "" {
+				force = true
 			}
 		}
 		if executor.Machine.SessionConfig {

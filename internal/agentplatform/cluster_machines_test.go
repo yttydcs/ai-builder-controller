@@ -399,6 +399,121 @@ func TestClusterRaisedReplicaFloorRetainsUsableDrainingWorker(t *testing.T) {
 	}
 }
 
+func TestClusterImageUpdateRotatesWorkersWithMinReplicas(t *testing.T) {
+	f, cluster := clusterFixture(t)
+	clusterFakeWorker(t, f, cluster, "worker-old-1")
+	clusterFakeWorker(t, f, cluster, "worker-old-2")
+	s := f.f.server
+	s.store.mu.Lock()
+	next, _ := cloneState(s.store.state)
+	next.Machines[cluster].Machine.ClusterConfig.MinReplicas = 2
+	next.Machines[cluster].Machine.ClusterConfig.MaxReplicas = 4
+	err := s.saveRuntimeState(next)
+	s.store.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, value := poolRequest(f.owner, "PATCH", "/api/v1/machines/"+cluster+"/cluster-config", map[string]any{
+		"clusterConfig": map[string]any{"image": "registry.example.test/ai-builder-node-worker:v2"},
+	})
+	expect(t, status, 200, value)
+	for _, id := range []string{"worker-old-1", "worker-old-2"} {
+		w := s.store.state.Machines[id]
+		if !w.Draining || !w.RotateOut {
+			t.Fatalf("worker %s was not marked for config rotation: draining=%v rotateOut=%v", id, w.Draining, w.RotateOut)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.reconcileCluster(context.Background(), cluster) }()
+	deletes, ensures := 0, 0
+	for deletes+ensures < 4 {
+		req := remoteRead(t, f.node)
+		if req["type"] != "run_operation" {
+			continue
+		}
+		inner, _ := req["request"].(map[string]any)
+		switch inner["kind"] {
+		case "kubernetes_cluster_delete_pod":
+			deletes++
+			remoteWrite(t, f.node, map[string]any{"type": "operation_result", "operationId": req["operationId"], "result": map[string]any{"deleted": true, "podStopped": true}})
+		case "kubernetes_cluster_ensure_pod":
+			ensures++
+			remoteWrite(t, f.node, map[string]any{"type": "operation_result", "operationId": req["operationId"], "result": map[string]any{"phase": "Running"}})
+		default:
+			t.Fatalf("unexpected relay operation kind %v", inner["kind"])
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconcileCluster did not complete rotation")
+	}
+	if deletes != 2 || ensures != 2 {
+		t.Fatalf("expected 2 delete + 2 ensure ops, got deletes=%d ensures=%d", deletes, ensures)
+	}
+	for _, id := range []string{"worker-old-1", "worker-old-2"} {
+		if w := s.store.state.Machines[id]; w != nil && (!w.Machine.Revoked || !w.PodDeleted) {
+			t.Fatalf("outdated idle worker %s was not revoked+deleted despite MinReplicas=2", id)
+		}
+	}
+	if got := len(s.store.state.Machines[cluster].ClusterProvisioning); got != 2 {
+		t.Fatalf("expected 2 replacement workers provisioning after rotation, got %d", got)
+	}
+}
+
+func TestClusterRotationFailedReclaimKeepsDrainingWithBackoff(t *testing.T) {
+	f, cluster := clusterFixture(t)
+	clusterFakeWorker(t, f, cluster, "worker-sticky")
+	s := f.f.server
+	status, created := poolRequest(f.owner, "POST", "/api/v1/sessions", map[string]any{"machineId": cluster, "harnessId": "codex", "cwd": "/workspace", "title": "sticky idle"})
+	expect(t, status, 201, created)
+	sid := created["id"].(string)
+	s.store.mu.Lock()
+	next, _ := cloneState(s.store.state)
+	next.Machines[cluster].Machine.ClusterConfig.MinReplicas = 1
+	next.Sessions[sid].WorkerMachineID = "worker-sticky"
+	next.Sessions[sid].WaitingClusterWorker = false
+	next.Sessions[sid].Session.Status = "idle"
+	err := s.saveRuntimeState(next)
+	s.store.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, value := poolRequest(f.owner, "PATCH", "/api/v1/machines/"+cluster+"/cluster-config", map[string]any{
+		"clusterConfig": map[string]any{"image": "registry.example.test/ai-builder-node-worker:v3"},
+	})
+	expect(t, status, 200, value)
+	if err := s.reconcileCluster(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	reclaimID := s.store.state.Sessions[sid].ClusterReclaimCommandID
+	if reclaimID == "" {
+		t.Fatal("expected rotation to queue reclaim for idle session")
+	}
+	// Simulate failed reclaim (e.g. workspace archive has too many files).
+	s.store.mu.Lock()
+	token := "node_worker_sticky_secret_0123456789"
+	s.store.state.Machines["worker-sticky"].TokenHash = digest([]byte(token))
+	s.store.mu.Unlock()
+	if code := poolResult(t, f.f, "worker-sticky", token, reclaimID, map[string]any{"ok": false, "error": "workspace archive has too many files"}); code != 200 {
+		t.Fatalf("unexpected reclaim result code %d", code)
+	}
+	w := s.store.state.Machines["worker-sticky"]
+	if !w.Draining || !w.RotateOut || w.RotateReclaimAfter == nil {
+		t.Fatalf("failed reclaim cleared rotation drain or backoff: draining=%v rotateOut=%v backoff=%v", w.Draining, w.RotateOut, w.RotateReclaimAfter)
+	}
+	// Immediate reconcile during backoff must not tight-loop another reclaim.
+	if err := s.reconcileCluster(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	if s.store.state.Sessions[sid].ClusterReclaimCommandID != "" {
+		t.Fatal("reconcile queued another reclaim during backoff window")
+	}
+}
+
 func TestClusterSessionWaitsForPendingWorkerHarnessDiscovery(t *testing.T) {
 	f, cluster := clusterFixture(t)
 	status, value := poolRequest(f.owner, "POST", "/api/v1/sessions", map[string]any{"machineId": cluster, "harnessId": "codex", "cwd": "/workspace", "title": "pending discovery"})

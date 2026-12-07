@@ -822,13 +822,25 @@ func TestAccountSyncAntigravityCockpitTokenNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cockpit short JSON array rejected: %v", err)
 	}
-	if p.Format != "antigravity_oauth_token_v1" || strings.ContainsAny(p.Token, "\r\n") || !strings.Contains(p.Token, `"id_token_email":"alice@example.test"`) || !strings.Contains(p.Token, `"refresh_token":"1//cockpit-refresh-secret"`) {
+	if p.Format != "antigravity_oauth_token_v1" || strings.ContainsAny(p.Token, "\r\n") || !strings.Contains(p.Token, `"id_token_email":"alice@example.test"`) || !strings.Contains(p.Token, `"refresh_token":"1//cockpit-refresh-secret"`) || !strings.Contains(p.Token, `"auth_method":"consumer"`) {
 		t.Fatalf("unexpected normalized cockpit token: %+v", p)
+	}
+	fullNoMethod, err := manualAccountPayload("antigravity", accountCredentialInput{
+		HeadlessToken: `{"id_token_email":"alice@example.test","token":{"refresh_token":"1//full-no-method","token_type":"Bearer"}}`,
+	})
+	if err != nil || !strings.Contains(fullNoMethod.Token, `"auth_method":"consumer"`) {
+		t.Fatalf("full JSON missing auth_method did not default to consumer: %+v, %v", fullNoMethod, err)
+	}
+	explicitMethod, err := manualAccountPayload("antigravity", accountCredentialInput{
+		HeadlessToken: `{"auth_method":"oauth-business","id_token_email":"alice@example.test","token":{"refresh_token":"1//explicit-method","token_type":"Bearer"}}`,
+	})
+	if err != nil || !strings.Contains(explicitMethod.Token, `"auth_method":"oauth-business"`) {
+		t.Fatalf("explicit auth_method was not preserved: %+v, %v", explicitMethod, err)
 	}
 	raw, err := manualAccountPayload("antigravity", accountCredentialInput{
 		HeadlessToken: "  1//bare-refresh-secret  ",
 	})
-	if err != nil || !strings.Contains(raw.Token, `"refresh_token":"1//bare-refresh-secret"`) {
+	if err != nil || !strings.Contains(raw.Token, `"refresh_token":"1//bare-refresh-secret"`) || !strings.Contains(raw.Token, `"auth_method":"consumer"`) {
 		t.Fatalf("bare refresh_token normalization failed: %+v, %v", raw, err)
 	}
 }

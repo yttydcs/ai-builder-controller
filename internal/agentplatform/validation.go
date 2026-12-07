@@ -36,6 +36,7 @@ type report struct {
 	ResourceSync     bool               `json:"resourceSync,omitempty"`
 	AccountSync      bool               `json:"accountSync,omitempty"`
 	SessionConfig    bool               `json:"sessionConfig,omitempty"`
+	CatalogProbe     bool               `json:"catalogProbe,omitempty"`
 }
 
 func safeID(s string) bool {

@@ -50,7 +50,7 @@ func (s *Server) refreshUnchangedHeartbeat(st *state, r *http.Request, raw []byt
 	if err != nil {
 		return false, err
 	}
-	if old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
+	if old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
 		return false, nil
 	}
 	m.Machine.LastSeen = s.now().UTC()
@@ -137,6 +137,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		ResourceSync    bool               `json:"resourceSync,omitempty"`
 		AccountSync     bool               `json:"accountSync,omitempty"`
 		SessionConfig   bool               `json:"sessionConfig,omitempty"`
+		CatalogProbe    bool               `json:"catalogProbe,omitempty"`
 	}
 	if err := decodeBody(raw, &input); err != nil {
 		return 0, nil, err
@@ -144,7 +145,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	if !label(input.Name, 128) {
 		return 0, nil, invalid("A bounded machine name is required.")
 	}
-	report := report{ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
+	report := report{ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
 	report.NodeStorage, report.Storage = input.NodeStorage, input.Storage
 	if err := validateReport(report); err != nil {
 		return 0, nil, invalid(err.Error())
@@ -179,6 +180,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		rec.Machine.ResourceSync = input.ResourceSync
 		rec.Machine.AccountSync = input.AccountSync
 		rec.Machine.SessionConfig = input.SessionConfig
+		rec.Machine.CatalogProbe = input.CatalogProbe
 		rec.Machine.MachineSettings = input.MachineSettings
 		rec.Machine.SettingsVersion = input.SettingsVersion
 		rec.Machine.Resources = input.Resources
@@ -208,6 +210,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	st.Machines[id].Machine.ResourceSync = input.ResourceSync
 	st.Machines[id].Machine.AccountSync = input.AccountSync
 	st.Machines[id].Machine.SessionConfig = input.SessionConfig
+	st.Machines[id].Machine.CatalogProbe = input.CatalogProbe
 	st.Machines[id].Machine.MachineSettings = input.MachineSettings
 	st.Machines[id].Machine.SettingsVersion = input.SettingsVersion
 	st.Machines[id].Machine.Resources = input.Resources
@@ -319,6 +322,7 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 	m.Machine.ResourceSync = input.ResourceSync
 	m.Machine.AccountSync = input.AccountSync
 	m.Machine.SessionConfig = input.SessionConfig
+	m.Machine.CatalogProbe = input.CatalogProbe
 	m.Machine.LastSeen = s.now().UTC()
 	m.Machine.Online = true
 	if m.HiddenClusterID != "" {
@@ -774,8 +778,15 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 				} else {
 					session.Hibernated = false
 					worker := st.Machines[executionMachineID(session)]
-					worker.Draining = false
-					worker.LastActiveAt = s.now().UTC()
+					if worker != nil {
+						if !worker.RotateOut {
+							worker.Draining = false
+						} else {
+							retryAt := s.now().UTC().Add(time.Minute)
+							worker.RotateReclaimAfter = &retryAt
+						}
+						worker.LastActiveAt = s.now().UTC()
+					}
 				}
 				s.triggerClusterReconcile(session.Session.MachineID)
 			}

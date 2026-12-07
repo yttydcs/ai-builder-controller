@@ -287,19 +287,23 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 					assigned++
 				}
 			}
-			if !w.Machine.Revoked && live+len(m.ClusterProvisioning) <= m.Machine.ClusterConfig.MinReplicas {
+			if !w.Machine.Revoked && !w.RotateOut && live+len(m.ClusterProvisioning) <= m.Machine.ClusterConfig.MinReplicas {
 				w.Draining = false
 			}
 			scriptWaiting := s.scriptPendingSlots(id) > 0 && w.Machine.ScriptExecution && !w.Draining
-			if !w.Machine.Revoked && w.CatalogProbeLease == nil && !scriptWaiting && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && (w.Draining || now.Sub(w.LastActiveAt) >= time.Duration(m.Machine.ClusterConfig.IdleTTLSeconds)*time.Second) && live+len(m.ClusterProvisioning) > clusterCatalogDesired(m, 0, now) {
+			shouldReclaim := w.RotateOut || ((w.Draining || now.Sub(w.LastActiveAt) >= time.Duration(m.Machine.ClusterConfig.IdleTTLSeconds)*time.Second) && live+len(m.ClusterProvisioning) > clusterCatalogDesired(m, 0, now))
+			if !w.Machine.Revoked && w.CatalogProbeLease == nil && !scriptWaiting && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && shouldReclaim {
 				w.Draining = true
-				for _, r := range next.Sessions {
-					if sessionRunsOn(r, workerID) && r.Session.Status == "idle" && !r.Hibernated && r.ClusterReclaimCommandID == "" {
-						c, err := s.queue(&next, r, "reclaim", map[string]any{})
-						if err != nil {
-							return err
+				canQueueReclaim := !w.RotateOut || w.RotateReclaimAfter == nil || !now.Before(*w.RotateReclaimAfter)
+				if canQueueReclaim {
+					for _, r := range next.Sessions {
+						if sessionRunsOn(r, workerID) && r.Session.Status == "idle" && !r.Hibernated && r.ClusterReclaimCommandID == "" {
+							c, err := s.queue(&next, r, "reclaim", map[string]any{})
+							if err != nil {
+								return err
+							}
+							r.ClusterReclaimCommandID = c.ID
 						}
-						r.ClusterReclaimCommandID = c.ID
 					}
 				}
 				pending := false

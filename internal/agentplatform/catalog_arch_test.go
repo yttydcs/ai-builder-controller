@@ -932,3 +932,67 @@ func TestCatalogFinalInvalidModelIDCannotPinNodeACK(t *testing.T) {
 		t.Fatal("legacy operation was not retired cleanly")
 	}
 }
+
+func TestCatalogLegacyNodeOmitsUnsupportedProbeFields(t *testing.T) {
+	f := setup(t)
+	legacyID, legacyNode, legacyReport := f.machine("linux", 4)
+	legacyReport["sessionConfig"] = true
+	// Legacy Node intentionally does not report catalogProbe=true.
+	enableV2(f, legacyID, legacyNode, legacyReport)
+	f.server.store.mu.Lock()
+	f.server.store.state.Machines[legacyID].Machine.SessionConfig = true
+	f.server.store.state.Machines[legacyID].Machine.CatalogProbe = false
+	f.server.store.mu.Unlock()
+
+	path := "/api/v1/machines/" + legacyID + "/harnesses/codex/inspect"
+	status, value := f.request("POST", path, ownerToken, f.key(), map[string]any{"kind": "catalog", "cwd": "/work/local", "refreshPolicy": "auto"})
+	expect(t, status, 202, value)
+	opID := value["operation"].(map[string]any)["id"].(string)
+	var cmd *commandRecord
+	for _, c := range f.server.store.state.Commands {
+		if c.Command.ID == opID {
+			cmd = c
+			break
+		}
+	}
+	if cmd == nil {
+		t.Fatal("missing queued inspect command for legacy Node")
+	}
+	if _, hasCold := cmd.Command.Payload["allowColdProbe"]; hasCold {
+		t.Fatalf("legacy Node received unsupported allowColdProbe field: %+v", cmd.Command.Payload)
+	}
+	if _, hasSession := cmd.Command.Payload["sessionId"]; hasSession {
+		t.Fatalf("legacy Node received unsupported sessionId field: %+v", cmd.Command.Payload)
+	}
+	if cmd.Command.Payload["forceRefresh"] != true {
+		t.Fatalf("expected uncached legacy Node auto inspect to fall back to forceRefresh=true: %+v", cmd.Command.Payload)
+	}
+
+	modernID, modernNode, modernReport := f.machine("linux", 4)
+	modernReport["sessionConfig"] = true
+	modernReport["catalogProbe"] = true
+	enableV2(f, modernID, modernNode, modernReport)
+	f.server.store.mu.Lock()
+	f.server.store.state.Machines[modernID].Machine.SessionConfig = true
+	f.server.store.state.Machines[modernID].Machine.CatalogProbe = true
+	if err := f.server.saveCatalogResult(&f.server.store.state, modernID, "codex", "", testCatalog(), 0); err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.server.store.mu.Unlock()
+
+	modernPath := "/api/v1/machines/" + modernID + "/harnesses/codex/inspect"
+	status, value = f.request("POST", modernPath, ownerToken, f.key(), map[string]any{"kind": "catalog", "cwd": "/work/local", "refreshPolicy": "auto"})
+	expect(t, status, 202, value)
+	modernOpID := value["operation"].(map[string]any)["id"].(string)
+	var modernCmd *commandRecord
+	for _, c := range f.server.store.state.Commands {
+		if c.Command.ID == modernOpID {
+			modernCmd = c
+			break
+		}
+	}
+	if modernCmd == nil || modernCmd.Command.Payload["allowColdProbe"] != true {
+		t.Fatalf("modern catalogProbe Node did not receive allowColdProbe=true: %+v", modernCmd)
+	}
+}

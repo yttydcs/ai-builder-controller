@@ -59,6 +59,7 @@ type Machine struct {
 	ResourceSync    bool                  `json:"resourceSync,omitempty"`
 	AccountSync     bool                  `json:"accountSync,omitempty"`
 	SessionConfig   bool                  `json:"sessionConfig,omitempty"`
+	CatalogProbe    bool                  `json:"catalogProbe,omitempty"`
 }
 
 type Session struct {
@@ -128,6 +129,8 @@ type machineRecord struct {
 	WorkerID               string                             `json:"workerId,omitempty"`
 	PodName                string                             `json:"podName,omitempty"`
 	Draining               bool                               `json:"draining,omitempty"`
+	RotateOut              bool                               `json:"rotateOut,omitempty"`
+	RotateReclaimAfter     *time.Time                         `json:"rotateReclaimAfter,omitempty"`
 	LastActiveAt           time.Time                          `json:"lastActiveAt,omitempty"`
 	ClusterProvisioning    map[string]*clusterWorkerProvision `json:"clusterProvisioning,omitempty"`
 	CatalogWarmupUntil     *time.Time                         `json:"catalogWarmupUntil,omitempty"`
