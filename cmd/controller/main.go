@@ -62,6 +62,25 @@ func run() error {
 	}
 	config := agentplatform.Config{StateFile: os.Getenv("AI_BUILDER_STATE_FILE"), AdminToken: os.Getenv("AI_BUILDER_ADMIN_TOKEN"), AllowedOrigins: origins, PublicOrigin: os.Getenv("AI_BUILDER_PUBLIC_ORIGIN"), AllowInsecureHTTP: allowInsecure, ResourceDirectory: os.Getenv("AI_BUILDER_RESOURCE_DIR"), MemoryDirectory: os.Getenv("AI_BUILDER_MEMORY_DIR"), MaxAssetBytes: resourceBytes["AI_BUILDER_MAX_ASSET_BYTES"], MaxConfigurationBytes: resourceBytes["AI_BUILDER_MAX_CONFIGURATION_BYTES"], MaxAccountResourceBytes: resourceBytes["AI_BUILDER_MAX_ACCOUNT_RESOURCE_BYTES"]}
 	config.StorageDirectory = os.Getenv("AI_BUILDER_STORAGE_DIR")
+	officialRepo := strings.TrimSpace(os.Getenv("AI_BUILDER_OFFICIAL_SKILLS_REPO"))
+	if officialRepo == "" {
+		officialRepo = agentplatform.DefaultOfficialSkillsRepo
+	}
+	config.OfficialSkillsRepo = officialRepo
+	config.OfficialSkillsBranch = strings.TrimSpace(os.Getenv("AI_BUILDER_OFFICIAL_SKILLS_BRANCH"))
+	config.OfficialSkillsRawBase = strings.TrimSpace(os.Getenv("AI_BUILDER_OFFICIAL_SKILLS_RAW_BASE"))
+	config.OfficialSkillsCheckInterval = agentplatform.DefaultOfficialSkillsCheckInterval
+	if rawInterval := strings.TrimSpace(os.Getenv("AI_BUILDER_OFFICIAL_SKILLS_CHECK_INTERVAL")); rawInterval != "" {
+		if rawInterval == "0" {
+			config.OfficialSkillsCheckInterval = 0
+		} else {
+			parsed, err := time.ParseDuration(rawInterval)
+			if err != nil || parsed < 0 {
+				return errors.New("AI_BUILDER_OFFICIAL_SKILLS_CHECK_INTERVAL must be 0 or a valid positive duration")
+			}
+			config.OfficialSkillsCheckInterval = parsed
+		}
+	}
 	if err := configureDataPlane(&config); err != nil {
 		return err
 	}

@@ -134,6 +134,9 @@ func (s *Server) personalResourceHandler(w http.ResponseWriter, r *http.Request)
 			writeError(w, err)
 			return
 		}
+		if err := s.ensureOfficialSkills(p.UserID); err != nil {
+			slog.Warn("ensure official skills", "userId", p.UserID, "error", err)
+		}
 	}
 	configurationWrite := !assets && (inventoryKind == "" || inventoryKind == "subscription_account") && r.Method == "POST" && r.PathValue("id") != ""
 	releaseControl := func() {}
@@ -513,6 +516,10 @@ func (s *Server) mutatePersonalResource(next *resourceState, r *http.Request, ra
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/delete") {
+			if record.OfficialSkill != nil && record.OfficialSkill.Protected {
+				err = problem(403, "OFFICIAL_SKILL_PROTECTED", "Official built-in skills cannot be deleted; disable Node sync instead.")
+				return
+			}
 			var input struct {
 				ExpectedVersion int `json:"expectedVersion"`
 			}
@@ -628,6 +635,11 @@ func (s *Server) mutatePersonalResource(next *resourceState, r *http.Request, ra
 			}
 		}
 		content = []byte(input.Content)
+		if record.OfficialSkill != nil && record.OfficialSkill.SyncedHash != "" && digest(content) != record.OfficialSkill.SyncedHash {
+			meta := cloneOfficialSkillMeta(record.OfficialSkill)
+			meta.AutoUpdate = false
+			record.OfficialSkill = meta
+		}
 		if record.Kind == "skill" {
 			record.SkillBundle = false
 			slug, desc, files := inferRecordSkillMeta(personalResource{ID: record.ID, Name: record.Name, Kind: "skill"}, content)

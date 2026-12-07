@@ -249,6 +249,24 @@ func (s *Server) setConfigurationSyncPolicy(st *state, r *http.Request, raw []by
 		return 0, nil, errStateLimit
 	}
 	st.ConfigurationSync[resource.ID] = record
+	if resource.OfficialSkill != nil && resource.OfficialSkill.SyncToNode != policy.AutoSync {
+		s.resources.mu.Lock()
+		if current, ok := s.resources.state.Records[resource.ID]; ok && current.OfficialSkill != nil {
+			nextRes := cloneAccountResources(s.resources.state)
+			nextRes.SeededIntegrations = cloneSeededIntegrations(s.resources.state.SeededIntegrations)
+			nextRes.ConfigVariables = cloneConfigVariables(s.resources.state.ConfigVariables)
+			nextRes.ModelPins = make(map[string]modelPinPreferences, len(s.resources.state.ModelPins))
+			for owner, pins := range s.resources.state.ModelPins {
+				nextRes.ModelPins[owner] = pins
+			}
+			meta := cloneOfficialSkillMeta(current.OfficialSkill)
+			meta.SyncToNode = policy.AutoSync
+			current.OfficialSkill = meta
+			nextRes.Records[resource.ID] = current
+			_ = s.resources.save(nextRes)
+		}
+		s.resources.mu.Unlock()
+	}
 	for key, deployment := range record.Deployments {
 		if !configurationSyncMatches(policy, deployment.MachineID, deployment.HarnessID) {
 			delete(record.Deployments, key)

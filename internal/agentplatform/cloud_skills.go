@@ -71,8 +71,10 @@ func (s *Server) cloudSkillRoutes() {
 	s.mux.HandleFunc("GET /api/v1/cloud-skills", s.cloudSkillsHTTP)
 	s.mux.HandleFunc("POST /api/v1/cloud-skills", s.cloudSkillsHTTP)
 	s.mux.HandleFunc("POST /api/v1/cloud-skills/parse-zip", s.parseCloudSkillZipHTTP)
+	s.mux.HandleFunc("POST /api/v1/cloud-skills/official/check", s.officialSkillsCheckHTTP)
 	s.mux.HandleFunc("GET /api/v1/cloud-skills/{id}", s.cloudSkillsHTTP)
 	s.mux.HandleFunc("POST /api/v1/cloud-skills/{id}", s.cloudSkillsHTTP)
+	s.mux.HandleFunc("POST /api/v1/cloud-skills/{id}/official", s.officialSkillControlHTTP)
 	s.mux.HandleFunc("POST /api/v1/cloud-skills/{id}/delete", s.cloudSkillsHTTP)
 	s.mux.HandleFunc("GET /api/v1/cloud-skills/{id}/export", s.cloudSkillsHTTP)
 	s.mux.HandleFunc("GET /api/v1/node/commands/{commandId}/cloud-skills/{skillId}", s.commandCloudSkillHTTP)
@@ -800,6 +802,9 @@ func (s *Server) cloudSkillSummaryWithEntries(st *state, userID string, record p
 	if record.IntegrationKey != "" {
 		out["integrationKey"] = record.IntegrationKey
 	}
+	if official := officialSkillDTO(record); official != nil {
+		out["official"] = official
+	}
 	if record.StorageBinding != nil {
 		out["storageBinding"] = record.StorageBinding
 		if contentUnavailable {
@@ -835,6 +840,13 @@ func (s *Server) cloudSkillsHTTP(w http.ResponseWriter, r *http.Request) {
 	withActor(r, p)
 
 	var raw []byte
+	if r.Method == "GET" && r.PathValue("id") == "" {
+		s.store.mu.Unlock()
+		if err := s.ensureOfficialSkills(p.UserID); err != nil {
+			slog.Warn("ensure official skills", "userId", p.UserID, "error", err)
+		}
+		s.store.mu.Lock()
+	}
 	if r.Method == "POST" {
 		s.store.mu.Unlock()
 		mediaType, _, parseErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -1031,6 +1043,10 @@ func (s *Server) mutateCloudSkill(st *state, next *resourceState, r *http.Reques
 		}
 		projectID = record.ProjectID
 		if strings.HasSuffix(r.URL.Path, "/delete") {
+			if record.OfficialSkill != nil && record.OfficialSkill.Protected {
+				err = problem(403, "OFFICIAL_SKILL_PROTECTED", "Official built-in skills cannot be deleted; disable Node sync instead.")
+				return
+			}
 			var delIn struct {
 				ExpectedVersion int `json:"expectedVersion"`
 			}
@@ -1077,6 +1093,10 @@ func (s *Server) mutateCloudSkill(st *state, next *resourceState, r *http.Reques
 		targetProjectID = strings.TrimSpace(*input.ProjectID)
 	}
 	if targetProjectID != "" {
+		if record.OfficialSkill != nil && record.OfficialSkill.Protected {
+			err = invalid("Official built-in skills must remain in personal scope.")
+			return
+		}
 		if st.Projects[targetProjectID] == nil || projectRole(st, userID, targetProjectID) == "" {
 			err = missing()
 			return
@@ -1321,6 +1341,11 @@ func (s *Server) mutateCloudSkill(st *state, next *resourceState, r *http.Reques
 	record.SkillFiles = summaries
 	record.Size = int64(len(blobBytes))
 	record.Hash = digest(blobBytes)
+	if record.OfficialSkill != nil && record.OfficialSkill.SyncedHash != "" && record.Hash != record.OfficialSkill.SyncedHash {
+		meta := cloneOfficialSkillMeta(record.OfficialSkill)
+		meta.AutoUpdate = false
+		record.OfficialSkill = meta
+	}
 
 	if record.StorageBinding == nil {
 		err = s.checkResourceQuota(*next, record)
@@ -1493,7 +1518,7 @@ func (s *Server) resolveMessageCloudSkills(st *state, record *sessionRecord, sou
 				return nil, nil, invalid("Invalid cloudSkillId.")
 			}
 			rec, ok := s.resources.state.Records[id]
-			if !ok || !s.canReadCloudSkill(st, source.userID, rec) {
+			if !ok || !s.canReadCloudSkill(st, source.userID, rec) || !officialSkillEnabledForNode(st, rec, record.Session.MachineID) {
 				return nil, nil, problem(404, "CLOUD_SKILL_NOT_FOUND", "A selected cloud skill does not exist or you do not have access to it.")
 			}
 			if rec.ProjectID != "" && rec.ProjectID != record.Session.ProjectID {
@@ -1517,7 +1542,7 @@ func (s *Server) resolveMessageCloudSkills(st *state, record *sessionRecord, sou
 				bySender[source.userID] = index
 			}
 			for _, slug := range mentions {
-				if rec, ok := index[slug]; ok && !seenSlug[slug] && !seenID[rec.ID] {
+				if rec, ok := index[slug]; ok && !seenSlug[slug] && !seenID[rec.ID] && officialSkillEnabledForNode(st, rec, record.Session.MachineID) {
 					seenID[rec.ID] = true
 					selectedRecords = append(selectedRecords, rec)
 				}
@@ -1673,18 +1698,26 @@ func writeCloudSkillArchive(w http.ResponseWriter, slug, hash string, archiveByt
 
 func (s *Server) runtimeCloudSkillsHTTP(w http.ResponseWriter, r *http.Request) {
 	s.store.mu.Lock()
-	releaseControl := sync.OnceFunc(s.store.mu.Unlock)
-	defer releaseControl()
 	st := &s.store.state
 	if err := s.authorize(st, r, "runtime"); err != nil {
+		s.store.mu.Unlock()
 		writeError(w, err)
 		return
 	}
 	if err := s.authorizeRuntimeRequest(st, r); err != nil {
+		s.store.mu.Unlock()
 		writeError(w, err)
 		return
 	}
 	session := runtimeSource(st, r).Session
+	s.store.mu.Unlock()
+	if err := s.ensureOfficialSkills(session.OwnerID); err != nil {
+		slog.Warn("ensure official skills for runtime", "userId", session.OwnerID, "error", err)
+	}
+	s.store.mu.Lock()
+	releaseControl := sync.OnceFunc(s.store.mu.Unlock)
+	defer releaseControl()
+	st = &s.store.state
 	w.Header().Set("Cache-Control", "private, no-store")
 
 	s.resources.mu.Lock()
@@ -1711,7 +1744,7 @@ func (s *Server) runtimeCloudSkillsHTTP(w http.ResponseWriter, r *http.Request) 
 		items := []skill{}
 		for _, id := range sortedKeys(s.resources.state.Records) {
 			rec := s.resources.state.Records[id]
-			if !s.inCloudSkillScope(st, session.OwnerID, session.ProjectID, rec) {
+			if !s.inCloudSkillScope(st, session.OwnerID, session.ProjectID, rec) || !officialSkillEnabledForNode(st, rec, session.MachineID) {
 				continue
 			}
 			slug, desc, files := s.cloudSkillRecordMeta(rec)
@@ -1742,7 +1775,7 @@ func (s *Server) runtimeCloudSkillsHTTP(w http.ResponseWriter, r *http.Request) 
 	if !ok && validCloudSkillSlug(selector) {
 		rec, ok = s.cloudSkillsBySlug(st, session.OwnerID, session.ProjectID)[selector]
 	}
-	if !ok || !s.inCloudSkillScope(st, session.OwnerID, session.ProjectID, rec) {
+	if !ok || !s.inCloudSkillScope(st, session.OwnerID, session.ProjectID, rec) || !officialSkillEnabledForNode(st, rec, session.MachineID) {
 		writeError(w, missing())
 		return
 	}

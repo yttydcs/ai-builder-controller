@@ -108,7 +108,7 @@ func TestConfigurationsDefaultEmptyAndExplicitTemplates(t *testing.T) {
 					if metadata["name"] != "AI Builder" || metadata["kind"] != "skill" || metadata["category"] != "skill" || metadata["filename"] != "SKILL.md" {
 						t.Fatal(metadata)
 					}
-					for _, text := range []string{"---\nname: ai-builder\n", "aib status", "aib memory index", "aib memory read", "aib memory search", "aib memory save", "expected-version", "aib session read", "aib session send"} {
+					for _, text := range []string{"---\nname: ai-builder\n", "aib status", "aib memory tree", "aib memory index", "aib memory read", "aib memory search", "aib memory save", "aib memory archive", "kb-curator", "aib table delete", "expected-version", "aib session read", "aib session send"} {
 						if !strings.Contains(content, text) {
 							t.Fatalf("skill missing %q", text)
 						}

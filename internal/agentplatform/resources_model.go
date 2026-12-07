@@ -42,6 +42,7 @@ type personalResource struct {
 	SkillBundle    bool                      `json:"skillBundle,omitempty"`
 	SkillFiles     []SkillFileSummary        `json:"skillFiles,omitempty"`
 	StorageBinding *CloudSkillStorageBinding `json:"storageBinding,omitempty"`
+	OfficialSkill  *OfficialSkillMeta        `json:"officialSkill,omitempty"`
 	MediaType      string                    `json:"mediaType,omitempty"`
 	Size           int64                     `json:"size"`
 	SessionID      string                    `json:"sessionId,omitempty"`
@@ -182,6 +183,9 @@ func resourceDTO(record personalResource, content *string) map[string]any {
 		}
 		if record.IntegrationKey != "" {
 			result["integrationKey"] = record.IntegrationKey
+		}
+		if official := officialSkillDTO(record); official != nil {
+			result["official"] = official
 		}
 		if content != nil {
 			result["content"] = *content

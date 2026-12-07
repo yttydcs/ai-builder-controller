@@ -670,6 +670,7 @@ func cloneAccountResources(original resourceState) resourceState {
 	next.Records = make(map[string]personalResource, len(original.Records)+1)
 	for id, r := range original.Records {
 		r.SkillFiles = slices.Clone(r.SkillFiles)
+		r.OfficialSkill = cloneOfficialSkillMeta(r.OfficialSkill)
 		next.Records[id] = r
 	}
 	next.Replays = make(map[string]resourceReplay, len(original.Replays)+1)

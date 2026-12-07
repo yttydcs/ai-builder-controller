@@ -41,6 +41,10 @@ type Config struct {
 	MaxAssetBytes                int64
 	MaxConfigurationBytes        int64
 	MaxAccountResourceBytes      int64
+	OfficialSkillsRepo           string
+	OfficialSkillsBranch         string
+	OfficialSkillsRawBase        string
+	OfficialSkillsCheckInterval  time.Duration
 }
 
 type Server struct {
@@ -83,6 +87,7 @@ type Server struct {
 	poolQuotaContext    context.Context
 	poolQuotaCancel     context.CancelFunc
 	poolQuotaWG         sync.WaitGroup
+	officialSkills      *officialSkillsRuntime
 }
 
 type apiError struct {
@@ -182,15 +187,20 @@ func NewServer(cfg Config) (*Server, error) {
 	if s.tables != nil && s.messages != nil {
 		s.tables.messageRowsChanged = s.emitTableMessageChange
 	}
+	if err := s.initOfficialSkills(cfg); err != nil {
+		return nil, err
+	}
 	s.tables.startWorker()
 	s.routes()
 	s.initClusters()
 	s.startScriptScheduler()
 	s.startMessageWorkers()
+	s.startOfficialSkillsChecker()
 	return s, nil
 }
 
 func (s *Server) Close() error {
+	s.stopOfficialSkillsChecker()
 	s.messages.close()
 	s.scripts.close()
 	s.clusterCancel()

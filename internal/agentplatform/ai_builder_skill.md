@@ -10,11 +10,10 @@ Use `aib --help` and each command's `--help` for current parameters.
 
 ## Ground the task
 1. Run `aib status` to inspect the current session, project and locations.
-2. Run `aib memory index` to discover relevant shared knowledge.
-3. Use `aib memory search --query "keywords"` and `aib memory read <id>` as needed.
-4. Verify remembered details against current source and evidence.
-5. Save reusable findings with `aib memory save`; search before creating duplicates.
-6. Updates require the latest `--expected-version`; reread and merge conflicts.
+2. Run `aib memory tree` (or `aib memory index`) to inspect the knowledge hierarchy; read relevant docs on demand with `aib memory search --query "keywords" [--subtree ID] [--expand-links 1]` and `aib memory read <id> [--section SLUG]`. When touching UI or interactions, also read the project's UI guidelines and referenced component files.
+3. Verify remembered details against current source and evidence.
+4. Keep knowledge living on three signals — user corrections/pushback, unstated business/domain rules, or structural module/route/schema changes: update the canonical page in place with `aib memory save` (`--parent`, `--aliases`, `--expected-version`, plain human titles, overwrite obsolete rules instead of stacking new pages); during heavy work, append a short note to the project's `kb_signals` table if present so it can be distilled later without interrupting the task. For initial KB setup or periodic cleanup, pull `$kb-curator` (`aib skill pull kb-curator`).
+5. Reread and merge version conflicts (`--expected-version`); archive retired docs with `aib memory archive <id> --expected-version <n>`.
 The current project defaults from `AIB_PROJECT_ID`; use `--project` to select explicitly.
 Global memories are private to their owner; session access to them is read-only.
 Never store passwords, tokens or private keys in memory, prompts or logs.
@@ -39,6 +38,7 @@ Never store passwords, tokens or private keys in memory, prompts or logs.
 - Use `aib table query <id> --limit 50` for compact TSV, or `--format json` for typed cells. Page with `--cursor` and pass a write's `revision` to `--min-revision` when you need to see it in search.
 - Use `aib table append|upsert|patch <id> --file <path>` with JSON cells keyed by column name or ID. Read the schema before writing. Upsert can select a unique `--key-column`.
 - Use `aib table claim <id>` and `aib table release <id> --claim-token <token>` for leased row work.
+- Use `aib table delete <id>` only when deleting an entire table is explicitly requested.
 
 ## Run hosted scripts
 - Use `aib script list` and `aib script show <id>` to find approved scripts. List and new scripts default to the current project, with `--personal` for personal scripts.
@@ -48,7 +48,9 @@ Never store passwords, tokens or private keys in memory, prompts or logs.
 
 ## Work with events and channels
 - Use `aib event sources` to find sources and `aib event read <id>` to inspect referenced events and their deliveries.
-- Use `aib event emit <sourceId> --summary <text> --payload-file <path>`. Reuse `--dedup-key` when retrying the same event.
+- Use `aib event emit <sourceId> --summary <text> --payload-file <path>`. Reuse `--dedup-key` when retrying the same event, and use `--severity warning|error|critical` when applicable.
+- Use `aib event route --key <topic> --title <text> --summary <text>` to send work to a configured route. Add `--severity` or `--details-file` when needed.
+- Reuse `aib session start --task-key <key>` when retrying the same delegation. Unattended delegation isolates Git workspaces in worktrees.
 - Use `aib message channels` and `aib message send <channelId> --text <text>` for outbound channels. Check failed deliveries with `aib event deliveries`.
 - For a Feishu app bot, `aib message send <channelId> --to <target> --text <text>` accepts `oc_...` (group chat), `ou_...` (direct message), `on_...` (union ID), `om_...` or `reply:om_...` (quoted reply), or an email address. Use `payload.ai_builder.replyTo` or `payload.ai_builder.quoteReplyTo` from an inbound Feishu event. Pass a structured message with `--payload-file <path>`, such as `{"msg_type":"post","content":{...}}`.
 
