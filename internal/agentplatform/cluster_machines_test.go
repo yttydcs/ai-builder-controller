@@ -872,3 +872,73 @@ func TestClusterAndAccountPoolCrossMachineDelegation(t *testing.T) {
 		t.Fatalf("expected WaitingClusterWorker child to cancel cleanly without queued commands")
 	}
 }
+
+func TestClusterSessionClearsStaleErrorStatusOnInboxRecovery(t *testing.T) {
+	f, cluster := clusterFixture(t)
+	workerToken := clusterFakeWorker(t, f, cluster, "worker-recover-1")
+	s := f.f.server
+
+	// 1) Create a session on the cluster (status=opening) and queue a message while opening.
+	status, created := poolRequest(f.owner, "POST", "/api/v1/sessions", map[string]any{
+		"machineId": cluster,
+		"harnessId": "codex",
+		"cwd":       "/workspace",
+		"title":     "recover after open failure",
+	})
+	expect(t, status, 201, created)
+	sid := created["id"].(string)
+
+	status, queued := poolRequest(f.owner, "POST", "/api/v1/sessions/"+sid+"/messages", map[string]any{
+		"text":        "Run review after retry",
+		"queueIfBusy": true,
+	})
+	expect(t, status, 202, queued)
+	if queued["queued"] != true {
+		t.Fatalf("expected queued inbox message while opening, got %+v", queued)
+	}
+
+	// 2) Initial open fails (e.g. transient git clone timeout) -> transitions to error,
+	//    which immediately pumps the inbox and dispatches a fresh open + message on the worker.
+	openCmds := poolPendingCommands(f.f, sid)
+	if len(openCmds) != 1 || openCmds[0].Type != "open" {
+		t.Fatalf("expected initial open command, got %+v", openCmds)
+	}
+	if code := poolResult(t, f.f, "worker-recover-1", workerToken, openCmds[0].ID, map[string]any{"ok": false, "error": "git clone failed: signal: killed"}); code != 200 {
+		t.Fatalf("unexpected open failure receipt code %d", code)
+	}
+
+	// Next worker heartbeat pumps the session inbox onto the recovered cluster worker.
+	wMachine := s.store.state.Machines["worker-recover-1"].Machine
+	hbCode, hbBody := f.f.request("POST", "/api/v1/machines/worker-recover-1/heartbeat", workerToken, "", map[string]any{
+		"os": wMachine.OS, "arch": wMachine.Arch, "version": wMachine.Version,
+		"instanceId": wMachine.InstanceID, "capacity": wMachine.Capacity,
+		"roots": wMachine.Roots, "harnesses": wMachine.Harnesses,
+	})
+	expect(t, hbCode, 200, hbBody)
+
+	// Session must have cleared stale error status so subsequent worker status events apply.
+	rec := s.store.state.Sessions[sid]
+	if rec.Session.Status != "running" || rec.Session.Error != "" {
+		t.Fatalf("expected inbox recovery to clear stale error status, got status=%q error=%q", rec.Session.Status, rec.Session.Error)
+	}
+
+	recoveryCmds := poolPendingCommands(f.f, sid)
+	if len(recoveryCmds) != 2 || recoveryCmds[0].Type != "open" || recoveryCmds[1].Type != "message" {
+		t.Fatalf("expected recovery open + message commands, got %+v", recoveryCmds)
+	}
+	if code := poolResult(t, f.f, "worker-recover-1", workerToken, recoveryCmds[0].ID, map[string]any{"ok": true}); code != 200 {
+		t.Fatalf("unexpected recovery open receipt code %d", code)
+	}
+	if code := poolResult(t, f.f, "worker-recover-1", workerToken, recoveryCmds[1].ID, map[string]any{"ok": true}); code != 200 {
+		t.Fatalf("unexpected recovery message receipt code %d", code)
+	}
+
+	// 3) Worker runs and finishes the turn -> session must reach idle (not stay stuck on error).
+	f.f.event("worker-recover-1", workerToken, sid, f.f.key(), "status", map[string]any{"status": "running"})
+	f.f.event("worker-recover-1", workerToken, sid, f.f.key(), "status", map[string]any{"status": "idle"})
+	status, got := poolRequest(f.owner, "GET", "/api/v1/sessions/"+sid, nil)
+	expect(t, status, 200, got)
+	if got["status"] != "idle" || (got["error"] != nil && got["error"] != "") {
+		t.Fatalf("expected recovered session to end in idle with empty error, got status=%v error=%v", got["status"], got["error"])
+	}
+}

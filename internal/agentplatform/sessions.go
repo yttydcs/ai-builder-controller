@@ -559,7 +559,9 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 		}
 		record.UnderlyingStatus = ""
 		record.PendingPermissions = map[string][]string{}
+		record.Session.Status = "running"
 		record.Session.Error = ""
+		record.FailureReported = false
 		record.Session.Capabilities = h.Capabilities
 	}
 	record.FailoverAttemptsInTurn, record.TurnTriedAccounts = 0, nil
