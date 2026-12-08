@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -78,9 +77,9 @@ func (s *Server) deliverNextEventInLane(ctx context.Context, lane string) (bool,
 		// A saturated inbox delays pending deliveries in this lane.
 		_, err = db.Exec(ctx, `UPDATE aib_event_deliveries SET status='pending',next_retry_at=$4,updated_at=$5,
 			attempts=CASE WHEN id=$1 THEN attempts-1 ELSE attempts END
-			WHERE target_kind='session' AND target_id=$2 AND lane=$6 AND
+			WHERE target_kind=$7 AND target_id=$2 AND lane=$6 AND
 			((id=$1 AND status='delivering' AND attempts=$3) OR (status='pending' AND id<>$1 AND next_retry_at<$4))`,
-			d.ID, d.TargetID, d.Attempts, now.Add(time.Second), now, lane)
+			d.ID, d.TargetID, d.Attempts, now.Add(time.Second), now, lane, d.TargetKind)
 		return true, err
 	}
 	status, message, next := "succeeded", "", now
@@ -98,9 +97,51 @@ func (s *Server) deliverNextEventInLane(ctx context.Context, lane string) (bool,
 			}
 		}
 	}
-	_, saveErr := db.Exec(ctx, `UPDATE aib_event_deliveries SET status=$2,last_error=$3,next_retry_at=$4,result_ref=$5,updated_at=$6
+	tag, saveErr := db.Exec(ctx, `UPDATE aib_event_deliveries SET status=$2,last_error=$3,next_retry_at=$4,result_ref=$5,updated_at=$6
  WHERE id=$1 AND status='delivering' AND attempts=$7`, d.ID, status, message, next, result, now, d.Attempts)
+	if saveErr == nil && status == "succeeded" && tag.RowsAffected() == 1 && result != "" &&
+		(d.TargetKind == "session" || d.TargetKind == "resident_agent") {
+		s.removeEventInboxReceipt(d, result)
+	}
+	if saveErr == nil && status == "failed" && tag.RowsAffected() == 1 &&
+		s.messages.hasScopedConsumer("system", "system_health", "platform", "", "", "system.delivery.failed") {
+		event, err := loadPlatformEvent(ctx, db, d.EventID)
+		if err != nil {
+			return true, err
+		}
+		if event.EventType != "system.delivery.failed" {
+			s.emitHealth(healthEvent{scope: "system", kind: "system_health", ref: "platform", eventType: "system.delivery.failed",
+				severity: "error", subjectKind: "delivery", subjectID: d.ID, dedup: "delivery-failed:" + d.ID,
+				root: event.RootEventID, hop: event.HopCount + 1})
+		}
+	}
 	return true, saveErr
+}
+
+func (s *Server) removeEventInboxReceipt(d EventDelivery, envelope string) {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	st := &s.store.state
+	id := d.TargetID
+	if a := st.ResidentAgents[id]; a != nil {
+		id = a.ActiveSessionID
+	}
+	key := "delivery:" + d.ID
+	record := st.Sessions[id]
+	if record == nil || record.IngestReceipts[key].EnvelopeID != envelope {
+		// Rollover may have moved the receipt after the delivery was queued.
+		for _, candidate := range st.Sessions {
+			if candidate.IngestReceipts[key].EnvelopeID == envelope {
+				record = candidate
+				break
+			}
+		}
+	}
+	if record != nil && record.IngestReceipts[key].EnvelopeID == envelope {
+		// PostgreSQL now owns the success receipt. A restart before the next
+		// state write may retain this harmless duplicate.
+		delete(record.IngestReceipts, key)
+	}
 }
 
 func finishDeliveryTx(ctx context.Context, tx pgx.Tx, d EventDelivery, result string, now time.Time) error {
@@ -113,6 +154,13 @@ func finishDeliveryTx(ctx context.Context, tx pgx.Tx, d EventDelivery, result st
 }
 
 func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (result string, finished bool, err error) {
+	s.authFence.RLock()
+	fenced := true
+	defer func() {
+		if fenced {
+			s.authFence.RUnlock()
+		}
+	}()
 	db := s.messages.pg
 	e, err := loadPlatformEvent(ctx, db, d.EventID)
 	if err != nil {
@@ -125,48 +173,157 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 	if err != nil {
 		return "", false, err
 	}
-	e.SourceName = src.Name
-	locked := false
-	defer func() {
-		if locked {
-			s.store.mu.Unlock()
-		}
-	}()
-	if d.ingressAppID != "" {
-		s.store.mu.Lock()
-		locked = true
-		id, err := s.deliverFeishuReply(ctx, &s.store.state, src, d, e)
-		return id, false, err
+	if e.Scope != src.Scope || e.ProjectID != src.ProjectID {
+		return "", false, messageForbidden()
 	}
+	e.SourceName = src.Name
 	var sub EventSubscription
+	var route MessageRoute
+	var asset messageTargetAsset
+	legacyReply := d.ingressAppID != "" && d.RouteTargetID == "" && d.TargetKind == "session"
 	if d.RouteTargetID != "" {
-		rtTarget, route, loadErr := s.loadRouteTarget(ctx, db, d.RouteTargetID)
-		if loadErr != nil {
-			return "", false, loadErr
+		var target RouteTargetBinding
+		target, route, err = s.loadRouteTarget(ctx, db, d.RouteTargetID)
+		if err != nil {
+			return "", false, err
 		}
-		sub = rtTarget.asSubscription(route, src.ID)
-	} else {
+		d.RouteID = route.ID
+		sub = target.asSubscription(route, src.ID)
+		if route.Scope != src.Scope || route.ProjectID != src.ProjectID {
+			return "", false, messageForbidden()
+		}
+	} else if !legacyReply {
 		sub, err = loadSubscription(ctx, db, d.SubscriptionID)
 		if err != nil {
 			return "", false, err
 		}
 	}
-	if !sub.Enabled || sub.Status == "paused_auth" {
-		return "", false, messageForbidden()
+	if !legacyReply {
+		if !sub.Enabled || sub.Status == "paused_auth" {
+			return "", false, messageForbidden()
+		}
+		asset, err = s.loadMessageTargetAsset(ctx, db, sub)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	var boundUser, boundVia string
+	if d.ingressAppID != "" {
+		channel, err := loadMessageChannel(ctx, db, src.ChannelID, false)
+		if err != nil {
+			return "", false, err
+		}
+		cfg, err := s.channelConfiguration(channel)
+		if err != nil {
+			return "", false, err
+		}
+		if channel.Provider != "feishu" || !channelReady(channel, cfg, true) || cfg.AppID != d.ingressAppID {
+			return "", false, messageForbidden()
+		}
+		if d.TargetKind == "session" && d.ingressWSVerified && feishuStreamConfigured(channel, cfg) {
+			boundUser, boundVia, err = lookupMessageBinding(ctx, db, channel.Provider, cfg.AppID, e.Sender)
+			if err != nil {
+				return "", false, err
+			}
+		}
+	}
+	var item MessageInteraction
+	if sub.TargetKind == "channel" && d.InteractionID != "" {
+		item, err = loadMessageInteraction(ctx, db, d.InteractionID)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	s.store.mu.Lock()
-	locked = true
+	locked := true
+	unlockAll := func() {
+		if locked {
+			s.store.mu.Unlock()
+			locked = false
+		}
+		if fenced {
+			s.authFence.RUnlock()
+			fenced = false
+		}
+	}
+	defer unlockAll()
 	st := &s.store.state
-	if _, err = s.subscriptionTarget(ctx, st, db, src, sub); err != nil {
-		return "", false, err
+	if !legacyReply {
+		if _, err := authorizeMessageTarget(st, src, sub, asset); err != nil {
+			return "", false, err
+		}
+	}
+	if legacyReply || sub.TargetKind == "resident_agent" || sub.TargetKind == "session" {
+		var record *sessionRecord
+		var agent *ResidentAgentRecord
+		if sub.TargetKind == "resident_agent" {
+			agent = st.ResidentAgents[sub.TargetID]
+			if d.TargetKind == "session" && (st.Sessions[d.TargetID] == nil || st.Sessions[d.TargetID].Session.ResidentAgentID != agent.ID) {
+				return "", false, messageForbidden()
+			}
+			if reason := residentDeliverySkip(agent, e); reason != "" {
+				unlockAll()
+				return "", true, s.skipEventDelivery(ctx, d, reason)
+			}
+			record = st.Sessions[agent.ActiveSessionID]
+			if record == nil || record.Session.ArchivedAt != nil {
+				next, err := cloneState(*st)
+				if err != nil {
+					return "", false, err
+				}
+				var seedScopes *[]string
+				targetAgent := next.ResidentAgents[agent.ID]
+				if !trustedMessageBinding(&next, boundUser, boundVia) || !boundUserMayWriteResident(&next, targetAgent, boundUser) {
+					boundUser = ""
+					seedScopes = automationScopePointer(eventAutomationScopes(e.allowedScopes, intersectModuleScopes(d.allowedScopes, sub.allowedScopes)))
+				}
+				record, err = s.ensureResidentSessionWithCause(&next, targetAgent, e.RootEventID, e.HopCount, seedScopes)
+				if err != nil {
+					return "", false, err
+				}
+				if err := s.saveRuntimeState(next); err != nil {
+					return "", false, err
+				}
+			}
+		} else {
+			record = st.Sessions[d.TargetID]
+			if legacyReply && record != nil {
+				if sessionMessageScope(record) != src.Scope || record.Session.ProjectID != src.ProjectID ||
+					src.Scope == "personal" && record.Session.OwnerID != src.OwnerID {
+					return "", false, messageForbidden()
+				}
+				agent = st.ResidentAgents[record.Session.ResidentAgentID]
+				if agent != nil && record.Session.ArchivedAt != nil {
+					record = st.Sessions[agent.ActiveSessionID]
+				}
+			}
+		}
+		if record == nil || record.Session.ArchivedAt != nil || record.WorktreeCleaned {
+			return "", false, messageForbidden()
+		}
+		if residentInboxPaused(st, record) {
+			unlockAll()
+			return "", true, s.skipEventDelivery(ctx, d, "Resident agent is paused.")
+		}
+		d.TargetID = record.Session.ID
+		d.allowedScopes = intersectModuleScopes(d.allowedScopes, sub.allowedScopes)
+		if !trustedMessageBinding(st, boundUser, boundVia) ||
+			!s.boundUserMayWriteSession(st, record, boundUser) {
+			boundUser = ""
+		}
+		id, err := s.deliverEventToInbox(st, d, e, boundUser, sub.authorizedBy, legacyReply)
+		unlockAll()
+		if err == nil && route.DeliveryClass == "conversation" && src.ChannelID != "" && d.ingressWSVerified {
+			err = s.linkResidentConversation(ctx, src.ChannelID, d.ingressAppID, d.TargetID, d.RouteTargetID, e)
+		}
+		if err == nil {
+			err = s.flushEventInbox(ctx, d.TargetID)
+		}
+		return id, false, err
 	}
 	switch sub.TargetKind {
-	case "session":
-		id, err := s.deliverEventToSession(ctx, st, sub, d, e)
-		return id, false, err
 	case "script":
-		s.store.mu.Unlock()
-		locked = false
+		unlockAll()
 		var canceled scriptCanceledRuns
 		err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 			script, err := loadScript(ctx, tx, sub.TargetID, true)
@@ -197,10 +354,14 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		}
 		return "", true, err
 	case "table":
-		a := tableActor{userID: sub.authorizedBy, roles: tableProjectRoles(st, sub.authorizedBy), runtimeProject: &src.ProjectID, messageCause: e,
+		a := tableActor{userID: sub.authorizedBy, roles: tableProjectRoles(st, sub.authorizedBy), messageCause: e,
 			messageScopes: intersectModuleScopes(intersectModuleScopes(e.allowedScopes, sub.allowedScopes), d.allowedScopes)}
-		s.store.mu.Unlock()
-		locked = false
+		if src.Scope == "system" {
+			a.systemRouteTableID = sub.TargetID
+		} else {
+			a.runtimeProject = &src.ProjectID
+		}
+		unlockAll()
 		input := tableRowsInput{KeyColumn: sub.UniqueCol}
 		input.beforeWrite = func(tx pgx.Tx, t *TableSummary, in *tableRowsInput) error {
 			return eventRowInputs(ctx, tx, a, t, sub, e, in)
@@ -209,23 +370,15 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		_, _, err := s.tables.writeRows(ctx, a, sub.TargetID, sub.WriteMode, input)
 		return "", true, err
 	case "channel":
-		c, err := loadMessageChannel(ctx, db, sub.TargetID, false)
-		if err != nil {
-			return "", false, err
-		}
+		c := asset.channel
 		in := channelMessage{Text: renderEventTemplate(sub.Template, e), To: sub.To, Payload: e.Payload}
 		if e.SubjectKind == "session" {
 			in.sessionID = e.SubjectID
 		}
-		if d.InteractionID != "" {
-			item, err := loadMessageInteraction(ctx, db, d.InteractionID)
-			if err != nil {
-				return "", false, err
-			}
+		if item.ID != "" {
 			if !messageInteractionOpen(st.Sessions[item.SubjectID], item, s.now()) {
-				_, err := db.Exec(ctx, `UPDATE aib_event_deliveries SET status='skipped',last_error='Interaction no longer open.',updated_at=$2
- WHERE id=$1 AND status='delivering' AND attempts=$3`, d.ID, s.now(), d.Attempts)
-				return "", true, err
+				unlockAll()
+				return "", true, s.skipEventDelivery(ctx, d, "Interaction no longer open.")
 			}
 			in.interactionID, in.contentVersion = item.ID, item.Version
 			cfg, err := s.channelConfiguration(c)
@@ -250,61 +403,54 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 			}
 		}
 		// Network delivery cannot hold the Controller's state lock.
-		s.store.mu.Unlock()
-		locked = false
+		unlockAll()
 		id, err := s.sendChannel(ctx, c, in, d.ID)
 		return id, false, err
 	}
 	return "", false, invalid("Unsupported subscription target.")
 }
 
-func (s *Server) deliverEventToSession(ctx context.Context, st *state, sub EventSubscription, d EventDelivery, e PlatformEvent) (string, error) {
-	return s.deliverEventToInbox(ctx, st, d, e, "")
+func (s *Server) skipEventDelivery(ctx context.Context, d EventDelivery, reason string) error {
+	_, err := s.messages.pg.Exec(ctx, `UPDATE aib_event_deliveries SET status='skipped',last_error=$2,updated_at=$3
+ WHERE id=$1 AND status='delivering' AND attempts=$4`, d.ID, reason, s.now(), d.Attempts)
+	return err
 }
 
-func (s *Server) deliverFeishuReply(ctx context.Context, st *state, src EventSource, d EventDelivery, event PlatformEvent) (string, error) {
-	target := st.Sessions[d.TargetID]
-	if target == nil || target.Session.ArchivedAt != nil || target.WorktreeCleaned || target.Session.ProjectID != src.ProjectID || target.Session.ProjectID == "" && target.Session.OwnerID != src.OwnerID {
-		return "", messageForbidden()
+func boundUserMayWriteResident(st *state, agent *ResidentAgentRecord, user string) bool {
+	if agent == nil || st.Users[user] == nil {
+		return false
 	}
-	c, err := loadMessageChannel(ctx, s.messages.pg, src.ChannelID, false)
-	if err != nil {
-		return "", err
+	switch agent.Scope {
+	case "system":
+		return isSiteAdmin(st, user) && agent.OwnerID == user
+	case "project":
+		return editable(projectRole(st, user, agent.ProjectID))
+	default:
+		return agent.OwnerID == user
 	}
-	cfg, err := s.channelConfiguration(c)
-	if err != nil {
-		return "", err
-	}
-	if c.Provider != "feishu" || !channelReady(c, cfg, true) || cfg.AppID != d.ingressAppID {
-		return "", messageForbidden()
-	}
-	user := ""
-	if d.ingressWSVerified && feishuStreamConfigured(c, cfg) {
-		user, err = boundMessageUser(ctx, s.messages.pg, st, c.Provider, cfg.AppID, event.Sender)
-		if err != nil {
-			return "", err
-		}
-		if !s.boundUserMayWriteSession(st, target, user) {
-			user = ""
-		}
-	}
-	return s.deliverEventToInbox(ctx, st, d, event, user)
 }
 
 func (s *Server) boundUserMayWriteSession(st *state, target *sessionRecord, user string) bool {
 	if target == nil || st.Users[user] == nil || target.Session.ArchivedAt != nil ||
+		systemSession(st, target.Session) && !isSiteAdmin(st, user) ||
 		target.Session.ProjectID != "" && !editable(projectRole(st, user, target.Session.ProjectID)) {
 		return false
 	}
 	if target.Session.OwnerID == user {
 		return true
 	}
+	if share := residentSessionShare(st, user, target.Session); share != nil {
+		return share.Share.writable()
+	}
 	share, err := s.projectShareAccess(st, user, target.Session, "")
 	return err == nil && share.Share.writable()
 }
 
-func (s *Server) deliverEventToInbox(ctx context.Context, st *state, d EventDelivery, e PlatformEvent, boundUser string) (string, error) {
+func (s *Server) deliverEventToInbox(st *state, d EventDelivery, e PlatformEvent, boundUser, authorizedBy string, directThreadReply bool) (string, error) {
 	record := st.Sessions[d.TargetID]
+	if record == nil || record.Session.ArchivedAt != nil {
+		return "", missing()
+	}
 	key := "delivery:" + d.ID
 	if r, ok := record.IngestReceipts[key]; ok {
 		return r.EnvelopeID, nil
@@ -313,9 +459,24 @@ func (s *Server) deliverEventToInbox(ctx context.Context, st *state, d EventDeli
 		return "", errEventBackpressure
 	}
 	summary, _ := truncateUTF8Bytes(e.Summary, 2048)
-	envelope := InboxEnvelope{Kind: "connector", Source: "event:" + e.SourceID, AutoHop: e.HopCount,
-		RootEventID: e.RootEventID, AutomationScopes: automationScopePointer(intersectModuleScopes(e.allowedScopes, d.allowedScopes)), Text: summary, References: []ResourceReference{{Kind: "event", ID: e.ID}}}
+	envelope := InboxEnvelope{Kind: "connector", EventID: e.ID, SourceScope: e.Scope, AuthorizedBy: authorizedBy, Source: "event:" + e.SourceID, AutoHop: e.HopCount,
+		RouteID: d.RouteID, RouteTargetID: d.RouteTargetID, SubscriptionID: d.SubscriptionID, DirectThreadReply: directThreadReply,
+		RootEventID: e.RootEventID, AutomationScopes: automationScopePointer(eventAutomationScopes(e.allowedScopes, d.allowedScopes)), Text: summary, References: []ResourceReference{{Kind: "event", ID: e.ID}}}
+	if agent := st.ResidentAgents[record.Session.ResidentAgentID]; agent != nil && agent.ActiveSessionID == record.Session.ID {
+		envelope.ResidentAgentID = agent.ID
+	}
+	if e.Scope == "system" && sessionMessageScope(record) != "system" {
+		// The route authorizes the payload in this inbox, while the source
+		// remains restricted to site administrators.
+		details, truncated := truncateUTF8Bytes(string(e.Payload), 4096)
+		if !truncated && len(e.Payload) > 0 {
+			envelope.Text += "\n" + details
+		}
+		envelope.References = nil
+	}
 	if boundUser != "" {
+		envelope.AutomationScopes = nil
+		envelope.ExternalProvider, envelope.ExternalAppID, envelope.ExternalSenderID = "feishu", d.ingressAppID, e.Sender
 		envelope.Kind, envelope.SenderUserID = "user", boundUser
 		envelope.SenderName = st.Users[boundUser].User.Name
 	}
@@ -331,30 +492,6 @@ func (s *Server) deliverEventToInbox(ctx context.Context, st *state, d EventDeli
 		return "", err
 	}
 	r := next.Sessions[d.TargetID]
-	// Keep only receipts whose delivery has yet to record its terminal state.
-	var keys []string
-	for k := range r.IngestReceipts {
-		if id, ok := strings.CutPrefix(k, "delivery:"); ok {
-			keys = append(keys, id)
-		}
-	}
-	if len(keys) > 0 {
-		rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_deliveries WHERE id=ANY($1) AND status IN ('delivering','pending','paused_auth')", keys)
-		if err != nil {
-			return "", err
-		}
-		pending, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return "", err
-		}
-		for _, id := range keys {
-			delete(r.IngestReceipts, "delivery:"+id)
-		}
-		for _, id := range pending {
-			k := "delivery:" + id
-			r.IngestReceipts[k] = record.IngestReceipts[k]
-		}
-	}
 	id, _, err := s.appendInbox(&next, r, envelope)
 	if err != nil {
 		var api *apiError
@@ -371,7 +508,39 @@ func (s *Server) deliverEventToInbox(ctx context.Context, st *state, d EventDeli
 }
 
 func (s *Server) emitScriptFailure(ctx context.Context, tx pgx.Tx, st *state, r ScriptRun, status, message string) error {
-	if s.messages == nil || status != "failed" && status != "timed_out" || !scriptRunAuthority(st, r) || !allowsModule(r.allowedScopes, "messages") {
+	if s.messages == nil || status != "failed" && status != "timed_out" || !scriptRunAuthority(st, r) {
+		return nil
+	}
+	eventType := "script.run." + status
+	scope := r.Scope
+	if scope == "" {
+		scope = defaultMessageScope(r.ProjectID)
+	}
+	kind, ref := "script", r.ScriptID
+	// A project health route and a direct script route share one event.
+	if r.ProjectID != "" && s.messages.hasScopedConsumer(scope, "project_health", r.ProjectID, r.ProjectID, r.ownerID, eventType) {
+		kind, ref = "project_health", r.ProjectID
+	}
+	health := healthEvent{scope: scope, project: r.ProjectID, owner: r.ownerID, kind: kind, ref: ref,
+		eventType: eventType, severity: "error", subjectKind: "script", subjectID: r.ScriptID,
+		dedup: "script-run:" + r.ID, hop: r.HopCount, scopes: r.allowedScopes}
+	if s.messages.observesHealth(health) {
+		root, err := s.scriptRunRoot(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		health.root = root
+		if root != "" {
+			health.hop++
+		}
+		health.details = map[string]any{"runId": r.ID, "status": status}
+		if err := s.emitHealthTx(ctx, tx, health); err != nil {
+			return err
+		}
+		s.messages.signal()
+		s.messages.signalBulk()
+	}
+	if !allowsModule(r.allowedScopes, "messages") {
 		return nil
 	}
 	var d ScriptDetail
@@ -390,7 +559,7 @@ func (s *Server) emitScriptFailure(ctx context.Context, tx pgx.Tx, st *state, r 
 		return err
 	}
 	a := moduleIdentity{userID: r.TriggeredByUser, project: &r.ProjectID}
-	if !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+	if src.Scope != scope || !editable(a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID)) {
 		return nil
 	}
 	root, err := s.scriptRunRoot(ctx, tx, r)
@@ -401,6 +570,6 @@ func (s *Server) emitScriptFailure(ctx context.Context, tx pgx.Tx, st *state, r 
 	if err != nil {
 		return err
 	}
-	_, _, err = emitEventTx(ctx, tx, src, eventEmitInput{Summary: d.Name + " " + status, EventType: "script." + status, Payload: payload, DedupKey: "script-failure:" + r.ID, allowedScopes: r.allowedScopes}, r.HopCount+1, root, s.now())
+	_, _, err = s.emitEventTx(ctx, tx, src, eventEmitInput{Summary: d.Name + " " + status, EventType: "script." + status, Payload: payload, DedupKey: "script-failure:" + r.ID, allowedScopes: r.allowedScopes}, r.HopCount+1, root, s.now())
 	return err
 }

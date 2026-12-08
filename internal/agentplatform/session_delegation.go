@@ -1,9 +1,11 @@
 package agentplatform
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -11,6 +13,24 @@ import (
 type SessionWatch struct {
 	WatcherSessionID string    `json:"watcherSessionId"`
 	CreatedAt        time.Time `json:"createdAt"`
+	RootEventID      string    `json:"rootEventId,omitempty"`
+	AutoHop          int       `json:"autoHop,omitempty"`
+	AutomationScopes *[]string `json:"automationScopes,omitempty"`
+}
+
+func newSessionWatch(watcher *sessionRecord, now time.Time) SessionWatch {
+	var scopes *[]string
+	if watcher.AutomationScopes != nil {
+		cloned := append([]string{}, (*watcher.AutomationScopes)...)
+		scopes = &cloned
+	}
+	return SessionWatch{
+		WatcherSessionID: watcher.Session.ID,
+		CreatedAt:        now,
+		RootEventID:      watcher.AutoRootEventID,
+		AutoHop:          watcher.AutoHopCount,
+		AutomationScopes: scopes,
+	}
 }
 
 func (s *Server) delegationRoutes() {
@@ -122,6 +142,8 @@ func targetHasHarness(target runtimeTarget, harness string) bool {
 	return false
 }
 
+type unattendedWorktreeKey struct{}
+
 func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
 		Worktree         bool              `json:"worktree,omitempty"`
@@ -134,6 +156,7 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 		Prompt           string            `json:"prompt"`
 		ModelID          string            `json:"modelId,omitempty"`
 		ConfigOptions    map[string]string `json:"configOptions,omitempty"`
+		TaskKey          string            `json:"taskKey,omitempty"`
 		Watch            *bool             `json:"watch,omitempty"`
 	}
 	if err := decodeBody(raw, &input); err != nil {
@@ -141,6 +164,14 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	}
 	if !safeID(input.HarnessID) || strings.TrimSpace(input.Prompt) == "" || !bounded(input.Prompt, 100000) {
 		return 0, nil, invalid("harnessId and a prompt of 1..100000 characters are required.")
+	}
+	parent := runtimeSource(st, r)
+	unattended := parent != nil && parent.AutomationScopes != nil
+	if unattended && input.UncommittedPatch != "" {
+		return 0, nil, problem(403, "RUNTIME_SCOPE_DENIED", "Unattended delegation cannot transfer uncommitted changes.")
+	}
+	if input.TaskKey != "" && (parent == nil || !routeKeyPattern.MatchString(input.TaskKey)) {
+		return 0, nil, invalid("taskKey requires a parent session and a safe key of up to 120 characters.")
 	}
 	if len(input.UncommittedPatch) > 512<<10 {
 		return 0, nil, invalid("uncommittedPatch exceeds 512 KiB.")
@@ -155,14 +186,38 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	if project != "" && !editable(projectRole(st, actor(r).UserID, project)) {
 		return 0, nil, problem(403, "PROJECT_READ_ONLY", "Only project owners and editors can delegate tasks.")
 	}
-	parent := runtimeSource(st, r)
 	preferred := ""
 	if p := st.Projects[project]; p != nil {
 		preferred = p.Project.DefaultMachineID
 	}
 	if parent != nil {
-		if parent.Session.DelegationDepth >= 2 {
-			return 0, nil, problem(422, "DELEGATION_DEPTH_EXCEEDED", "Delegation is limited to two levels below the root session.")
+		if input.TaskKey != "" {
+			for _, id := range sortedKeys(st.Sessions) {
+				child := st.Sessions[id]
+				if child.TaskKey != input.TaskKey || child.Session.ArchivedAt != nil || !runtimeTargetAllowed(st, parent, child.Session, true) {
+					continue
+				}
+				prior := st.Sessions[child.Session.ParentSessionID]
+				if child.Session.ParentSessionID == parent.Session.ID || parent.Session.ResidentAgentID != "" && prior != nil &&
+					prior.Session.ResidentAgentID == parent.Session.ResidentAgentID {
+					return 200, map[string]any{"session": s.sessionReadView(child),
+						"routedCrossMachine": child.Session.RoutedCrossMachine,
+						"watchRegistered":    slices.ContainsFunc(child.Watches, func(w SessionWatch) bool { return w.WatcherSessionID == parent.Session.ID })}, nil
+				}
+			}
+		}
+		limit := 2
+		for ancestor := parent; ancestor != nil; ancestor = st.Sessions[ancestor.Session.ParentSessionID] {
+			if ancestor.Session.ResidentAgentID != "" {
+				limit = 3
+				break
+			}
+			if ancestor.Session.DelegationDepth == 0 {
+				break
+			}
+		}
+		if parent.Session.DelegationDepth >= limit {
+			return 0, nil, problem(422, "DELEGATION_DEPTH_EXCEEDED", fmt.Sprintf("Delegation is limited to %d levels below the root session.", limit))
 		}
 		preferred = parent.Session.MachineID
 	}
@@ -197,17 +252,19 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	if h, ok := findHarness(st.Machines[chosen.MachineID].Machine, input.HarnessID); !ok || !h.Capabilities.Prompt {
 		return 0, nil, problem(422, "UNSUPPORTED", "The negotiated Harness does not support prompts.")
 	}
+	if unattended && !input.Worktree {
+		input.Worktree = true
+		r = r.WithContext(context.WithValue(r.Context(), unattendedWorktreeKey{}, true))
+	}
 	openInput := map[string]any{"machineId": chosen.MachineID, "projectId": project, "harnessId": input.HarnessID, "cwd": input.Cwd, "title": input.Title, "modelId": input.ModelID, "configOptions": input.ConfigOptions, "worktree": input.Worktree, "uncommittedPatch": input.UncommittedPatch}
 	encoded, _ := json.Marshal(openInput)
-	_, response, err := s.openSession(st, r, encoded)
+	_, response, err := s.openSessionWithParent(st, r, encoded, parent)
 	if err != nil {
 		return 0, nil, err
 	}
 	child := st.Sessions[response.(Session).ID]
 	child.Session.Role, child.Session.RoutedCrossMachine = "delegate", cross
-	if parent != nil {
-		child.Session.ParentSessionID, child.Session.DelegationDepth = parent.Session.ID, parent.Session.DelegationDepth+1
-	}
+	child.TaskKey = input.TaskKey
 	m := st.Machines[chosen.MachineID]
 	if child.Session.Status == "error" {
 		if m.Machine.AIBRuntime {
@@ -256,7 +313,7 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 			return 0, nil, err
 		}
 		if watch {
-			child.Watches = []SessionWatch{{parent.Session.ID, s.now().UTC()}}
+			child.Watches = []SessionWatch{newSessionWatch(parent, s.now().UTC())}
 		}
 	}
 	result := map[string]any{"session": s.sessionReadView(child), "machineName": chosen.MachineName, "routedCrossMachine": cross, "watchRegistered": watch}
@@ -293,6 +350,9 @@ func (s *Server) runtimeWatch(st *state, r *http.Request, raw []byte) (int, any,
 	}
 	watcher := runtimeSource(st, r)
 	if input.NotifySessionID != "" {
+		if watcher != nil && watcher.AutomationScopes != nil && input.NotifySessionID != watcher.Session.ID {
+			return 0, nil, runtimeModuleDenied()
+		}
 		watcher = st.Sessions[input.NotifySessionID]
 	}
 	if watcher == nil || watcher.Session.OwnerID != actor(r).UserID {
@@ -314,12 +374,13 @@ func (s *Server) runtimeWatch(st *state, r *http.Request, raw []byte) (int, any,
 	if st.Machines[watcher.Session.MachineID] == nil || !st.Machines[watcher.Session.MachineID].Machine.AIBRuntime {
 		return 0, nil, problem(422, "NODE_UPDATE_REQUIRED", "Update the watcher Node before using session watches.")
 	}
-	for _, w := range target.Watches {
+	for i, w := range target.Watches {
 		if w.WatcherSessionID == watcher.Session.ID {
+			target.Watches[i] = newSessionWatch(watcher, w.CreatedAt)
 			return 200, map[string]any{"state": "watching", "status": target.Session.Status}, nil
 		}
 	}
-	target.Watches = append(target.Watches, SessionWatch{watcher.Session.ID, s.now().UTC()})
+	target.Watches = append(target.Watches, newSessionWatch(watcher, s.now().UTC()))
 	return 200, map[string]any{"state": "watching", "status": target.Session.Status}, nil
 }
 
@@ -345,8 +406,25 @@ func (s *Server) deliverSessionWatches(st *state) error {
 			if err := s.executionScope(st, watcher.Session.OwnerID, watcher.Session.MachineID, watcher.Session.ProjectID, watcher.Session.Cwd, true); err != nil {
 				continue
 			}
+			hop := max(target.AutoHopCount, w.AutoHop) + 1
+			root := target.AutoRootEventID
+			if root == "" {
+				root = w.RootEventID
+			}
+			var scopes *[]string
+			if target.AutomationScopes != nil || w.AutomationScopes != nil {
+				var watcherScopes []string
+				if w.AutomationScopes != nil {
+					watcherScopes = append([]string{}, (*w.AutomationScopes)...)
+				}
+				var targetScopes []string
+				if target.AutomationScopes != nil {
+					targetScopes = append([]string{}, (*target.AutomationScopes)...)
+				}
+				scopes = automationScopePointer(intersectModuleScopes(targetScopes, watcherScopes))
+			}
 			text := fmt.Sprintf("Session %s (%s) is %s. Run aib session read %s --view result to verify the real result before reporting.", id, target.Session.Title, target.Session.Status, id)
-			if _, _, err := s.appendInbox(st, watcher, InboxEnvelope{Kind: "session_watch", Source: "session:" + id, SenderName: target.Session.Title, AutoHop: target.AutoHopCount + 1, AutomationScopes: target.AutomationScopes, Text: text}); err != nil {
+			if _, _, err := s.appendInbox(st, watcher, InboxEnvelope{Kind: "session_watch", Source: "session:" + id, SenderName: target.Session.Title, AutoHop: hop, RootEventID: root, AutomationScopes: scopes, Text: text}); err != nil {
 				return err
 			}
 		}

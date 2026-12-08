@@ -114,6 +114,9 @@ func (s *Server) runtimeTargetsHTTP(w http.ResponseWriter, r *http.Request) {
 		err := s.authorize(st, r, "runtime")
 		project := ""
 		if err == nil {
+			err = s.authorizeRuntimeRequest(st, r)
+		}
+		if err == nil {
 			project, err = runtimeProject(st, r, r.URL.Query().Get("projectId"))
 		}
 		if err != nil {

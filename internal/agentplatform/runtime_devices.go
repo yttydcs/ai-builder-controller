@@ -76,6 +76,18 @@ func (s *Server) runtimeDeviceLocked(st *state, r *http.Request, id string) (per
 	if terminal(source.Session.Status) || source.Session.Status == "closing" || source.Session.ArchivedAt != nil || source.WorktreeCleaned {
 		return d, view, missing()
 	}
+	if agent := st.ResidentAgents[source.Session.ResidentAgentID]; agent != nil && agent.ActiveSessionID == source.Session.ID {
+		for _, binding := range agent.BoundDevices {
+			if binding.DeviceID != id {
+				continue
+			}
+			if binding.OwnerID != d.OwnerID || !residentBindingAuthority(st, agent, binding.OwnerID) {
+				return d, view, missing()
+			}
+			view.Mode, view.Source = binding.Mode, "resident_agent"
+			return d, view, nil
+		}
+	}
 	if p := st.Projects[source.Session.ProjectID]; p != nil && manageable(projectRole(st, d.OwnerID, p.Project.ID)) {
 		for _, b := range p.BoundDevices {
 			if b.DeviceID == id {
@@ -236,7 +248,8 @@ func (s *Server) runtimeDevicesHTTP(w http.ResponseWriter, r *http.Request) {
 	var snapshot remoteSnapshot
 	var settings RemoteSettings
 	var request *RemoteRequest
-	var sourceID, mode string
+	var sourceID, mode, deviceOwner string
+	var cause healthEvent
 	var approval <-chan bool
 	var permissionID string
 	err := func() error {
@@ -272,11 +285,13 @@ func (s *Server) runtimeDevicesHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 200, map[string]any{"device": view, "hostKeyReady": remoteSettingsFor(st, id).SSHHostKeyFingerprint != ""})
 				return nil
 			}
+			deviceOwner = d.OwnerID
 			request, gated, summary, err = deviceRequest(view, action, input)
 			if err != nil {
 				return err
 			}
 			source = runtimeSource(st, r)
+			cause = (healthEvent{}).causedBy(source)
 			if source != nil {
 				sourceID = source.Session.ID
 				if gated && source.Session.ProjectID != "" && !editable(projectRole(st, source.Session.OwnerID, source.Session.ProjectID)) {
@@ -349,6 +364,9 @@ func (s *Server) runtimeDevicesHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}()
 	if err != nil {
+		if deviceOwner != "" && deviceConnectionFailure(err) {
+			s.deviceHealth(deviceOwner, id, "device.connection.failed", cause)
+		}
 		writeError(w, err)
 		return
 	}
@@ -379,6 +397,12 @@ func (s *Server) runtimeDevicesHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.runRuntimeDevice(r, id, sourceID, mode, settings, snapshot, request)
 	if err != nil {
+		var api *apiError
+		if deviceConnectionFailure(err) {
+			s.deviceHealth(deviceOwner, id, "device.connection.failed", cause)
+		} else if errors.As(err, &api) && api.status == 422 && action == "exec" {
+			s.deviceHealth(deviceOwner, id, "device.exec.failed", cause)
+		}
 		writeError(w, err)
 		return
 	}
@@ -654,7 +678,24 @@ func (s *Server) runRuntimeDevice(r *http.Request, id, sessionID, mode string, s
 			if result.ErrorCode != "" {
 				return nil, problem(422, result.ErrorCode, remoteErrorMessage(result.ErrorCode))
 			}
+			if result.ExitCode != nil && *result.ExitCode != 0 {
+				return nil, problem(422, "REMOTE_EXIT", "The device command exited unsuccessfully.")
+			}
 			return result.Result, nil
 		}
+	}
+}
+
+func deviceConnectionFailure(err error) bool {
+	var api *apiError
+	if !errors.As(err, &api) {
+		return false
+	}
+	switch api.code {
+	case "RELAY_OFFLINE", "HOST_KEY_UNKNOWN", "HOST_KEY_CHANGED", "HOST_KEY_UNAVAILABLE", "AUTH_FAILED",
+		"TIMEOUT", "CONNECTION_FAILED", "SSH_UNREACHABLE", "SSH_SESSION_FAILED", "SSH_CONNECTION_LOST":
+		return true
+	default:
+		return false
 	}
 }

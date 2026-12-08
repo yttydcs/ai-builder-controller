@@ -319,6 +319,12 @@ func (s *storageStore) processReplicaJob(job ReplicaJob) bool {
 			return true
 		}
 	}
+	reportFailure := false
+	defer func() {
+		if reportFailure && s.replicaFailure != nil {
+			s.replicaFailure(job.ImplID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index := slices.IndexFunc(s.registry.Jobs, func(j ReplicaJob) bool { return sameReplicaJob(j, job) })
@@ -335,7 +341,8 @@ func (s *storageStore) processReplicaJob(job ReplicaJob) bool {
 		slog.Error("Could not persist storage replica result", "implementation", impl.ID)
 		return true
 	}
-	return err != nil
+	reportFailure = err != nil
+	return reportFailure
 }
 
 func (s *storageStore) markVirtualReplica(implID string, job ReplicaJob, outcome error) error {

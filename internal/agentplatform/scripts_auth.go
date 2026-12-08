@@ -173,11 +173,34 @@ func (a moduleIdentity) scriptRole(st *state, owner, project string) string {
 	return projectRole(st, a.userID, project)
 }
 
+func (a moduleIdentity) systemRuntime(st *state) bool {
+	return a.session != nil && systemSession(st, a.session.Session) || a.run != nil && a.run.Scope == "system"
+}
+
+func (a moduleIdentity) systemAssetAccess(st *state) bool {
+	return a.token == nil && isSiteAdmin(st, a.userID) &&
+		(a.session == nil && a.run == nil || a.systemRuntime(st))
+}
+
+func (a moduleIdentity) scriptAccess(st *state, scope, owner, project string) (string, error) {
+	role := a.messageRole(st, scope, owner, project)
+	if role == "" {
+		if scope == "system" {
+			return "", siteAdminRequired()
+		}
+		return "", missing()
+	}
+	return role, nil
+}
+
 func (a moduleIdentity) canWrite() bool { return a.token == nil || a.token.Mode == "write" }
 
 func scriptRunAuthority(st *state, r ScriptRun) bool {
 	if st.Users[r.TriggeredByUser] == nil || st.Users[r.authorizedBy] == nil {
 		return false
+	}
+	if r.Scope == "system" {
+		return r.ProjectID == "" && isSiteAdmin(st, r.TriggeredByUser) && isSiteAdmin(st, r.authorizedBy)
 	}
 	if r.ProjectID == "" {
 		return r.TriggeredByUser == r.ownerID && r.authorizedBy == r.ownerID
@@ -193,7 +216,7 @@ func scriptSensitive(st *state, d ScriptDetail) bool {
 }
 
 func (a moduleIdentity) canEditScriptExecution(st *state, d ScriptDetail) bool {
-	role := a.scriptRole(st, d.OwnerID, d.ProjectID)
+	role := a.messageRole(st, d.Scope, d.OwnerID, d.ProjectID)
 	if !a.canWrite() || !editable(role) {
 		return false
 	}
@@ -216,4 +239,12 @@ func (a moduleIdentity) canEditScriptExecution(st *state, d ScriptDetail) bool {
 
 func scriptForbidden() error {
 	return problem(403, "SCRIPT_FORBIDDEN", "Your current script access does not permit this action.")
+}
+
+func eventAutomationScopes(event, target []string) []string {
+	scopes := intersectModuleScopes(event, target)
+	if scopes == nil {
+		return []string{"memory", "files", "tables", "messages", "scripts", "sessions"}
+	}
+	return scopes
 }

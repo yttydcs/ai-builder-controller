@@ -159,11 +159,21 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 	current := &record.Session
 	// Delayed durable outboxes retain useful history after a Node restart, but
 	// cannot revive a process already marked lost or closed by the controller.
-	live := !terminal(current.Status) && record.InstanceID == st.Machines[executionMachineID(record)].Machine.InstanceID
+	live := current.ArchivedAt == nil && !terminal(current.Status) && record.InstanceID == st.Machines[executionMachineID(record)].Machine.InstanceID
 	if worker := st.Machines[executionMachineID(record)]; live && worker.HiddenClusterID != "" {
 		worker.LastActiveAt = s.now().UTC()
 	}
 	switch incoming.Type {
+	case "worktree_not_needed":
+		execution := st.Machines[executionMachineID(record)]
+		loc := worktreeLocation(st, *current)
+		if !record.WorktreeIfGit || current.WorktreeBranch != "" || execution == nil || !execution.Machine.WorktreeIfGit ||
+			loc != nil && loc.Mode == "managed" {
+			return invalid("Unexpected worktree_not_needed event.")
+		}
+		current.Worktree = false
+		record.WorktreeIfGit = false
+		record.WorktreeSourceCwd = ""
 	case "worktree_ready":
 		var data struct {
 			Cwd    string `json:"cwd"`
@@ -225,6 +235,9 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 				}
 			}
 			if !pendingMessage && effectiveStatus != data.Status {
+				if data.Status != "error" {
+					record.FailureReported = false
+				}
 				switch {
 				case data.Status == "idle" && (record.TurnStarted || effectiveStatus == "running" || effectiveStatus == "waiting_permission"):
 					s.appendSessionLifecycle(record, incoming.EventID, "session.turn.completed", "Session turn completed")

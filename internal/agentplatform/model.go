@@ -30,6 +30,7 @@ type Machine struct {
 	K8sNodeConfig   *K8sNodeConfig        `json:"k8sNodeConfig,omitempty"`
 	K8sNodeStatus   *K8sNodeStatus        `json:"k8sNodeStatus,omitempty"`
 	WorkspaceProbe  bool                  `json:"workspaceProbe,omitempty"`
+	WorktreeIfGit   bool                  `json:"worktreeIfGit,omitempty"`
 	ScriptExecution bool                  `json:"scriptExecution,omitempty"`
 	AIBRuntime      bool                  `json:"aibRuntime,omitempty"`
 	CloudSkills     bool                  `json:"cloudSkills,omitempty"`
@@ -63,6 +64,9 @@ type Machine struct {
 }
 
 type Session struct {
+	ResidentScope        string            `json:"residentScope,omitempty"`
+	ResidentAgentID      string            `json:"residentAgentId,omitempty"`
+	ResidentEpoch        int64             `json:"residentEpoch,omitempty"`
 	PlatformArchived     bool              `json:"platformArchived,omitempty"`
 	ArchiveUpdatedAt     *time.Time        `json:"archiveUpdatedAt,omitempty"`
 	AutoApprove          bool              `json:"autoApprove,omitempty"`
@@ -141,6 +145,11 @@ type machineRecord struct {
 }
 
 type sessionRecord struct {
+	FailureReported           bool                             `json:"failureReported,omitempty"`
+	WorktreeIfGit             bool                             `json:"worktreeIfGit,omitempty"`
+	ResidentRoleKind          string                           `json:"residentRoleKind,omitempty"`
+	TaskKey                   string                           `json:"taskKey,omitempty"`
+	ResidentHandoff           string                           `json:"residentHandoff,omitempty"`
 	CatalogOpenID             string                           `json:"catalogOpenId,omitempty"`
 	CatalogGen                uint64                           `json:"catalogGen,omitempty"`
 	LastWorkerMachineID       string                           `json:"lastWorkerMachineId,omitempty"`
@@ -201,6 +210,8 @@ type PendingPermissionMeta struct {
 }
 
 type SessionMessageOutbox struct {
+	Severity       string                 `json:"severity,omitempty"`
+	RouteKey       string                 `json:"routeKey,omitempty"`
 	AnswerText     string                 `json:"answerText,omitempty"`
 	InteractionID  string                 `json:"interactionId,omitempty"`
 	IdempotencyKey string                 `json:"idempotencyKey,omitempty"`
@@ -257,28 +268,30 @@ type replay struct {
 }
 
 type state struct {
-	CatalogSeq        uint64                              `json:"catalogSeq,omitempty"`
-	CatalogRecords    map[string]*catalogRecord           `json:"catalogRecords,omitempty"`
-	SessionShares     map[string]*sessionShareRecord      `json:"sessionShares"`
-	AccountBindings   map[string]*MachineAccountBinding   `json:"accountBindings,omitempty"`
-	AccountSync       map[string]*accountSyncRecord       `json:"accountSync,omitempty"`
-	Remote            *remoteState                        `json:"remote,omitempty"`
-	ConfigurationSync map[string]*configurationSyncRecord `json:"configurationSync,omitempty"`
-	MachineSettings   map[string]*machineSettingsRecord   `json:"machineSettings,omitempty"`
-	BootstrapUserID   string                              `json:"bootstrapUserId,omitempty"`
-	Users             map[string]*userRecord              `json:"users"`
-	AccountSessions   map[string]accountSession           `json:"accountSessions"`
-	Projects          map[string]*projectRecord           `json:"projects"`
-	Locations         map[string]*ProjectLocation         `json:"locations"`
-	Invitations       map[string]*invitationRecord        `json:"invitations"`
-	Operations        map[string]*operationRecord         `json:"operations"`
-	ResourceSync      map[string]*resourceSyncRecord      `json:"resourceSync,omitempty"`
-	Version           int                                 `json:"version"`
-	Machines          map[string]*machineRecord           `json:"machines"`
-	Sessions          map[string]*sessionRecord           `json:"sessions"`
-	Commands          []*commandRecord                    `json:"commands"`
-	Enrollments       map[string]*enrollment              `json:"enrollments"`
-	Replays           map[string]replay                   `json:"replays"`
+	ResidentAgents         map[string]*ResidentAgentRecord     `json:"residentAgents,omitempty"`
+	ResidentMessageChanges []residentMessageChange             `json:"residentMessageChanges,omitempty"`
+	CatalogSeq             uint64                              `json:"catalogSeq,omitempty"`
+	CatalogRecords         map[string]*catalogRecord           `json:"catalogRecords,omitempty"`
+	SessionShares          map[string]*sessionShareRecord      `json:"sessionShares"`
+	AccountBindings        map[string]*MachineAccountBinding   `json:"accountBindings,omitempty"`
+	AccountSync            map[string]*accountSyncRecord       `json:"accountSync,omitempty"`
+	Remote                 *remoteState                        `json:"remote,omitempty"`
+	ConfigurationSync      map[string]*configurationSyncRecord `json:"configurationSync,omitempty"`
+	MachineSettings        map[string]*machineSettingsRecord   `json:"machineSettings,omitempty"`
+	BootstrapUserID        string                              `json:"bootstrapUserId,omitempty"`
+	Users                  map[string]*userRecord              `json:"users"`
+	AccountSessions        map[string]accountSession           `json:"accountSessions"`
+	Projects               map[string]*projectRecord           `json:"projects"`
+	Locations              map[string]*ProjectLocation         `json:"locations"`
+	Invitations            map[string]*invitationRecord        `json:"invitations"`
+	Operations             map[string]*operationRecord         `json:"operations"`
+	ResourceSync           map[string]*resourceSyncRecord      `json:"resourceSync,omitempty"`
+	Version                int                                 `json:"version"`
+	Machines               map[string]*machineRecord           `json:"machines"`
+	Sessions               map[string]*sessionRecord           `json:"sessions"`
+	Commands               []*commandRecord                    `json:"commands"`
+	Enrollments            map[string]*enrollment              `json:"enrollments"`
+	Replays                map[string]replay                   `json:"replays"`
 }
 
 func emptyState() state {

@@ -126,14 +126,18 @@ func (s *Server) messageRunsAPI(r *http.Request, a moduleIdentity, pattern strin
 	switch pattern {
 	case "GET /api/v1/messages/runs":
 		project := r.URL.Query().Get("projectId")
-		if _, err := messageScope(r.URL.Query().Get("scope"), project); err != nil {
+		scope, err := messageScope(r.URL.Query().Get("scope"), project)
+		if err != nil {
 			return 0, nil, err
 		}
-		if s.messageRole(a, a.userID, project) == "" {
+		if err := s.authorizeMessageScope(a, scope, project); err != nil {
+			return 0, nil, err
+		}
+		if s.messageRole(a, scope, a.userID, project) == "" {
 			return 0, nil, messageForbidden()
 		}
-		rows, err := db.Query(ctx, "SELECT "+batchRunFields+batchCounts+` WHERE r.project_id=$1 AND ($1<>'' OR r.owner_id=$2)
- ORDER BY r.created_at DESC,r.id LIMIT $3`, project, a.userID, messageLimit(r))
+		rows, err := db.Query(ctx, "SELECT "+batchRunFields+batchCounts+` WHERE r.project_id=$1 AND r.scope=$3 AND ($3<>'personal' OR r.owner_id=$2)
+ ORDER BY r.created_at DESC,r.id LIMIT $4`, project, a.userID, scope, messageLimit(r))
 		if err != nil {
 			return 0, nil, err
 		}
@@ -155,9 +159,6 @@ func (s *Server) messageRunsAPI(r *http.Request, a moduleIdentity, pattern strin
 			if err != nil {
 				return err
 			}
-			if s.messageRole(a, run.OwnerID, run.ProjectID) == "" {
-				return missing()
-			}
 			rows, err := tx.Query(ctx, "SELECT "+messageWorkItemFields+" FROM aib_work_items WHERE run_id=$1 ORDER BY item_key,id", id)
 			if err != nil {
 				return err
@@ -165,13 +166,25 @@ func (s *Server) messageRunsAPI(r *http.Request, a moduleIdentity, pattern strin
 			items, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (MessageWorkItem, error) { return scanMessageWorkItem(row) })
 			return err
 		})
-		return 200, map[string]any{"run": run, "items": items}, err
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := s.authorizeMessageScope(a, run.Scope, run.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		if s.messageRole(a, run.Scope, run.OwnerID, run.ProjectID) == "" {
+			return 0, nil, missing()
+		}
+		return 200, map[string]any{"run": run, "items": items}, nil
 	}
 	run, err := loadMessageRun(ctx, db, id)
 	if err != nil {
 		return 0, nil, err
 	}
-	role := s.messageRole(a, run.OwnerID, run.ProjectID)
+	if err := s.authorizeMessageScope(a, run.Scope, run.ProjectID); err != nil {
+		return 0, nil, err
+	}
+	role := s.messageRole(a, run.Scope, run.OwnerID, run.ProjectID)
 	if role == "" {
 		return 0, nil, missing()
 	}
@@ -192,7 +205,10 @@ func (s *Server) createMessageRun(ctx context.Context, a moduleIdentity, in mess
 	if err != nil {
 		return MessageBatchRun{}, err
 	}
-	if !editable(s.messageRole(a, a.userID, in.ProjectID)) || !allowsModule(a.allowedScopes(), "scripts") {
+	if err := s.authorizeMessageScope(a, scope, in.ProjectID); err != nil {
+		return MessageBatchRun{}, err
+	}
+	if !editable(s.messageRole(a, scope, a.userID, in.ProjectID)) || !allowsModule(a.allowedScopes(), "scripts") {
 		return MessageBatchRun{}, messageForbidden()
 	}
 	in.Name = strings.TrimSpace(in.Name)
@@ -210,8 +226,17 @@ func (s *Server) createMessageRun(ctx context.Context, a moduleIdentity, in mess
 	if err != nil {
 		return MessageBatchRun{}, err
 	}
-	if script.ProjectID != in.ProjectID || !editable(s.messageRole(a, script.OwnerID, script.ProjectID)) {
+	if script.Scope != scope || script.ProjectID != in.ProjectID || !editable(s.messageRole(a, script.Scope, script.OwnerID, script.ProjectID)) {
 		return MessageBatchRun{}, messageForbidden()
+	}
+	if script.Scope == "system" {
+		s.store.mu.Lock()
+		authorized := scriptRunAuthority(&s.store.state, ScriptRun{Scope: script.Scope, ProjectID: script.ProjectID,
+			TriggeredByUser: a.userID, ownerID: script.OwnerID, authorizedBy: script.AuthorizedBy})
+		s.store.mu.Unlock()
+		if !authorized {
+			return MessageBatchRun{}, messageForbidden()
+		}
 	}
 	if script.ConcurrencyPolicy == "cancel_previous" {
 		return MessageBatchRun{}, invalid("Batch targets require a script concurrency policy that preserves queued items.")
@@ -221,7 +246,7 @@ func (s *Server) createMessageRun(ctx context.Context, a moduleIdentity, in mess
 		if err != nil {
 			return MessageBatchRun{}, err
 		}
-		if route.ProjectID != in.ProjectID || !editable(s.messageRole(a, route.OwnerID, route.ProjectID)) {
+		if route.Scope != scope || route.ProjectID != in.ProjectID || !editable(s.messageRole(a, route.Scope, route.OwnerID, route.ProjectID)) {
 			return MessageBatchRun{}, messageForbidden()
 		}
 	}
@@ -250,6 +275,7 @@ func (s *Server) createMessageRun(ctx context.Context, a moduleIdentity, in mess
 		if !allowsModule(a.allowedScopes(), "tables") {
 			return MessageBatchRun{}, messageForbidden()
 		}
+		in.Scope = scope
 		run.SourceName, items, err = s.snapshotMessageTable(ctx, a, in)
 		if err != nil {
 			return MessageBatchRun{}, err

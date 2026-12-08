@@ -174,7 +174,7 @@ func NewServer(cfg Config) (*Server, error) {
 		_ = errors.Join(memories.close(), resources.lock.Close(), st.close())
 		return nil, err
 	}
-	s.storage, err = openStorageStore(cfg, &st.state, now)
+	s.storage, err = openStorageStore(cfg, &st.state, now, func(id string) { s.systemHealth("system.storage.error", "storage_implementation", id, "") })
 	if err != nil {
 		s.messages.close()
 		s.scripts.close()
@@ -324,6 +324,7 @@ func (s *Server) routes() {
 	s.projectRoutes()
 	s.sessionShareRoutes()
 	s.collaborationRoutes()
+	s.residentAgentRoutes()
 	s.inspectionRoutes()
 	s.resourceRoutes()
 	s.resourceSyncRoutes()
@@ -394,7 +395,15 @@ func (s *Server) cleanupRemovedProjectMember(r *http.Request) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
-	scriptErr := s.suspendMemberScripts(ctx, st, project, user)
+	var machines []string
+	for id, machine := range st.Machines {
+		if machine.Machine.OwnerID == user {
+			machines = append(machines, id)
+		}
+	}
+	s.store.mu.Unlock()
+	defer s.store.mu.Lock()
+	scriptErr := s.suspendMemberScripts(ctx, project, user, machines)
 	messageErr := s.suspendMemberSubscriptions(ctx, project, user)
 	if scriptErr != nil {
 		return scriptDBError(scriptErr)
@@ -421,6 +430,17 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 				}
 				return
 			}
+		}
+		if mutates && s.messages != nil && (pattern == "POST /api/v1/machines/{id}/sessions/{sessionId}/events" || pattern == "POST /api/v1/machines/{id}/heartbeat") {
+			// Run only after state and authorization locks have been released.
+			defer func() {
+				if !s.messages.outboxDirty.Load() {
+					return
+				}
+				if err := s.flushEventInboxes(r.Context()); err != nil {
+					s.messages.signalOutbox()
+				}
+			}()
 		}
 		if mutates && changesAuthorization(pattern) {
 			s.authFence.Lock()
@@ -563,10 +583,17 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 				_, _ = w.Write(encoded)
 				return
 			}
+			var previousMachine Machine
+			if pattern == "POST /api/v1/machines/{id}/heartbeat" {
+				previousMachine = s.store.state.Machines[r.PathValue("id")].Machine
+			}
 			if err := s.store.save(next, candidate); err != nil {
 				slog.Error("persist controller transaction", "error", err)
 				writeError(w, err)
 				return
+			}
+			if previousMachine.ID != "" && s.store.state.Machines[previousMachine.ID].HiddenClusterID == "" {
+				s.machineRecovered(previousMachine, s.store.state.Machines[previousMachine.ID].Machine)
 			}
 			s.storage.broker.prune(&s.store.state)
 			s.notifyRuntimeChanged()
@@ -755,7 +782,7 @@ func changesAuthorization(pattern string) bool {
 		return true
 	}
 	switch pattern {
-	case "PATCH /api/v1/projects/{id}", "PATCH /api/v1/projects/{id}/members/{userId}", "POST /api/v1/projects", "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/invitations/accept":
+	case "POST /api/v1/resident-agents/{id}/delete", "POST /api/v1/resident-agents/{id}/rollover", "PATCH /api/v1/projects/{id}", "PATCH /api/v1/projects/{id}/members/{userId}", "POST /api/v1/projects", "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/invitations/accept":
 		return true
 	}
 	return false

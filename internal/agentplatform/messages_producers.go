@@ -3,6 +3,7 @@ package agentplatform
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,22 +19,45 @@ func ensureAssetMessageSource(ctx context.Context, tx pgx.Tx, scope, project, ow
 	err = tx.QueryRow(ctx, `INSERT INTO aib_event_sources
  (id,scope,project_id,owner_id,name,kind,origin_kind,origin_ref,emitter_mode,created_at,updated_at)
  VALUES($1,$2,$3,$4,$5,'system',$6,$7,$8,$9,$9)
- ON CONFLICT(origin_kind,origin_ref) WHERE kind='system' AND origin_kind IN ('session','table','run') AND deleted_at IS NULL
+ ON CONFLICT(scope,project_id,(CASE WHEN scope='personal' THEN owner_id ELSE '' END),origin_kind,origin_ref)
+ WHERE kind='system' AND origin_kind IN ('session','table','run','resident_agent','system_health','project_health','machine','device','script') AND deleted_at IS NULL
  DO UPDATE SET name=EXCLUDED.name RETURNING id,name`, id, scope, project, owner, name, kind, ref, mode, now).Scan(&src.ID, &src.Name)
 	return src, err
 }
 
+func (d *messageStore) observesSession(rec *sessionRecord, eventType string) bool {
+	scope := sessionMessageScope(rec)
+	project, owner := rec.Session.ProjectID, rec.Session.OwnerID
+	return d.hasScopedConsumer(scope, "session", rec.Session.ID, project, owner, eventType) ||
+		rec.Session.ResidentAgentID != "" && d.hasScopedConsumer(scope, "resident_agent", rec.Session.ResidentAgentID, project, owner, eventType)
+}
+
 func (s *Server) appendSessionLifecycle(rec *sessionRecord, cause, eventType, title string) {
-	if !s.messages.hasActiveConsumer("session", rec.Session.ID, rec.Session.ProjectID, rec.Session.OwnerID, eventType) {
+	if eventType == "session.failed" {
+		if rec.FailureReported {
+			return
+		}
+		rec.FailureReported = true
+	}
+	project := rec.Session.ProjectID
+	if !s.messages.observesSession(rec, eventType) &&
+		!(project != "" && eventType == "session.failed" && s.messages.hasScopedConsumer("project", "project_health", project, project, "", eventType)) {
 		return
+	}
+	severity := ""
+	if eventType == "session.failed" {
+		severity = "error"
+		if rec.ResidentRoleKind == "healer" {
+			severity = "critical"
+		}
 	}
 	details := map[string]any{"status": rec.Session.Status}
 	if eventType == "session.failed" && rec.Session.Error != "" {
 		details["error"], _ = truncateUTF8Bytes(rec.Session.Error, 4096)
 	}
 	s.appendSessionOutbox(rec, SessionMessageOutbox{
-		Details: details,
-		Key:     eventType + ":" + rec.Session.ID + ":" + cause, Kind: eventType, Title: title,
+		Details: details, Severity: severity,
+		Key: eventType + ":" + rec.Session.ID + ":" + cause, Kind: eventType, Title: title,
 		CausationID: cause, AllowedScopes: sessionAutomationScopes(rec), CreatedAt: s.now().UTC(),
 		HopCount: sessionMessageHop(rec), RootEventID: rec.AutoRootEventID,
 	})
@@ -47,7 +71,11 @@ type agentMessageOptionInput struct {
 	ExternalAllowed *bool  `json:"externalAllowed"`
 }
 
+var routeKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_.:/-]{1,120}$`)
+
 type agentMessageInput struct {
+	RouteKey  string                    `json:"routeKey"`
+	Severity  string                    `json:"severity"`
 	EventType string                    `json:"eventType"`
 	Title     string                    `json:"title"`
 	Summary   string                    `json:"summary"`
@@ -60,8 +88,11 @@ func (s *Server) emitAgentMessage(r *http.Request, a moduleIdentity, raw []byte)
 	if err := decodeBody(raw, &in); err != nil {
 		return 0, nil, err
 	}
-	if in.EventType != "agent.question" && in.EventType != "agent.report" && in.EventType != "agent.notice" {
-		return 0, nil, invalid("Use agent.question, agent.report or agent.notice as eventType.")
+	if in.EventType != "agent.question" && in.EventType != "agent.report" && in.EventType != "agent.notice" && in.EventType != "agent.route" {
+		return 0, nil, invalid("Use agent.question, agent.report, agent.notice or agent.route as eventType.")
+	}
+	if !validEventSeverity(in.Severity) || in.RouteKey != "" && !routeKeyPattern.MatchString(in.RouteKey) {
+		return 0, nil, invalid("Invalid severity or routeKey.")
 	}
 	in.Title, in.Summary = strings.TrimSpace(in.Title), strings.TrimSpace(in.Summary)
 	if !label(in.Title, 2048) || !label(in.Summary, 8192) || len(in.Options) > 32 {
@@ -80,11 +111,18 @@ func (s *Server) emitAgentMessage(r *http.Request, a moduleIdentity, raw []byte)
 	}
 	ctx := r.Context()
 	sessionID := r.PathValue("id")
+	s.authFence.RLock()
+	defer s.authFence.RUnlock()
 	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.store.mu.Unlock()
+		}
+	}()
 	st := &s.store.state
 	rec := st.Sessions[sessionID]
-	if rec == nil || a.scriptRole(st, rec.Session.OwnerID, rec.Session.ProjectID) == "" {
+	if rec == nil || a.messageRole(st, sessionMessageScope(rec), rec.Session.OwnerID, rec.Session.ProjectID) == "" {
 		return 0, nil, missing()
 	}
 	if a.run != nil || a.userID != rec.Session.OwnerID || a.session != nil && a.session.Session.ID != sessionID ||
@@ -94,21 +132,22 @@ func (s *Server) emitAgentMessage(r *http.Request, a moduleIdentity, raw []byte)
 	if rec.Session.ArchivedAt != nil || terminal(rec.Session.Status) || rec.Session.Status == "closing" {
 		return 0, nil, conflict("This session can no longer emit messages.")
 	}
-	observed := s.messages.hasActiveConsumer("session", sessionID, rec.Session.ProjectID, rec.Session.OwnerID, in.EventType)
+	scope := sessionMessageScope(rec)
+	observed := s.messages.observesSession(rec, in.EventType)
 	actionable := in.EventType == "agent.question" || len(in.Options) != 0
 	if !observed && !actionable {
 		return 201, map[string]any{}, nil
 	}
 
 	now := s.now().UTC()
-	scope, err := messageScope("", rec.Session.ProjectID)
-	if err != nil {
-		return 0, nil, err
-	}
-	snap := pendingOutboxSnapshot{sessionID: sessionID, projectID: rec.Session.ProjectID, ownerID: rec.Session.OwnerID, title: rec.Session.Title}
+	snap := pendingOutboxSnapshot{sessionID: sessionID, projectID: rec.Session.ProjectID, ownerID: rec.Session.OwnerID, title: rec.Session.Title, residentID: rec.Session.ResidentAgentID}
+	scopes := intersectModuleScopes(a.allowedScopes(), sessionAutomationScopes(rec))
+	hop, root := sessionMessageHop(rec), rec.AutoRootEventID
+	s.store.mu.Unlock()
+	locked = false
 	var item MessageInteraction
 	result := map[string]any{}
-	err = pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
 		ref, err := newID("agentmsg_")
 		if err != nil {
 			return err
@@ -137,8 +176,8 @@ func (s *Server) emitAgentMessage(r *http.Request, a moduleIdentity, raw []byte)
 		}
 		if observed {
 			outbox := SessionMessageOutbox{Key: ref, RequestID: ref, Title: in.Title, Details: in.Details, Options: options,
-				CreatedAt: now, AllowedScopes: intersectModuleScopes(a.allowedScopes(), sessionAutomationScopes(rec)),
-				HopCount: sessionMessageHop(rec), RootEventID: rec.AutoRootEventID}
+				CreatedAt: now, Severity: in.Severity, RouteKey: in.RouteKey, AllowedScopes: scopes,
+				HopCount: hop, RootEventID: root}
 			e, err := s.emitSessionMessage(ctx, tx, snap, scope, id, in.EventType, outbox, in.Summary)
 			if err != nil {
 				return err

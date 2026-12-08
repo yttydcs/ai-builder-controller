@@ -39,7 +39,7 @@ func (s *Server) startFeishuIdentityChallenge(ctx context.Context, a moduleIdent
 	if err != nil {
 		return 0, nil, err
 	}
-	if s.messageRole(a, c.OwnerID, c.ProjectID) == "" {
+	if s.messageRole(a, c.Scope, c.OwnerID, c.ProjectID) == "" {
 		return 0, nil, missing()
 	}
 	cfg, err := s.channelConfiguration(c)

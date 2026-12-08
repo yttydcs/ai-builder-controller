@@ -26,6 +26,10 @@ func (s *Server) resolveReferences(st *state, userID string, record *sessionReco
 	if err != nil {
 		return nil, err
 	}
+	return s.resolveReferencesWithEvents(st, userID, record, refs, grant, events)
+}
+
+func (s *Server) resolveReferencesWithEvents(st *state, userID string, record *sessionRecord, refs []ResourceReference, grant bool, events map[string]ResourceReference) ([]ResourceReference, error) {
 	out := []ResourceReference{}
 	seen := map[string]bool{}
 	for _, input := range refs {
@@ -158,7 +162,7 @@ func (s *Server) loadEventReferences(st *state, user, project string, refs []Res
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	rows, err := s.messages.pg.Query(ctx, `SELECT e.id,e.summary,s.name,s.owner_id,s.project_id
+	rows, err := s.messages.pg.Query(ctx, `SELECT e.id,e.summary,s.name,s.owner_id,s.project_id,s.scope
 		FROM aib_events e JOIN aib_event_sources s ON s.id=e.source_id WHERE e.id=ANY($1)`, ids)
 	if err != nil {
 		return nil, messageDBError(err)
@@ -168,11 +172,11 @@ func (s *Server) loadEventReferences(st *state, user, project string, refs []Res
 	out := map[string]ResourceReference{}
 	for rows.Next() {
 		var ref ResourceReference
-		var owner, sourceProject string
-		if err = rows.Scan(&ref.ID, &ref.Label, &ref.Sublabel, &owner, &sourceProject); err != nil {
+		var owner, sourceProject, scope string
+		if err = rows.Scan(&ref.ID, &ref.Label, &ref.Sublabel, &owner, &sourceProject, &scope); err != nil {
 			return nil, messageDBError(err)
 		}
-		if a.scriptRole(st, owner, sourceProject) != "" {
+		if a.messageRole(st, scope, owner, sourceProject) != "" {
 			ref.Kind = "event"
 			ref.Label, _ = truncateUTF8Bytes(ref.Label, 2048)
 			out[ref.ID] = ref

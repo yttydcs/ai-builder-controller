@@ -20,12 +20,15 @@ func (s *Server) listSessions(st *state, r *http.Request, raw []byte) (int, any,
 	}
 	for _, id := range sortedKeys(st.Sessions) {
 		record := st.Sessions[id]
-		if projectID != "" && record.Session.ProjectID != projectID {
+		if projectID != "" && record.Session.ProjectID != projectID || systemSession(st, record.Session) && !isSiteAdmin(st, userID) {
 			continue
 		}
 		var share *sessionShareRecord
 		if record.Session.OwnerID != userID {
-			share, _, _ = s.selectProjectShare(st, userID, record.Session, index)
+			share = residentSessionShare(st, userID, record.Session)
+			if share == nil {
+				share, _, _ = s.selectProjectShare(st, userID, record.Session, index)
+			}
 			if share == nil {
 				continue
 			}
@@ -48,6 +51,10 @@ func (s *Server) getSession(st *state, r *http.Request, raw []byte) (int, any, e
 }
 
 func (s *Server) openSession(st *state, r *http.Request, raw []byte) (int, any, error) {
+	return s.openSessionWithParent(st, r, raw, nil)
+}
+
+func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, parent *sessionRecord) (int, any, error) {
 	var input struct {
 		AutoApprove          *bool             `json:"autoApprove,omitempty"`
 		Worktree             *bool             `json:"worktree,omitempty"`
@@ -71,10 +78,15 @@ func (s *Server) openSession(st *state, r *http.Request, raw []byte) (int, any, 
 	if len(input.UncommittedPatch) > 512<<10 {
 		return 0, nil, invalid("uncommittedPatch exceeds 512 KiB.")
 	}
+	systemHandoff := false
 	if input.HandoffFromSessionID != "" {
 		source := st.Sessions[input.HandoffFromSessionID]
 		if source == nil || !s.canReadSession(st, actor(r).UserID, source.Session) {
 			return 0, nil, missing()
+		}
+		systemHandoff = systemSession(st, source.Session)
+		if systemHandoff && input.ProjectID != "" {
+			return 0, nil, systemSessionShareDenied()
 		}
 	}
 	if !safeID(input.MachineID) || !safeID(input.HarnessID) || !label(input.Title, 256) || !bounded(input.ResumeSessionID, maxNativeSessionIDChars) || strings.ContainsAny(input.ResumeSessionID, "\r\n\t") {
@@ -82,6 +94,10 @@ func (s *Server) openSession(st *state, r *http.Request, raw []byte) (int, any, 
 	}
 	if input.ProjectID != "" && !safeID(input.ProjectID) || input.ModelID != "" && !label(input.ModelID, 256) {
 		return 0, nil, invalid("Invalid project or model selection.")
+	}
+	systemResume := systemNativeSession(st, input.MachineID, input.ResumeSessionID)
+	if systemResume && (input.ProjectID != "" || !isSiteAdmin(st, actor(r).UserID)) {
+		return 0, nil, systemNativeSessionDenied()
 	}
 	m := st.Machines[input.MachineID]
 	if m == nil {
@@ -130,9 +146,29 @@ func (s *Server) openSession(st *state, r *http.Request, raw []byte) (int, any, 
 	}
 	record.EverAutoApproved = record.Session.AutoApprove
 	st.Sessions[id] = record
+	if systemHandoff || systemResume || parent != nil && systemSession(st, parent.Session) {
+		record.Session.ResidentScope = "system"
+	}
+	if parent != nil {
+		record.Session.ParentSessionID, record.Session.DelegationDepth = parent.Session.ID, parent.Session.DelegationDepth+1
+		if parent.AutomationScopes != nil || parent.AutoRootEventID != "" {
+			record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount = parent.AutomationScopes, parent.AutoRootEventID, parent.AutoHopCount+1
+		}
+	}
+	if seed, _ := r.Context().Value(residentOpenKey{}).(*residentOpenSeed); seed != nil && seed.agent != nil {
+		record.Session.Role, record.Session.ResidentAgentID, record.Session.ResidentEpoch = "superagent", seed.agent.ID, seed.agent.Epoch+1
+		record.ResidentRoleKind = seed.agent.RoleKind
+		if seed.agent.Scope == "system" {
+			record.Session.ResidentScope = "system"
+		}
+		if seed.scopes != nil || seed.root != "" {
+			record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount = seed.scopes, seed.root, seed.hop
+		}
+	}
 	record.Session.HandoffFromSessionID = input.HandoffFromSessionID
 	record.HandoffPending = input.HandoffFromSessionID != ""
 	record.Session.ConfigOptions = input.ConfigOptions
+	record.WorktreeIfGit, _ = r.Context().Value(unattendedWorktreeKey{}).(bool)
 	if input.Worktree != nil {
 		record.Session.Worktree = *input.Worktree
 	} else if input.ResumeSessionID == "" && runtimeSource(st, r) == nil {
@@ -436,7 +472,9 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	if len(cloudSkills) > 0 && !targetSupportsCloudSkills {
 		prompt = inlineCloudSkillFallbackPrompt(cloudSkills, inlineSkillMD) + prompt
 	}
-	if record.HandoffPending {
+	if record.ResidentHandoff != "" {
+		prompt = record.ResidentHandoff + prompt
+	} else if record.HandoffPending {
 		source := st.Sessions[record.Session.HandoffFromSessionID]
 		if source == nil || !s.canReadSession(st, record.Session.OwnerID, source.Session) {
 			return 0, nil, missing()
@@ -450,6 +488,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	if len(input.References) > 0 {
 		prompt = s.referencePrompt(st, actor(r).UserID, input.References) + prompt
 	}
+	prompt = residentRolePrompt(st, record) + prompt
 	autoApprove := record.Session.AutoApprove
 	if input.AutoApprove != nil {
 		autoApprove = *input.AutoApprove
@@ -464,7 +503,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	if input.AutoApprove != nil || autoApprove {
 		payload["autoApprove"] = autoApprove
 	}
-	if m.Machine.AIBRuntime || eventData["senderName"] != nil || len(cloudSkills) > 0 {
+	if m.Machine.AIBRuntime || record.Session.ResidentAgentID != "" || eventData["senderName"] != nil || len(cloudSkills) > 0 {
 		payload["controllerMessage"] = true
 	}
 	if input.ModelID != "" {
@@ -499,6 +538,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 		}
 	}
 	record.HandoffPending = false
+	record.ResidentHandoff = ""
 	if input.AutoApprove != nil {
 		record.EverAutoApproved = record.EverAutoApproved || record.Session.AutoApprove || autoApprove
 		record.Session.AutoApprove = autoApprove
@@ -569,7 +609,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 		}
 		record.PendingPoolSwitch.MessagePayload["controllerMessage"] = true
 	}
-	if allocated || m.Machine.AIBRuntime || len(eventData) > 0 || len(input.Attachments) > 0 || len(cloudSkills) > 0 {
+	if allocated || m.Machine.AIBRuntime || record.Session.ResidentAgentID != "" || len(eventData) > 0 || len(input.Attachments) > 0 || len(cloudSkills) > 0 {
 		if eventData == nil {
 			eventData = map[string]any{}
 		}
@@ -601,6 +641,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	record.TurnStarted = false
 	if record.Session.Status != "error" {
 		record.Session.Status = "running"
+		record.FailureReported = false
 	}
 	record.Session.ArchivedAt = nil
 	record.Session.UpdatedAt = s.now().UTC()
@@ -801,6 +842,10 @@ func (s *Server) archiveSession(st *state, r *http.Request, raw []byte) (int, an
 	if sessionBusy(record.Session.Status) {
 		return 0, nil, conflict("Stop the current reply before archiving this session.")
 	}
+	return s.archiveSessionRecord(st, record)
+}
+
+func (s *Server) archiveSessionRecord(st *state, record *sessionRecord) (int, any, error) {
 	if record.Session.ArchivedAt != nil {
 		return 200, s.sessionReadView(record), nil
 	}
@@ -815,7 +860,7 @@ func (s *Server) archiveSession(st *state, r *http.Request, raw []byte) (int, an
 	}
 	clear(record.PendingPermissions)
 	m := st.Machines[executionMachineID(record)]
-	if !terminal(record.Session.Status) && !record.Hibernated && machineOnline(m.Machine, now) && record.InstanceID == m.Machine.InstanceID {
+	if m != nil && !terminal(record.Session.Status) && !record.Hibernated && machineOnline(m.Machine, now) && record.InstanceID == m.Machine.InstanceID {
 		command, err := s.queue(st, record, "reclaim", map[string]any{})
 		if err != nil {
 			return 0, nil, err
@@ -826,7 +871,7 @@ func (s *Server) archiveSession(st *state, r *http.Request, raw []byte) (int, an
 			record.Hibernated = true
 		}
 	}
-	if record.Session.Worktree && !record.WorktreeCleaned && record.Session.WorktreeBranch != "" && machineOnline(m.Machine, now) {
+	if record.Session.Worktree && !record.WorktreeCleaned && record.Session.WorktreeBranch != "" && m != nil && machineOnline(m.Machine, now) {
 		if _, err := s.queueWorktreeCleanup(st, record, map[string]any{"cwd": record.Session.Cwd, "branch": record.Session.WorktreeBranch, "force": false}); err != nil {
 			return 0, nil, err
 		}

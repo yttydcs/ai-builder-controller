@@ -27,9 +27,16 @@ func (s *Server) initClusters() {
 			}
 			s.store.mu.Lock()
 			clusterIDs := []string{}
+			var offline []Machine
 			nodeIDs := []string{}
 			for _, id := range sortedKeys(s.store.state.Machines) {
 				rec := s.store.state.Machines[id]
+				if rec.HiddenClusterID == "" && rec.Machine.Kind != "kubernetes_cluster" && rec.Machine.Online && !rec.Machine.Revoked && !machineOnline(rec.Machine, s.now()) {
+					rec.Machine.Online = false
+					if s.messages.observesMachine(rec.Machine, "machine.offline") {
+						offline = append(offline, rec.Machine)
+					}
+				}
 				if rec.Machine.Kind == "kubernetes_cluster" {
 					clusterIDs = append(clusterIDs, id)
 				} else if rec.Machine.K8sNodeConfig != nil && (rec.K8sNodeNeedsReconcile || len(rec.K8sNodeTokenCipher) > 0 || (rec.Machine.Revoked && !rec.K8sNodeWorkloadDeleted)) {
@@ -37,6 +44,9 @@ func (s *Server) initClusters() {
 				}
 			}
 			s.store.mu.Unlock()
+			for _, m := range offline {
+				s.machineHealth(m, "machine.offline", "error", "offline:"+m.LastSeen.Format(time.RFC3339Nano))
+			}
 			for _, id := range clusterIDs {
 				if s.clusterContext.Err() != nil {
 					return
@@ -185,7 +195,13 @@ func (s *Server) clusterPodSpec(m *machineRecord, worker, pod string, resolvedEn
 	c := m.Machine.ClusterConfig
 	return RemoteClusterPodSpec{ClusterMachineID: m.Machine.ID, WorkerID: worker, PodName: pod, Namespace: c.Namespace, Image: c.Image, ImagePullPolicy: c.ImagePullPolicy, ControllerURL: c.ControllerURL, Env: resolvedEnv, WorkspaceStorage: c.WorkspaceStorage, StorageClassName: c.StorageClassName, StorageSizeGiB: c.StorageSizeGiB, SharedWorkspace: c.MaxReplicas > 1}
 }
-func (s *Server) reconcileCluster(ctx context.Context, id string) error {
+func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr error) {
+	defer func() {
+		if resultErr != nil && ctx.Err() == nil {
+			s.systemHealth("system.cluster.error", "machine", id, "")
+		}
+	}()
+
 	s.clusterMu.Lock()
 	defer s.clusterMu.Unlock()
 	tasks := []clusterPodTask{}
@@ -227,6 +243,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) error {
 			spec := s.clusterPodSpec(m, p.WorkerID, p.PodName, resolvedEnv)
 			if !p.Failed && now.Sub(p.CreatedAt) >= 90*time.Second {
 				p.Failed, p.LastError = true, "Worker Pod 在 90 秒内未注册就绪"
+				s.systemHealth("system.cluster.error", "machine", id, "worker-timeout:"+workerID)
 			}
 			if m.Machine.Revoked || p.Failed {
 				if e := next.Enrollments[p.EnrollmentHash]; e != nil {

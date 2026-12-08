@@ -50,13 +50,16 @@ func (s *Server) refreshUnchangedHeartbeat(st *state, r *http.Request, raw []byt
 	if err != nil {
 		return false, err
 	}
-	if old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
+	if old.WorktreeIfGit != input.WorktreeIfGit || old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
 		return false, nil
 	}
 	m.Machine.LastSeen = s.now().UTC()
 	m.Machine.Resources = input.Resources
 	m.Machine.NodeStorage, m.Machine.Storage = input.NodeStorage, input.Storage
 	m.Machine.Online = true
+	if m.HiddenClusterID == "" {
+		s.machineRecovered(old, m.Machine)
+	}
 	return true, nil
 }
 
@@ -119,6 +122,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		NodeStorage     bool               `json:"nodeStorage,omitempty"`
 		Storage         *NodeStorageReport `json:"storage,omitempty"`
 		WorkspaceProbe  bool               `json:"workspaceProbe,omitempty"`
+		WorktreeIfGit   bool               `json:"worktreeIfGit,omitempty"`
 		ScriptExecution bool               `json:"scriptExecution,omitempty"`
 		AIBRuntime      bool               `json:"aibRuntime,omitempty"`
 		CloudSkills     bool               `json:"cloudSkills,omitempty"`
@@ -145,7 +149,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	if !label(input.Name, 128) {
 		return 0, nil, invalid("A bounded machine name is required.")
 	}
-	report := report{ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
+	report := report{ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, WorktreeIfGit: input.WorktreeIfGit, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
 	report.NodeStorage, report.Storage = input.NodeStorage, input.Storage
 	if err := validateReport(report); err != nil {
 		return 0, nil, invalid(err.Error())
@@ -173,7 +177,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		rec.Machine.Capacity = input.Capacity
 		rec.Machine.Roots = input.Roots
 		rec.Machine.Harnesses = input.Harnesses
-		rec.Machine.WorkspaceProbe = input.WorkspaceProbe
+		rec.Machine.WorkspaceProbe, rec.Machine.WorktreeIfGit = input.WorkspaceProbe, input.WorktreeIfGit
 		rec.Machine.AIBRuntime = input.AIBRuntime
 		rec.Machine.CloudSkills = input.CloudSkills
 		rec.Machine.ScriptExecution = input.ScriptExecution
@@ -203,7 +207,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	}
 	m := Machine{ControllerURL: strings.TrimSuffix(input.ControllerURL, "/"), OwnerID: e.OwnerID, ID: id, Name: input.Name, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, LastSeen: s.now().UTC(), Online: true}
 	st.Machines[id] = &machineRecord{Machine: m, TokenHash: digest([]byte(token))}
-	st.Machines[id].Machine.WorkspaceProbe = input.WorkspaceProbe
+	st.Machines[id].Machine.WorkspaceProbe, st.Machines[id].Machine.WorktreeIfGit = input.WorkspaceProbe, input.WorktreeIfGit
 	st.Machines[id].Machine.AIBRuntime = input.AIBRuntime
 	st.Machines[id].Machine.CloudSkills = input.CloudSkills
 	st.Machines[id].Machine.ScriptExecution = input.ScriptExecution
@@ -317,6 +321,7 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 	m.Machine.NodeStorage, m.Machine.Storage = input.NodeStorage, input.Storage
 	m.Machine.Harnesses = input.Harnesses
 	m.Machine.WorkspaceProbe, m.Machine.AIBRuntime, m.Machine.CloudSkills = input.WorkspaceProbe, input.AIBRuntime, input.CloudSkills
+	m.Machine.WorktreeIfGit = input.WorktreeIfGit
 	m.Machine.ScriptExecution = input.ScriptExecution
 	s.scripts.signal()
 	m.Machine.ResourceSync = input.ResourceSync
@@ -678,6 +683,9 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			}
 			record.Result = &result
 			op := st.AccountSync[record.Command.ID]
+			if op != nil && op.Operation.Status == "failed" {
+				s.machineHealth(st.Machines[record.Command.MachineID].Machine, "machine.sync.failed", "warning", record.Command.ID)
+			}
 			ok := op != nil && op.Operation.Status == "succeeded" && op.Operation.Result != nil && op.Operation.Result.Supported && op.Operation.Result.Applied
 			if err := s.advanceCatalogProbe(st, record, ok); err != nil {
 				return 0, nil, err
@@ -728,8 +736,12 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 				return 0, nil, err
 			}
 			record.Result = &result
-			if sync := st.ResourceSync[record.Command.ID]; sync != nil && sync.Operation.Status == "succeeded" {
-				invalidateAccountCatalog(st, sync.Operation.MachineID, sync.Operation.HarnessID)
+			if sync := st.ResourceSync[record.Command.ID]; sync != nil {
+				if sync.Operation.Status == "succeeded" {
+					invalidateAccountCatalog(st, sync.Operation.MachineID, sync.Operation.HarnessID)
+				} else if sync.Operation.Status == "failed" {
+					s.machineHealth(st.Machines[record.Command.MachineID].Machine, "machine.sync.failed", "warning", record.Command.ID)
+				}
 			}
 			if err := s.advanceConfigurationSync(st, st.ResourceSync[record.Command.ID]); err != nil {
 				return 0, nil, err
@@ -749,6 +761,9 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 					loc.SyncStatus, loc.LastSyncedAt = "ready", &now
 				} else {
 					loc.SyncStatus = "failed"
+					if loc.Mode == "managed" {
+						s.projectHealth(loc.ProjectID, "project.repo.sync_failed", "error", "location", loc.ID, record.Command.ID)
+					}
 				}
 			}
 			record.Result = &result

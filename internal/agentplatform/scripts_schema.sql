@@ -46,3 +46,8 @@ ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS triggered_by_session_id TEX
 ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS queue_priority SMALLINT NOT NULL DEFAULT 0;
 UPDATE aib_script_runs SET queue_priority=-1 WHERE status='queued' AND triggered_by_kind='batch' AND queue_priority=0;
 CREATE INDEX IF NOT EXISTS aib_script_runs_queued_priority ON aib_script_runs(script_id,queue_priority DESC,enqueue_seq) WHERE status='queued';
+
+ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '';
+UPDATE aib_script_runs r SET scope='system'
+WHERE r.scope='' AND r.project_id='' AND
+    (r.definition->>'scope'='system' OR EXISTS (SELECT 1 FROM aib_scripts s WHERE s.id=r.script_id AND s.scope='system'));

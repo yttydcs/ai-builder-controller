@@ -24,7 +24,7 @@ type eventSubscriptionInput struct {
 
 func authorizeSubscriptionModule(a moduleIdentity, target string) error {
 	switch target {
-	case "session":
+	case "session", "resident_agent":
 		if a.token != nil || a.run != nil || a.allowedScopes() != nil {
 			return problem(403, "SESSION_SUBSCRIPTION_OWNER_REQUIRED", "Authorize session subscriptions from a personal account or its session runtime.")
 		}
@@ -47,9 +47,13 @@ func authorizeSubscriptionModule(a moduleIdentity, target string) error {
 func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src EventSource, sub EventSubscription, raw []byte, remove bool) (int, any, error) {
 	db := s.messages.pg
 	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
-	st := &s.store.state
-	role := a.scriptRole(st, src.OwnerID, src.ProjectID)
+	snapshot, err := cloneState(s.store.state)
+	s.store.mu.Unlock()
+	if err != nil {
+		return 0, nil, err
+	}
+	st := &snapshot
+	role := a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID)
 	if !editable(role) {
 		return 0, nil, messageForbidden()
 	}
@@ -146,7 +150,7 @@ func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src E
 		}
 		return 201, map[string]any{"subscription": sub}, err
 	}
-	_, err := db.Exec(ctx, `UPDATE aib_event_subscriptions SET name=$2,enabled=$3,filter=$4,target_config=$5,updated_at=$6,authorized_by=$7,paused_auth=$8,allowed_scopes=$9 WHERE id=$1`,
+	_, err = db.Exec(ctx, `UPDATE aib_event_subscriptions SET name=$2,enabled=$3,filter=$4,target_config=$5,updated_at=$6,authorized_by=$7,paused_auth=$8,allowed_scopes=$9 WHERE id=$1`,
 		sub.ID, sub.Name, sub.Enabled, sub.Filter, sub.eventTargetConfig.stored(), sub.UpdatedAt, sub.authorizedBy, sub.Status == "paused_auth", sub.allowedScopes)
 	if err == nil {
 		s.messages.refreshConsumerIndexAfterWrite(ctx)
@@ -154,52 +158,85 @@ func (s *Server) changeSubscription(ctx context.Context, a moduleIdentity, src E
 	return 200, map[string]any{"subscription": sub}, err
 }
 
+type messageTargetAsset struct {
+	name, scope, owner, project, scriptAuthor string
+	channel                                   MessageChannel
+}
+
+func (s *Server) loadMessageTargetAsset(ctx context.Context, db tableDB, sub EventSubscription) (messageTargetAsset, error) {
+	switch sub.TargetKind {
+	case "script":
+		d, err := loadScript(ctx, db, sub.TargetID, false)
+		return messageTargetAsset{name: d.Name, scope: d.Scope, owner: d.OwnerID, project: d.ProjectID, scriptAuthor: d.AuthorizedBy}, err
+	case "table":
+		if s.tables == nil {
+			return messageTargetAsset{}, tablesUnconfigured()
+		}
+		t, err := loadTable(ctx, db, sub.TargetID, false)
+		return messageTargetAsset{name: t.Name, scope: t.Scope, owner: t.OwnerID, project: t.ProjectID}, err
+	case "channel":
+		c, err := loadMessageChannel(ctx, db, sub.TargetID, false)
+		return messageTargetAsset{name: c.Name, scope: c.Scope, owner: c.OwnerID, project: c.ProjectID, channel: c}, err
+	case "session", "resident_agent":
+		return messageTargetAsset{}, nil
+	default:
+		return messageTargetAsset{}, invalid("Choose session, resident agent, script, table or channel as the target.")
+	}
+}
+
 func (s *Server) subscriptionTarget(ctx context.Context, st *state, db tableDB, src EventSource, sub EventSubscription) (string, error) {
+	asset, err := s.loadMessageTargetAsset(ctx, db, sub)
+	if err != nil {
+		return "", err
+	}
+	return authorizeMessageTarget(st, src, sub, asset)
+}
+
+func authorizeMessageTarget(st *state, src EventSource, sub EventSubscription, asset messageTargetAsset) (string, error) {
 	user := sub.authorizedBy
 	a := moduleIdentity{userID: user, project: &src.ProjectID}
-	if st.Users[user] == nil || !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+	if st.Users[user] == nil || !editable(a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID)) {
 		return "", messageForbidden()
 	}
+	canTarget := func(scope, owner, project string) bool {
+		if src.Scope == "system" && scope == "project" {
+			return editable(projectRole(st, user, project))
+		}
+		return scope == src.Scope && project == src.ProjectID && editable(a.messageRole(st, scope, owner, project))
+	}
 	switch sub.TargetKind {
+	case "resident_agent":
+		resident := st.ResidentAgents[sub.TargetID]
+		if resident == nil {
+			return "", missing()
+		}
+		if !canTarget(resident.Scope, resident.OwnerID, resident.ProjectID) {
+			return "", messageForbidden()
+		}
+		return resident.Name, nil
 	case "session":
 		r := st.Sessions[sub.TargetID]
-		if r == nil || r.Session.OwnerID != user || r.Session.ProjectID != src.ProjectID || r.Session.ArchivedAt != nil || r.WorktreeCleaned {
+		if r == nil || !canTarget(sessionMessageScope(r), r.Session.OwnerID, r.Session.ProjectID) ||
+			src.Scope != "system" && r.Session.OwnerID != user || r.Session.ArchivedAt != nil || r.WorktreeCleaned {
 			return "", messageForbidden()
 		}
 		return r.Session.Title, nil
 	case "script":
-		d, err := loadScript(ctx, db, sub.TargetID, false)
-		if err != nil {
-			return "", err
-		}
-		if !editable(a.scriptRole(st, d.OwnerID, d.ProjectID)) || d.ProjectID != "" && !editable(projectRole(st, d.AuthorizedBy, d.ProjectID)) {
+		if !canTarget(asset.scope, asset.owner, asset.project) ||
+			asset.scope == "system" && !isSiteAdmin(st, asset.scriptAuthor) ||
+			asset.project != "" && !editable(projectRole(st, asset.scriptAuthor, asset.project)) {
 			return "", messageForbidden()
 		}
-		return d.Name, nil
 	case "table":
-		if s.tables == nil {
-			return "", tablesUnconfigured()
-		}
-		t, err := loadTable(ctx, db, sub.TargetID, false)
-		if err != nil {
-			return "", err
-		}
-		if !editable(a.scriptRole(st, t.OwnerID, t.ProjectID)) {
+		if !canTarget(asset.scope, asset.owner, asset.project) {
 			return "", messageForbidden()
 		}
-		return t.Name, nil
 	case "channel":
-		c, err := loadMessageChannel(ctx, db, sub.TargetID, false)
-		if err != nil {
-			return "", err
-		}
-		if !c.Enabled || !c.OutboundEnabled || !editable(a.scriptRole(st, c.OwnerID, c.ProjectID)) {
+		if !asset.channel.Enabled || !asset.channel.OutboundEnabled || !canTarget(asset.scope, asset.owner, asset.project) {
 			return "", messageForbidden()
 		}
-		return c.Name, nil
-	default:
-		return "", invalid("Choose session, script, table or channel as the subscription target.")
 	}
+	return asset.name, nil
 }
 
 func (s *Server) suspendMemberSubscriptions(ctx context.Context, project, user string) error {
@@ -252,7 +289,7 @@ func (s *Server) createStandardMessageTable(ctx context.Context, a moduleIdentit
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	st := &s.store.state
-	if !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+	if !editable(a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID)) {
 		return 0, nil, messageForbidden()
 	}
 	actor := tableActor{userID: a.userID, roles: tableProjectRoles(st, a.userID), runtimeProject: a.project}

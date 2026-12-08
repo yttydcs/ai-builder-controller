@@ -16,16 +16,16 @@ import (
 // The published index is immutable. Personal routes always include the owner
 // in their lookup key, and an empty event type represents an unfiltered source.
 type messageConsumerKey struct {
-	kind, ref, project, owner, eventType string
+	scope, kind, ref, project, owner, eventType string
 }
 
 type messageConsumerIndex map[messageConsumerKey]struct{}
 
-func (idx messageConsumerIndex) add(kind, ref, project, owner string, eventTypes []string) {
-	if project != "" {
+func (idx messageConsumerIndex) add(scope, kind, ref, project, owner string, eventTypes []string) {
+	if scope != "personal" {
 		owner = ""
 	}
-	key := messageConsumerKey{kind: kind, ref: ref, project: project, owner: owner}
+	key := messageConsumerKey{scope: scope, kind: kind, ref: ref, project: project, owner: owner}
 	if len(eventTypes) == 0 {
 		idx[key] = struct{}{}
 	}
@@ -44,7 +44,7 @@ func (d *messageStore) refreshConsumerIndex(ctx context.Context) error {
 	}
 	d.consumerRefreshMu.Lock()
 	defer d.consumerRefreshMu.Unlock()
-	rows, err := d.pg.Query(ctx, `SELECT rs.source_kind,rs.source_ref,r.project_id,r.owner_id,rs.event_types,
+	rows, err := d.pg.Query(ctx, `SELECT rs.source_kind,rs.source_ref,r.scope,r.project_id,r.owner_id,rs.event_types,
  coalesce(es.origin_kind,''),coalesce(es.origin_ref,'')
  FROM aib_route_sources rs JOIN aib_message_routes r ON r.id=rs.route_id
  LEFT JOIN aib_event_sources es ON rs.source_kind='event_source' AND es.id=rs.source_ref AND es.deleted_at IS NULL
@@ -52,7 +52,7 @@ func (d *messageStore) refreshConsumerIndex(ctx context.Context) error {
  SELECT 1 FROM aib_route_targets rt WHERE rt.route_id=r.id AND rt.enabled AND NOT rt.paused_auth
  )
  UNION ALL
- SELECT 'event_source',es.id,es.project_id,es.owner_id,'{}',es.origin_kind,es.origin_ref
+ SELECT 'event_source',es.id,es.scope,es.project_id,es.owner_id,'{}',es.origin_kind,es.origin_ref
  FROM aib_event_subscriptions sub JOIN aib_event_sources es ON es.id=sub.source_id
  WHERE sub.enabled AND NOT sub.paused_auth AND es.deleted_at IS NULL`)
 	if err != nil {
@@ -61,14 +61,14 @@ func (d *messageStore) refreshConsumerIndex(ctx context.Context) error {
 	defer rows.Close()
 	idx := messageConsumerIndex{}
 	for rows.Next() {
-		var kind, ref, project, owner, origin, originRef string
+		var kind, ref, scope, project, owner, origin, originRef string
 		var eventTypes []string
-		if err := rows.Scan(&kind, &ref, &project, &owner, &eventTypes, &origin, &originRef); err != nil {
+		if err := rows.Scan(&kind, &ref, &scope, &project, &owner, &eventTypes, &origin, &originRef); err != nil {
 			return err
 		}
-		idx.add(kind, ref, project, owner, eventTypes)
-		if kind == "event_source" && originRef != "" && (origin == "session" || origin == "table") {
-			idx.add(origin, originRef, project, owner, eventTypes)
+		idx.add(scope, kind, ref, project, owner, eventTypes)
+		if kind == "event_source" && originRef != "" {
+			idx.add(scope, origin, originRef, project, owner, eventTypes)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -86,6 +86,10 @@ func (d *messageStore) refreshConsumerIndexAfterWrite(ctx context.Context) {
 }
 
 func (d *messageStore) hasActiveConsumer(kind, ref, project, owner, eventType string) bool {
+	return d.hasScopedConsumer(defaultMessageScope(project), kind, ref, project, owner, eventType)
+}
+
+func (d *messageStore) hasScopedConsumer(scope, kind, ref, project, owner, eventType string) bool {
 	if d == nil {
 		return false
 	}
@@ -93,13 +97,22 @@ func (d *messageStore) hasActiveConsumer(kind, ref, project, owner, eventType st
 	if idx == nil {
 		return false
 	}
-	if project != "" {
+	if scope != "personal" {
 		owner = ""
 	}
-	if idx.has(messageConsumerKey{kind, ref, project, owner, eventType}) {
+	key := messageConsumerKey{scope, kind, ref, project, owner, eventType}
+	if idx.has(key) {
 		return true
 	}
-	return kind == "session" && idx.has(messageConsumerKey{"project_sessions", project, project, owner, eventType})
+	switch kind {
+	case "session":
+		key.kind, key.ref = "project_sessions", project
+	case "machine", "device":
+		key.ref = "all"
+	default:
+		return false
+	}
+	return idx.has(key)
 }
 
 func (idx messageConsumerIndex) has(key messageConsumerKey) bool {
@@ -112,6 +125,7 @@ func (idx messageConsumerIndex) has(key messageConsumerKey) bool {
 }
 
 type RoutePolicy struct {
+	CooldownSeconds      int    `json:"cooldownSeconds,omitempty"`
 	ConsumeMode          string `json:"consumeMode,omitempty"`          // any (default) | all
 	DelayExternalSeconds int    `json:"delayExternalSeconds,omitempty"` // 0..600
 	OnTimeout            string `json:"onTimeout,omitempty"`            // keep_waiting
@@ -126,6 +140,7 @@ type RouteSourceBinding struct {
 	SourceName  string            `json:"sourceName,omitempty"`
 	EmitterMode string            `json:"emitterMode,omitempty"` // stream | change | schedule | batch | lifecycle | inbound
 	EventTypes  []string          `json:"eventTypes,omitempty"`
+	Severities  []string          `json:"severities,omitempty"`
 	Filter      EventFilterConfig `json:"filter"`
 	CreatedAt   time.Time         `json:"createdAt"`
 }
@@ -167,6 +182,7 @@ type routeSourceInput struct {
 	SourceRef   string            `json:"sourceRef"`
 	EmitterMode string            `json:"emitterMode,omitempty"`
 	EventTypes  []string          `json:"eventTypes,omitempty"`
+	Severities  []string          `json:"severities,omitempty"`
 	Filter      EventFilterConfig `json:"filter,omitempty"`
 }
 
@@ -208,7 +224,7 @@ func validDeliveryClass(v string) bool {
 
 func validRouteSourceKind(v string) bool {
 	switch v {
-	case "event_source", "session", "project_sessions", "table", "script":
+	case "event_source", "session", "project_sessions", "table", "script", "resident_agent", "system_health", "project_health", "machine", "device":
 		return true
 	default:
 		return false
@@ -226,7 +242,7 @@ func validEmitterMode(v string) bool {
 
 func validRouteTargetKind(v string) bool {
 	switch v {
-	case "in_app", "channel", "session", "script", "table":
+	case "in_app", "channel", "session", "script", "table", "resident_agent":
 		return true
 	default:
 		return false
@@ -248,6 +264,9 @@ func normalizeRoutePolicy(p RoutePolicy) (RoutePolicy, error) {
 	}
 	if p.OnTimeout != "keep_waiting" {
 		return p, invalid("Route policy onTimeout must be keep_waiting.")
+	}
+	if p.CooldownSeconds < 0 || p.CooldownSeconds > 86400 {
+		return p, invalid("Route policy cooldownSeconds must be between 0 and 86400.")
 	}
 	if p.MaxConcurrency != 0 {
 		return p, invalid("Configure maxConcurrency on the batch run. Route policy maxConcurrency must be 0.")
@@ -278,14 +297,14 @@ func (s *Server) loadRoute(ctx context.Context, db tableDB, id string) (MessageR
 }
 
 func (s *Server) loadRouteSources(ctx context.Context, db tableDB, routeID string) ([]RouteSourceBinding, error) {
-	rows, err := db.Query(ctx, `SELECT id,route_id,source_kind,source_ref,emitter_mode,event_types,filter,created_at
+	rows, err := db.Query(ctx, `SELECT id,route_id,source_kind,source_ref,emitter_mode,event_types,severities,filter,created_at
  FROM aib_route_sources WHERE route_id=$1 ORDER BY created_at ASC,id ASC`, routeID)
 	if err != nil {
 		return nil, err
 	}
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (RouteSourceBinding, error) {
 		var b RouteSourceBinding
-		err := row.Scan(&b.ID, &b.RouteID, &b.SourceKind, &b.SourceRef, &b.EmitterMode, &b.EventTypes, &b.Filter, &b.CreatedAt)
+		err := row.Scan(&b.ID, &b.RouteID, &b.SourceKind, &b.SourceRef, &b.EmitterMode, &b.EventTypes, &b.Severities, &b.Filter, &b.CreatedAt)
 		return b, err
 	})
 	if list == nil {
@@ -356,6 +375,29 @@ func (s *Server) decorateRouteNames(ctx context.Context, r *MessageRoute) {
 			if rec := st.Sessions[b.SourceRef]; rec != nil {
 				b.SourceName = rec.Session.Title
 			}
+		case "resident_agent":
+			if a := st.ResidentAgents[b.SourceRef]; a != nil {
+				b.SourceName = a.Name
+			}
+		case "system_health":
+			b.SourceName = "Platform health"
+		case "project_health":
+			if p := st.Projects[b.SourceRef]; p != nil {
+				b.SourceName = p.Project.Name + " · Health"
+			}
+		case "machine":
+			if m := st.Machines[b.SourceRef]; m != nil {
+				b.SourceName = m.Machine.Name
+			} else if b.SourceRef == "all" {
+				b.SourceName = "All machines"
+			}
+		case "device":
+			s.resources.mu.Lock()
+			b.SourceName = s.resources.state.Records[b.SourceRef].Name
+			s.resources.mu.Unlock()
+			if b.SourceRef == "all" {
+				b.SourceName = "All devices"
+			}
 		case "project_sessions":
 			if b.SourceRef == "" {
 				b.SourceName = "个人全部会话"
@@ -378,6 +420,10 @@ func (s *Server) decorateRouteNames(ctx context.Context, r *MessageRoute) {
 				}
 			} else {
 				t.TargetName = "站内待处理"
+			}
+		case "resident_agent":
+			if a := st.ResidentAgents[t.TargetID]; a != nil {
+				t.TargetName = a.Name
 			}
 		case "session":
 			if rec := st.Sessions[t.TargetID]; rec != nil {
@@ -454,7 +500,7 @@ func (s *Server) validateRouteSource(ctx context.Context, st *state, db tableDB,
 		if err != nil {
 			return RouteSourceBinding{}, err
 		}
-		if src.ProjectID != route.ProjectID || a.scriptRole(st, src.OwnerID, src.ProjectID) == "" ||
+		if src.Scope != route.Scope || src.ProjectID != route.ProjectID || a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID) == "" ||
 			src.originKind == "session" && !canBindSessionSource(st, a.userID, route.ProjectID, src.originRef) {
 			return RouteSourceBinding{}, messageForbidden()
 		}
@@ -462,10 +508,44 @@ func (s *Server) validateRouteSource(ctx context.Context, st *state, db tableDB,
 		if !safeID(ref) {
 			return RouteSourceBinding{}, invalid("session binding requires a valid session id.")
 		}
-		if !canBindSessionSource(st, a.userID, route.ProjectID, ref) {
+		if !canBindSessionSource(st, a.userID, route.ProjectID, ref) || sessionMessageScope(st.Sessions[ref]) != route.Scope {
+			return RouteSourceBinding{}, messageForbidden()
+		}
+	case "resident_agent":
+		resident := st.ResidentAgents[ref]
+		if resident == nil || resident.Scope != route.Scope || resident.ProjectID != route.ProjectID || residentAccess(st, resident, a.userID, false) != nil {
+			return RouteSourceBinding{}, messageForbidden()
+		}
+	case "system_health":
+		if ref == "" {
+			ref = "platform"
+		}
+		if route.Scope != "system" || ref != "platform" {
+			return RouteSourceBinding{}, invalid("system_health requires system scope and platform sourceRef.")
+		}
+	case "project_health":
+		if ref == "" {
+			ref = route.ProjectID
+		}
+		if route.Scope != "project" || ref != route.ProjectID {
+			return RouteSourceBinding{}, invalid("project_health requires the route's project.")
+		}
+	case "machine":
+		m := st.Machines[ref]
+		if route.Scope == "project" || ref != "all" && (m == nil || route.Scope == "personal" && m.Machine.OwnerID != a.userID) {
+			return RouteSourceBinding{}, messageForbidden()
+		}
+	case "device":
+		s.resources.mu.Lock()
+		d := s.resources.state.Records[ref]
+		s.resources.mu.Unlock()
+		if route.Scope != "personal" || ref != "all" && (d.Kind != "device_resource" || d.OwnerID != a.userID) {
 			return RouteSourceBinding{}, messageForbidden()
 		}
 	case "project_sessions":
+		if route.Scope == "system" {
+			return RouteSourceBinding{}, invalid("Use a system session or resident agent source.")
+		}
 		if ref == "" {
 			ref = route.ProjectID
 		}
@@ -476,14 +556,14 @@ func (s *Server) validateRouteSource(ctx context.Context, st *state, db tableDB,
 		if !safeID(ref) {
 			return RouteSourceBinding{}, invalid("table binding requires a valid table id.")
 		}
-		var projectID, ownerID string
-		if err := db.QueryRow(ctx, "SELECT project_id,owner_id FROM aib_data_tables WHERE id=$1", ref).Scan(&projectID, &ownerID); err != nil {
+		var projectID, ownerID, scope string
+		if err := db.QueryRow(ctx, "SELECT project_id,owner_id,scope FROM aib_data_tables WHERE id=$1", ref).Scan(&projectID, &ownerID, &scope); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return RouteSourceBinding{}, missing()
 			}
 			return RouteSourceBinding{}, err
 		}
-		if projectID != route.ProjectID || a.scriptRole(st, ownerID, projectID) == "" {
+		if route.Scope != scope || projectID != route.ProjectID || a.messageRole(st, scope, ownerID, projectID) == "" {
 			return RouteSourceBinding{}, messageForbidden()
 		}
 	case "script":
@@ -494,8 +574,17 @@ func (s *Server) validateRouteSource(ctx context.Context, st *state, db tableDB,
 		if err != nil {
 			return RouteSourceBinding{}, err
 		}
-		if sc.ProjectID != route.ProjectID || a.scriptRole(st, sc.OwnerID, sc.ProjectID) == "" {
+		if route.Scope != sc.Scope || sc.ProjectID != route.ProjectID || a.messageRole(st, sc.Scope, sc.OwnerID, sc.ProjectID) == "" {
 			return RouteSourceBinding{}, messageForbidden()
+		}
+	}
+	severities := []string{}
+	for _, severity := range in.Severities {
+		if severity == "" || !validEventSeverity(severity) {
+			return RouteSourceBinding{}, invalid("Severity filters accept warning, error and critical.")
+		}
+		if !slices.Contains(severities, severity) {
+			severities = append(severities, severity)
 		}
 	}
 	var types []string
@@ -519,6 +608,7 @@ func (s *Server) validateRouteSource(ctx context.Context, st *state, db tableDB,
 		SourceRef:   ref,
 		EmitterMode: mode,
 		EventTypes:  types,
+		Severities:  severities,
 		Filter:      in.Filter,
 		CreatedAt:   s.now(),
 	}, nil
@@ -607,14 +697,18 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 	switch pattern {
 	case "GET /api/v1/messages/routes":
 		project := r.URL.Query().Get("projectId")
-		if _, err := messageScope(r.URL.Query().Get("scope"), project); err != nil {
+		scope, err := messageScope(r.URL.Query().Get("scope"), project)
+		if err != nil {
 			return 0, nil, err
 		}
-		if s.messageRole(a, a.userID, project) == "" {
+		if err := s.authorizeMessageScope(a, scope, project); err != nil {
+			return 0, nil, err
+		}
+		if s.messageRole(a, scope, a.userID, project) == "" {
 			return 0, nil, messageForbidden()
 		}
 		rows, err := db.Query(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at
- FROM aib_message_routes WHERE project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY created_at DESC,id`, project, a.userID)
+ FROM aib_message_routes WHERE project_id=$1 AND scope=$3 AND ($3<>'personal' OR owner_id=$2) ORDER BY created_at DESC,id`, project, a.userID, scope)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -651,7 +745,10 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		if err != nil {
 			return 0, nil, err
 		}
-		if !editable(s.messageRole(a, a.userID, in.ProjectID)) {
+		if err := s.authorizeMessageScope(a, scope, in.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		if !editable(s.messageRole(a, scope, a.userID, in.ProjectID)) {
 			return 0, nil, messageForbidden()
 		}
 		routeID, err := newID("route_")
@@ -699,12 +796,16 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 			return 0, nil, err
 		}
 		s.store.mu.Lock()
-		st := &s.store.state
+		snapshot, err := cloneState(s.store.state)
+		s.store.mu.Unlock()
+		if err != nil {
+			return 0, nil, err
+		}
+		st := &snapshot
 		if in.Sources != nil {
 			for _, srcIn := range *in.Sources {
 				b, vErr := s.validateRouteSource(ctx, st, db, a, rt, srcIn)
 				if vErr != nil {
-					s.store.mu.Unlock()
 					return 0, nil, vErr
 				}
 				rt.Sources = append(rt.Sources, b)
@@ -714,13 +815,11 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 			for _, tgtIn := range *in.Targets {
 				t, vErr := s.validateRouteTarget(ctx, st, db, a, rt, tgtIn)
 				if vErr != nil {
-					s.store.mu.Unlock()
 					return 0, nil, vErr
 				}
 				rt.Targets = append(rt.Targets, t)
 			}
 		}
-		s.store.mu.Unlock()
 		if rt.Sources == nil {
 			rt.Sources = []RouteSourceBinding{}
 		}
@@ -739,9 +838,9 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 			}
 			for _, b := range rt.Sources {
 				if _, err := tx.Exec(ctx, `INSERT INTO aib_route_sources
- (id,route_id,source_kind,source_ref,emitter_mode,event_types,filter,created_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-					b.ID, rt.ID, b.SourceKind, b.SourceRef, b.EmitterMode, b.EventTypes, b.Filter, b.CreatedAt); err != nil {
+ (id,route_id,source_kind,source_ref,emitter_mode,event_types,severities,filter,created_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+					b.ID, rt.ID, b.SourceKind, b.SourceRef, b.EmitterMode, b.EventTypes, b.Severities, b.Filter, b.CreatedAt); err != nil {
 					return err
 				}
 			}
@@ -767,7 +866,10 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		if err != nil {
 			return 0, nil, err
 		}
-		role := s.messageRole(a, rt.OwnerID, rt.ProjectID)
+		if err := s.authorizeMessageScope(a, rt.Scope, rt.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		role := s.messageRole(a, rt.Scope, rt.OwnerID, rt.ProjectID)
 		if role == "" {
 			return 0, nil, missing()
 		}
@@ -780,7 +882,10 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		if err != nil {
 			return 0, nil, err
 		}
-		role := s.messageRole(a, rt.OwnerID, rt.ProjectID)
+		if err := s.authorizeMessageScope(a, rt.Scope, rt.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		role := s.messageRole(a, rt.Scope, rt.OwnerID, rt.ProjectID)
 		if role == "" {
 			return 0, nil, missing()
 		}
@@ -825,13 +930,17 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		var nextTargets []RouteTargetBinding
 		if in.Sources != nil || in.Targets != nil {
 			s.store.mu.Lock()
-			st := &s.store.state
+			snapshot, err := cloneState(s.store.state)
+			s.store.mu.Unlock()
+			if err != nil {
+				return 0, nil, err
+			}
+			st := &snapshot
 			if in.Sources != nil {
 				nextSources = []RouteSourceBinding{}
 				for _, srcIn := range *in.Sources {
 					b, vErr := s.validateRouteSource(ctx, st, db, a, rt, srcIn)
 					if vErr != nil {
-						s.store.mu.Unlock()
 						return 0, nil, vErr
 					}
 					nextSources = append(nextSources, b)
@@ -842,13 +951,11 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 				for _, input := range *in.Targets {
 					target, err := s.validateRouteTarget(ctx, st, db, a, rt, input)
 					if err != nil {
-						s.store.mu.Unlock()
 						return 0, nil, err
 					}
 					nextTargets = append(nextTargets, target)
 				}
 			}
-			s.store.mu.Unlock()
 		}
 		if in.Targets != nil {
 			if err := reuseRouteTargets(rt.Targets, nextTargets, *in.Targets); err != nil {
@@ -876,9 +983,9 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 				}
 				for _, b := range nextSources {
 					if _, err := tx.Exec(ctx, `INSERT INTO aib_route_sources
- (id,route_id,source_kind,source_ref,emitter_mode,event_types,filter,created_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-						b.ID, rt.ID, b.SourceKind, b.SourceRef, b.EmitterMode, b.EventTypes, b.Filter, b.CreatedAt); err != nil {
+ (id,route_id,source_kind,source_ref,emitter_mode,event_types,severities,filter,created_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+						b.ID, rt.ID, b.SourceKind, b.SourceRef, b.EmitterMode, b.EventTypes, b.Severities, b.Filter, b.CreatedAt); err != nil {
 						return err
 					}
 				}
@@ -927,7 +1034,10 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		if err != nil {
 			return 0, nil, err
 		}
-		role := s.messageRole(a, rt.OwnerID, rt.ProjectID)
+		if err := s.authorizeMessageScope(a, rt.Scope, rt.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		role := s.messageRole(a, rt.Scope, rt.OwnerID, rt.ProjectID)
 		if role == "" {
 			return 0, nil, missing()
 		}
@@ -959,14 +1069,18 @@ type TopologyLegacyEdge struct {
 
 func (s *Server) getMessageTopology(ctx context.Context, a moduleIdentity, scopeParam, projectID string) (int, any, error) {
 	db := s.messages.pg
-	if _, err := messageScope(scopeParam, projectID); err != nil {
+	scope, err := messageScope(scopeParam, projectID)
+	if err != nil {
 		return 0, nil, err
 	}
-	if s.messageRole(a, a.userID, projectID) == "" {
+	if err := s.authorizeMessageScope(a, scope, projectID); err != nil {
+		return 0, nil, err
+	}
+	if s.messageRole(a, scope, a.userID, projectID) == "" {
 		return 0, nil, messageForbidden()
 	}
 	rows, err := db.Query(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at
- FROM aib_message_routes WHERE project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY created_at DESC,id`, projectID, a.userID)
+ FROM aib_message_routes WHERE project_id=$1 AND scope=$3 AND ($3<>'personal' OR owner_id=$2) ORDER BY created_at DESC,id`, projectID, a.userID, scope)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -997,8 +1111,8 @@ func (s *Server) getMessageTopology(ctx context.Context, a moduleIdentity, scope
 	subRows, err := db.Query(ctx, `SELECT b.id,b.source_id,s.name,b.target_kind,b.target_id,b.enabled,b.paused_auth
  FROM aib_event_subscriptions b
  JOIN aib_event_sources s ON s.id = b.source_id
- WHERE s.deleted_at IS NULL AND s.project_id=$1 AND ($1<>'' OR s.owner_id=$2)
- ORDER BY b.created_at DESC,b.id`, projectID, a.userID)
+ WHERE s.deleted_at IS NULL AND s.project_id=$1 AND s.scope=$3 AND ($3<>'personal' OR s.owner_id=$2)
+ ORDER BY b.created_at DESC,b.id`, projectID, a.userID, scope)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1061,7 +1175,7 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 	if in.routeSourceKind != "" {
 		kind, ref = in.routeSourceKind, in.routeSourceRef
 	}
-	rows, err := tx.Query(ctx, `SELECT r.id,r.delivery_class,coalesce(rs.event_types,'{}'),coalesce(rs.filter,'{}'),
+	rows, err := tx.Query(ctx, `SELECT r.id,r.delivery_class,coalesce(rs.event_types,'{}'),coalesce(rs.severities,'{}'),coalesce(rs.filter,'{}'),
  rt.id,rt.target_kind,rt.target_id,rt.allowed_scopes,r.policy
  FROM aib_message_routes r
  JOIN aib_route_targets rt ON rt.route_id = r.id
@@ -1069,9 +1183,12 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
    (rs.source_kind='event_source' AND rs.source_ref=$1)
    OR ($2<>'' AND rs.source_kind=$2 AND rs.source_ref=$3)
    OR ($2='session' AND rs.source_kind='project_sessions' AND rs.source_ref=$4)
-   OR ($7<>'' AND rs.source_kind='script' AND rs.source_ref=$7))
- WHERE (rs.id IS NOT NULL OR r.id=$5) AND r.project_id=$4 AND ($4<>'' OR r.owner_id=$6)
-   AND r.enabled AND rt.enabled AND NOT rt.paused_auth`, src.ID, kind, ref, src.ProjectID, in.routeID, src.OwnerID, in.routeScriptRef)
+   OR ($7<>'' AND rs.source_kind='script' AND rs.source_ref=$7)
+   OR ($9<>'' AND rs.source_kind='resident_agent' AND rs.source_ref=$9)
+   OR ($2 IN ('machine','device') AND rs.source_kind=$2 AND rs.source_ref='all')
+   OR ($10<>'' AND rs.source_kind='project_health' AND rs.source_ref=$10))
+ WHERE (rs.id IS NOT NULL OR r.id=$5 OR (rt.id=$11 AND r.delivery_class='conversation' AND rt.target_kind='resident_agent')) AND r.scope=$8 AND r.project_id=$4 AND (r.scope<>'personal' OR r.owner_id=$6)
+   AND r.enabled AND rt.enabled AND NOT rt.paused_auth ORDER BY r.id,rt.id`, src.ID, kind, ref, src.ProjectID, in.routeID, src.OwnerID, in.routeScriptRef, src.Scope, in.routeResidentRef, in.routeHealthRef, in.threadRouteTargetID)
 	if err != nil {
 		return err
 	}
@@ -1079,6 +1196,7 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 		routeID       string
 		deliveryClass string
 		eventTypes    []string
+		severities    []string
 		filter        EventFilterConfig
 		targetRowID   string
 		targetKind    string
@@ -1088,7 +1206,7 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 	}
 	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate, error) {
 		var c candidate
-		err := row.Scan(&c.routeID, &c.deliveryClass, &c.eventTypes, &c.filter, &c.targetRowID, &c.targetKind, &c.targetID, &c.allowedScopes, &c.policy)
+		err := row.Scan(&c.routeID, &c.deliveryClass, &c.eventTypes, &c.severities, &c.filter, &c.targetRowID, &c.targetKind, &c.targetID, &c.allowedScopes, &c.policy)
 		return c, err
 	})
 
@@ -1096,21 +1214,44 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 		return err
 	}
 	seenTargets := map[string]bool{}
+	cooldowns := map[string]bool{}
 	for _, c := range candidates {
 		if c.targetKind == "in_app" {
 			continue
 		}
-		if c.routeID != in.routeID && len(c.eventTypes) > 0 && !slices.Contains(c.eventTypes, e.EventType) &&
+		linked := c.targetRowID == in.threadRouteTargetID && c.deliveryClass == "conversation" && c.targetKind == "resident_agent"
+		if !linked && c.routeID != in.routeID && len(c.eventTypes) > 0 && !slices.Contains(c.eventTypes, e.EventType) &&
 			!(e.EventType == "session.permission.requested" && slices.Contains(c.eventTypes, "permission_request")) {
 			continue
 		}
-		if c.routeID != in.routeID && !matchesEvent(c.filter, e) {
+		if !linked && c.routeID != in.routeID && (len(c.severities) > 0 && !slices.Contains(c.severities, e.Severity) || !matchesEvent(c.filter, e)) {
 			continue
 		}
 		if seenTargets[c.targetRowID] {
 			continue
 		}
 		seenTargets[c.targetRowID] = true
+		if in.threadRouteMatched != nil && c.targetKind == "session" && c.targetID == in.threadSessionID {
+			*in.threadRouteMatched = true
+		}
+		if c.policy.CooldownSeconds > 0 {
+			blocked, checked := cooldowns[c.routeID]
+			if !checked {
+				// Serialize the check and enqueue for concurrent events from this source and route.
+				if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", c.routeID+":"+src.ID); err != nil {
+					return err
+				}
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM aib_event_deliveries d JOIN aib_events e ON e.id=d.event_id
+ WHERE d.route_id=$1 AND d.source_id=$2 AND d.created_at>$3 AND e.event_type=$4 AND e.subject_kind=$5 AND e.subject_id=$6 AND e.severity=$7)`,
+					c.routeID, src.ID, now.Add(-time.Duration(c.policy.CooldownSeconds)*time.Second), e.EventType, e.SubjectKind, e.SubjectID, e.Severity).Scan(&blocked); err != nil {
+					return err
+				}
+				cooldowns[c.routeID] = blocked
+			}
+			if blocked {
+				continue
+			}
+		}
 		lane := "realtime"
 		if c.deliveryClass == "bulk" && in.interactionID == "" {
 			lane = "bulk"
@@ -1123,11 +1264,20 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 		if in.interactionID != "" && c.targetKind == "channel" {
 			due = now.Add(time.Duration(c.policy.DelayExternalSeconds) * time.Second)
 		}
+		appID := ""
+		targetKind, targetID := c.targetKind, c.targetID
+		if linked {
+			targetKind, targetID = "session", in.threadSessionID
+			appID = in.feishuAppID
+		} else if in.feishuStreamAuthenticated && (c.deliveryClass == "conversation" && c.targetKind == "resident_agent" ||
+			c.targetKind == "session" && c.targetID == in.threadSessionID) {
+			appID = in.feishuAppID
+		}
 		batch.Queue(`INSERT INTO aib_event_deliveries
- (id,event_id,subscription_id,route_id,route_target_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at,allowed_scopes,interaction_id)
- VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$10,$11,$12)
+ (id,event_id,subscription_id,route_id,route_target_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at,allowed_scopes,interaction_id,ingress_app_id,ingress_ws_verified)
+ VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$10,$11,$12,$13,$14)
  ON CONFLICT (event_id, route_target_id) WHERE route_target_id <> '' DO NOTHING`,
-			delivery, e.ID, c.routeID, c.targetRowID, src.ID, c.targetKind, c.targetID, lane, due, now, c.allowedScopes, in.interactionID)
+			delivery, e.ID, c.routeID, c.targetRowID, src.ID, targetKind, targetID, lane, due, now, c.allowedScopes, in.interactionID, appID, appID != "" && in.feishuStreamAuthenticated)
 	}
 	return nil
 }

@@ -140,7 +140,13 @@ func (s *Server) newTableActor(r *http.Request) (tableActor, error) {
 	if err != nil {
 		return tableActor{}, err
 	}
-	return tableActor{userID: a.userID, runtimeProject: a.project, token: a.token, session: a.session, roles: tableProjectRoles(st, a.userID)}, nil
+	actor := tableActor{userID: a.userID, runtimeProject: a.project, token: a.token, session: a.session, roles: tableProjectRoles(st, a.userID),
+		systemAccess: a.systemAssetAccess(st), systemOnly: a.systemRuntime(st)}
+	if a.run != nil {
+		actor.messageScopes = a.run.allowedScopes
+		actor.messageCause = PlatformEvent{ID: a.run.TriggerEventID, RootEventID: a.run.RootEventID, HopCount: a.run.HopCount}
+	}
+	return actor, nil
 }
 
 func tableProjectRoles(st *state, user string) map[string]string {
@@ -520,30 +526,17 @@ type tableCreateInput struct {
 	Columns           []tableColumnInput `json:"columns,omitempty"`
 }
 
-func validateTableScope(scope, project string) (string, error) {
-	if scope == "" {
-		scope = "personal"
-		if project != "" {
-			scope = "project"
-		}
-	}
-	if scope == "personal" && project == "" || scope == "project" && safeID(project) {
-		return scope, nil
-	}
-	return "", invalid("Use personal scope, or project scope with a projectId.")
-}
-
 func tableResult(t TableSummary) map[string]any {
 	return map[string]any{"table": t, "revision": t.Revision}
 }
 
 func (d *tableStore) listTables(ctx context.Context, a tableActor, scope, projectID string) (any, error) {
-	scope, err := validateTableScope(scope, projectID)
+	scope, err := messageScope(scope, projectID)
 	if err != nil {
 		return nil, err
 	}
-	if !a.canRead(TableSummary{Scope: scope, ProjectID: projectID, OwnerID: a.userID}) {
-		return nil, missing()
+	if err := a.authorize(TableSummary{Scope: scope, ProjectID: projectID, OwnerID: a.userID}, "read"); err != nil {
+		return nil, err
 	}
 	q := "SELECT " + tableFields + " FROM aib_data_tables WHERE scope=$1 AND project_id=$2"
 	args := []any{scope, projectID}
@@ -579,9 +572,12 @@ func (d *tableStore) createTable(ctx context.Context, a tableActor, id string, i
 }
 
 func (d *tableStore) createTableTx(ctx context.Context, tx pgx.Tx, a tableActor, id string, in tableCreateInput) (TableSummary, error) {
-	scope, err := validateTableScope(in.Scope, in.ProjectID)
+	scope, err := messageScope(in.Scope, in.ProjectID)
 	if err != nil {
 		return TableSummary{}, err
+	}
+	if scope == "system" && (!a.systemAccess || a.systemOnly) {
+		return TableSummary{}, siteAdminRequired()
 	}
 	name := strings.TrimSpace(in.Name)
 	if !label(name, 160) || !bounded(in.Description, 4000) {

@@ -92,6 +92,19 @@ func (s *Server) messageRoutes() {
 				writeError(w, messageForbidden())
 				return
 			}
+			if r.Method == http.MethodPost && (pattern == "POST /api/v1/event-sources/{id}/delete" ||
+				pattern == "POST /api/v1/channels/{id}/delete" || strings.HasPrefix(pattern, "POST /api/v1/messages/routes") ||
+				strings.HasSuffix(pattern, "/subscriptions") || strings.HasPrefix(pattern, "POST /api/v1/event-subscriptions/") ||
+				pattern == "POST /api/v1/messages/identity-bindings/{id}/delete") {
+				s.authFence.Lock()
+				defer s.authFence.Unlock()
+			}
+			if r.URL.Query().Get("scope") == "system" {
+				if err := s.authorizeMessageScope(a, "system", ""); err != nil {
+					writeError(w, err)
+					return
+				}
+			}
 			status, data, err := s.dispatchMessageAPI(r, a, pattern, raw)
 			if err != nil {
 				var api *apiError
@@ -110,23 +123,54 @@ func (s *Server) messageRoutes() {
 	s.mux.HandleFunc("POST /api/v1/hooks/{id}", s.handleMessageHook)
 }
 
-func (s *Server) messageRole(a moduleIdentity, owner, project string) string {
+func defaultMessageScope(project string) string {
+	if project != "" {
+		return "project"
+	}
+	return "personal"
+}
+
+func sessionMessageScope(rec *sessionRecord) string {
+	if rec.Session.ResidentScope == "system" {
+		return "system"
+	}
+	return defaultMessageScope(rec.Session.ProjectID)
+}
+
+func (a moduleIdentity) messageRole(st *state, scope, owner, project string) string {
+	if scope == "system" {
+		if project == "" && a.run == nil && a.systemAssetAccess(st) {
+			return "admin"
+		}
+		return ""
+	}
+	if scope != defaultMessageScope(project) || a.systemRuntime(st) {
+		return ""
+	}
+	return a.scriptRole(st, owner, project)
+}
+
+func (s *Server) messageRole(a moduleIdentity, scope, owner, project string) string {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	return a.scriptRole(&s.store.state, owner, project)
+	return a.messageRole(&s.store.state, scope, owner, project)
+}
+
+func (s *Server) authorizeMessageScope(a moduleIdentity, scope, project string) error {
+	if scope == "system" && s.messageRole(a, scope, a.userID, project) == "" {
+		return siteAdminRequired()
+	}
+	return nil
 }
 
 func messageScope(scope, project string) (string, error) {
 	if scope == "" {
-		scope = "personal"
-		if project != "" {
-			scope = "project"
-		}
+		scope = defaultMessageScope(project)
 	}
-	if (scope != "personal" || project != "") && (scope != "project" || !safeID(project)) {
-		return "", invalid("Use personal scope or project scope with a projectId.")
+	if (scope == "personal" || scope == "system") && project == "" || scope == "project" && safeID(project) {
+		return scope, nil
 	}
-	return scope, nil
+	return "", invalid("Use system or personal scope without a projectId, or project scope with a projectId.")
 }
 
 type messageSourceInput struct {
@@ -157,7 +201,18 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 	case strings.Contains(pattern, "/channels"):
 		return s.dispatchChannelAPI(r, a, pattern, raw)
 	case pattern == "GET /api/v1/event-deliveries":
-		sources, err := s.visibleMessageSources(ctx, a, false)
+		scope, project := r.URL.Query().Get("scope"), r.URL.Query().Get("projectId")
+		if (scope != "" || project != "") && !(scope == "project" && project == "") {
+			var err error
+			scope, err = messageScope(scope, project)
+			if err != nil {
+				return 0, nil, err
+			}
+			if s.messageRole(a, scope, a.userID, project) == "" {
+				return 0, nil, messageForbidden()
+			}
+		}
+		sources, err := s.visibleMessageSourcesInScope(ctx, a, false, scope, project)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -187,7 +242,7 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 		if err != nil {
 			return 0, nil, err
 		}
-		if s.messageRole(a, src.OwnerID, src.ProjectID) == "" {
+		if s.messageRole(a, src.Scope, src.OwnerID, src.ProjectID) == "" {
 			return 0, nil, missing()
 		}
 		e.SourceName = src.Name
@@ -197,13 +252,17 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 	if id == "" {
 		if r.Method == "GET" {
 			project := r.URL.Query().Get("projectId")
-			if _, err := messageScope(r.URL.Query().Get("scope"), project); err != nil {
+			scope, err := messageScope(r.URL.Query().Get("scope"), project)
+			if err != nil {
 				return 0, nil, err
 			}
-			if s.messageRole(a, a.userID, project) == "" {
+			if err := s.authorizeMessageScope(a, scope, project); err != nil {
+				return 0, nil, err
+			}
+			if s.messageRole(a, scope, a.userID, project) == "" {
 				return 0, nil, messageForbidden()
 			}
-			rows, err := db.Query(ctx, sourceSelect+" WHERE s.deleted_at IS NULL AND s.project_id=$1 AND ($1<>'' OR s.owner_id=$2) ORDER BY s.created_at DESC,s.id", project, a.userID)
+			rows, err := db.Query(ctx, sourceSelect+" WHERE s.deleted_at IS NULL AND s.project_id=$1 AND s.scope=$3 AND ($3<>'personal' OR s.owner_id=$2) ORDER BY s.created_at DESC,s.id", project, a.userID, scope)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -218,7 +277,10 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 		if err != nil {
 			return 0, nil, err
 		}
-		if !editable(s.messageRole(a, a.userID, in.ProjectID)) {
+		if err := s.authorizeMessageScope(a, scope, in.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		if !editable(s.messageRole(a, scope, a.userID, in.ProjectID)) {
 			return 0, nil, messageForbidden()
 		}
 		id, err := newID("evsrc_")
@@ -237,7 +299,10 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 	if err != nil {
 		return 0, nil, err
 	}
-	role := s.messageRole(a, src.OwnerID, src.ProjectID)
+	if err := s.authorizeMessageScope(a, src.Scope, src.ProjectID); err != nil {
+		return 0, nil, err
+	}
+	role := s.messageRole(a, src.Scope, src.OwnerID, src.ProjectID)
 	if role == "" {
 		return 0, nil, missing()
 	}
@@ -290,6 +355,9 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 			return 0, nil, err
 		}
 		in.Summary = strings.TrimSpace(in.Summary)
+		if !validEventSeverity(in.Severity) {
+			return 0, nil, invalid("Severity must be warning, error or critical.")
+		}
 		if in.Summary == "" || strings.ContainsRune(in.Summary, 0) || strings.ContainsRune(in.DedupKey, 0) {
 			return 0, nil, invalid("Provide an event summary and a valid deduplication key.")
 		}
@@ -324,7 +392,7 @@ func (s *Server) dispatchMessageAPI(r *http.Request, a moduleIdentity, pattern s
 		}
 		return status, map[string]any{"event": e, "deduplicated": dedup}, err
 	case "GET /api/v1/event-sources/{id}/events":
-		rows, err := db.Query(ctx, "SELECT "+eventFields+" FROM aib_events WHERE source_id=$1 ORDER BY created_at DESC,id LIMIT $2", id, messageLimit(r))
+		rows, err := db.Query(ctx, "SELECT "+eventFields+" FROM aib_events WHERE source_id=$1 AND scope=$3 ORDER BY created_at DESC,id LIMIT $2", id, messageLimit(r), src.Scope)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -388,15 +456,23 @@ func messageLimit(r *http.Request) int {
 }
 
 func (s *Server) visibleMessageSources(ctx context.Context, a moduleIdentity, includeDeleted bool) ([]string, error) {
+	return s.visibleMessageSourcesInScope(ctx, a, includeDeleted, "", "")
+}
+
+func (s *Server) visibleMessageSourcesInScope(ctx context.Context, a moduleIdentity, includeDeleted bool, scope, project string) ([]string, error) {
 	projects := []string{}
 	s.store.mu.Lock()
-	for id := range tableProjectRoles(&s.store.state, a.userID) {
-		if a.scope(id) {
+	st := &s.store.state
+	for id := range tableProjectRoles(st, a.userID) {
+		if (scope == "" || scope == "project" && (project == "" || id == project)) && a.messageRole(st, "project", "", id) != "" {
 			projects = append(projects, id)
 		}
 	}
+	personal := (scope == "" || scope == "personal") && a.messageRole(st, "personal", a.userID, "") != ""
+	system := (scope == "" || scope == "system") && a.messageRole(st, "system", a.userID, "") != ""
 	s.store.mu.Unlock()
-	rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_sources WHERE ($4 OR deleted_at IS NULL) AND (($1 AND project_id='' AND owner_id=$2) OR project_id=ANY($3))", a.scope(""), a.userID, projects, includeDeleted)
+	rows, err := s.messages.pg.Query(ctx, "SELECT id FROM aib_event_sources WHERE ($4 OR deleted_at IS NULL) AND (($1 AND scope='personal' AND project_id='' AND owner_id=$2) OR (scope='project' AND project_id=ANY($3)) OR ($5 AND scope='system' AND project_id=''))",
+		personal, a.userID, projects, includeDeleted, system)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +498,10 @@ func (s *Server) listSubscriptions(ctx context.Context, id string) ([]EventSubsc
 }
 
 func (s *Server) authorizeSubscriptionEdit(a moduleIdentity, src EventSource, sub EventSubscription) error {
-	role := s.messageRole(a, src.OwnerID, src.ProjectID)
+	if err := s.authorizeMessageScope(a, src.Scope, src.ProjectID); err != nil {
+		return err
+	}
+	role := s.messageRole(a, src.Scope, src.OwnerID, src.ProjectID)
 	if role == "" {
 		return missing()
 	}
@@ -452,13 +531,16 @@ func (s *Server) replayDelivery(ctx context.Context, a moduleIdentity, id string
 		if err != nil {
 			return 0, nil, err
 		}
-		role := s.messageRole(a, route.OwnerID, route.ProjectID)
+		if err := s.authorizeMessageScope(a, route.Scope, route.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		role := s.messageRole(a, route.Scope, route.OwnerID, route.ProjectID)
 		if !manageable(role) && !(editable(role) && route.OwnerID == a.userID) {
 			return 0, nil, messageForbidden()
 		}
 		sub = target.asSubscription(route, src.ID)
 	case d.ingressAppID != "":
-		if !editable(s.messageRole(a, src.OwnerID, src.ProjectID)) {
+		if !editable(s.messageRole(a, src.Scope, src.OwnerID, src.ProjectID)) {
 			return 0, nil, messageForbidden()
 		}
 		sub = EventSubscription{Enabled: true, TargetKind: "session"}

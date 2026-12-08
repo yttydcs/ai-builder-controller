@@ -562,14 +562,16 @@ func (d *tableStore) tableMutationCommitted(t TableSummary, actor tableActor, le
 }
 
 type tableActor struct {
-	messageCause   PlatformEvent
-	messageScopes  []string
-	userID         string
-	roles          map[string]string
-	runtimeProject *string
-	session        *sessionRecord
-	token          *MemoryToken
-	share          *TableShare
+	systemRouteTableID       string
+	systemAccess, systemOnly bool
+	messageCause             PlatformEvent
+	messageScopes            []string
+	userID                   string
+	roles                    map[string]string
+	runtimeProject           *string
+	session                  *sessionRecord
+	token                    *MemoryToken
+	share                    *TableShare
 }
 
 type tablePermissions struct {
@@ -582,6 +584,9 @@ func (a tableActor) permissions(t TableSummary) tablePermissions {
 	if a.share != nil && a.share.TableID == t.ID {
 		return tablePermissions{CanWriteRows: a.share.Permission == "write" && a.share.ContentMode == "live" && (a.token == nil || a.token.Mode == "write")}
 	}
+	if t.Scope == "system" {
+		return tablePermissions{CanWriteRows: a.canRead(t), CanManageSchema: a.systemAccess && !a.systemOnly}
+	}
 	role := a.roles[t.ProjectID]
 	if t.Scope == "personal" && a.userID == t.OwnerID {
 		role = "owner"
@@ -593,6 +598,12 @@ func (a tableActor) permissions(t TableSummary) tablePermissions {
 }
 
 func (a tableActor) canRead(t TableSummary) bool {
+	if t.Scope == "system" {
+		return t.ProjectID == "" && (a.systemAccess || a.systemRouteTableID != "" && a.systemRouteTableID == t.ID)
+	}
+	if a.systemOnly {
+		return false
+	}
 	if a.runtimeProject != nil && *a.runtimeProject != t.ProjectID {
 		return false
 	}
@@ -610,6 +621,9 @@ func (a tableActor) canRead(t TableSummary) bool {
 
 func (a tableActor) authorize(t TableSummary, level string) error {
 	if !a.canRead(t) {
+		if t.Scope == "system" {
+			return siteAdminRequired()
+		}
 		return missing()
 	}
 	p := a.permissions(t)
@@ -625,7 +639,7 @@ func (a tableActor) authorize(t TableSummary, level string) error {
 			return nil
 		}
 	case "delete":
-		if a.share == nil && p.CanManageSchema && (t.Scope == "personal" || manageable(a.roles[t.ProjectID])) && (a.token == nil || a.token.AllowDelete) {
+		if a.share == nil && p.CanManageSchema && (t.Scope == "personal" || t.Scope == "system" || manageable(a.roles[t.ProjectID])) && (a.token == nil || a.token.AllowDelete) {
 			return nil
 		}
 	case "share":

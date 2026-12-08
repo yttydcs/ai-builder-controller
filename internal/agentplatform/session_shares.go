@@ -164,6 +164,9 @@ func betterProjectShare(candidate, current *sessionShareRecord, sessionID string
 }
 
 func (s *Server) projectShareAccess(st *state, userID string, session Session, token string) (*sessionShareRecord, error) {
+	if systemSession(st, session) {
+		return nil, systemSessionShareDenied()
+	}
 	if token == "" {
 		best, _, matched := s.selectProjectShare(st, userID, session, nil)
 		switch {
@@ -189,7 +192,7 @@ func (s *Server) projectShareAccess(st *state, userID string, session Session, t
 }
 
 func (s *Server) selectProjectShare(st *state, userID string, session Session, index sessionShareIndex) (best, exhausted *sessionShareRecord, matched bool) {
-	if session.ProjectID == "" || projectRole(st, userID, session.ProjectID) == "" {
+	if systemSession(st, session) || session.ProjectID == "" || projectRole(st, userID, session.ProjectID) == "" {
 		return nil, nil, false
 	}
 	now := s.now()
@@ -229,6 +232,12 @@ func matchesProjectShare(st *state, record *sessionShareRecord, userID string, s
 }
 
 func (s *Server) canReadSession(st *state, userID string, session Session) bool {
+	if systemSession(st, session) && !isSiteAdmin(st, userID) {
+		return false
+	}
+	if residentSessionShare(st, userID, session) != nil {
+		return true
+	}
 	if session.OwnerID == userID {
 		return true
 	}
@@ -240,8 +249,14 @@ const shareViewHeader = "X-Share-View-Token"
 
 func (s *Server) sessionRequestShare(st *state, r *http.Request, session Session) (*sessionShareRecord, error) {
 	userID := actor(r).UserID
+	if systemSession(st, session) && !isSiteAdmin(st, userID) {
+		return nil, siteAdminRequired()
+	}
 	if userID == session.OwnerID {
 		return nil, nil
+	}
+	if share := residentSessionShare(st, userID, session); share != nil {
+		return share, nil
 	}
 	token := r.Header.Get(shareViewHeader)
 	if token == "" && r.PathValue("assetId") != "" {
@@ -314,6 +329,9 @@ func (s *Server) createSessionShare(st *state, r *http.Request, raw []byte) (int
 		return 0, nil, err
 	}
 	session := st.Sessions[r.PathValue("id")]
+	if systemSession(st, session.Session) {
+		return 0, nil, systemSessionShareDenied()
+	}
 	now := s.now().UTC()
 	expiry, err := shareExpiry(now, input.Permanent, input.ExpiresInSeconds)
 	if err != nil {

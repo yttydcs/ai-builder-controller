@@ -177,6 +177,21 @@ func validateState(s state) error {
 			return errors.New("invalid persisted machine report")
 		}
 	}
+	for id, agent := range s.ResidentAgents {
+		if agent == nil || agent.ID != id || !strings.HasPrefix(id, "agt_") || !safeID(id) || s.Users[agent.OwnerID] == nil ||
+			agent.Epoch < 0 || agent.CreatedAt.IsZero() || agent.UpdatedAt.IsZero() {
+			return errors.New("invalid resident agent record")
+		}
+		if scope, err := messageScope(agent.Scope, agent.ProjectID); err != nil || scope != agent.Scope ||
+			scope == "project" && s.Projects[agent.ProjectID] == nil {
+			return errors.New("invalid resident agent scope")
+		}
+		if rec := s.Sessions[agent.ActiveSessionID]; agent.ActiveSessionID != "" &&
+			(rec == nil || rec.Session.ResidentAgentID != id || rec.Session.ResidentEpoch != agent.Epoch ||
+				rec.Session.OwnerID != agent.OwnerID || rec.Session.ProjectID != agent.ProjectID || sessionMessageScope(rec) != agent.Scope) {
+			return errors.New("invalid resident agent session binding")
+		}
+	}
 	for id, r := range s.Sessions {
 		if r != nil {
 			if r.WorkerMachineID != "" {
@@ -185,7 +200,7 @@ func validateState(s state) error {
 					return errors.New("invalid session worker binding")
 				}
 			}
-			if r.Session.DelegationDepth < 0 || r.Session.DelegationDepth > 2 {
+			if r.Session.DelegationDepth < 0 || r.Session.DelegationDepth > 3 {
 				return errors.New("invalid delegation depth")
 			}
 			if len(r.PendingUncommittedPatch) > 512<<10 {

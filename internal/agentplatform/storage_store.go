@@ -44,6 +44,7 @@ func (r storageRegistry) clone() storageRegistry {
 }
 
 type storageStore struct {
+	replicaFailure  func(string)
 	directory       string
 	lock            *os.File
 	cipher          cipher.AEAD
@@ -75,7 +76,7 @@ type storageDeviceObservation struct {
 	quota  *StorageQuota
 }
 
-func openStorageStore(cfg Config, st *state, now func() time.Time) (*storageStore, error) {
+func openStorageStore(cfg Config, st *state, now func() time.Time, replicaFailure func(string)) (*storageStore, error) {
 	dir := cfg.StorageDirectory
 	if dir == "" {
 		dir = cfg.StateFile + ".storage"
@@ -99,6 +100,7 @@ func openStorageStore(cfg Config, st *state, now func() time.Time) (*storageStor
 		lock.Close()
 		return nil, fmt.Errorf("open storage store: %w", err)
 	}
+	s.replicaFailure = replicaFailure
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.wg.Add(1)
 	go s.storageReplicator()

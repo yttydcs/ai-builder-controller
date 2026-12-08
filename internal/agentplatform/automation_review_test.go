@@ -211,7 +211,7 @@ func TestNASReviewSessionRunInheritsHopAndRoot(t *testing.T) {
 	var event PlatformEvent
 	err = pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
 		var err error
-		event, _, err = emitEventTx(ctx, tx, src, eventEmitInput{Summary: "A chained event", allowedScopes: []string{"scripts", "messages"}}, maxAutoHops-2, "evt_review_root", f.clock)
+		event, _, err = f.server.emitEventTx(ctx, tx, src, eventEmitInput{Summary: "A chained event", allowedScopes: []string{"scripts", "messages"}}, maxAutoHops-2, "evt_review_root", f.clock)
 		return err
 	})
 	if err != nil || !fixtureDeliver(t, f) {

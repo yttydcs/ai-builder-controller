@@ -37,7 +37,7 @@ func runtimeSession(st *state, secret string) (*sessionRecord, error) {
 	for _, r := range st.Sessions {
 		if r.RuntimeTokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(r.RuntimeTokenHash)) == 1 {
 			m := st.Machines[r.Session.MachineID]
-			if r.Session.ArchivedAt != nil || r.Session.Status == "closing" || st.Users[r.Session.OwnerID] == nil || m == nil || m.Machine.Revoked || r.Session.ProjectID != "" && projectRole(st, r.Session.OwnerID, r.Session.ProjectID) == "" {
+			if systemSession(st, r.Session) && !isSiteAdmin(st, r.Session.OwnerID) || r.Session.ArchivedAt != nil || r.Session.Status == "closing" || st.Users[r.Session.OwnerID] == nil || m == nil || m.Machine.Revoked || r.Session.ProjectID != "" && projectRole(st, r.Session.OwnerID, r.Session.ProjectID) == "" {
 				break
 			}
 			return r, nil
@@ -53,7 +53,7 @@ func runtimeSource(st *state, r *http.Request) *sessionRecord {
 	return source
 }
 func runtimeTargetAllowed(st *state, source *sessionRecord, target Session, write bool) bool {
-	if source.Session.ProjectID != target.ProjectID {
+	if source.Session.ProjectID != target.ProjectID || systemSession(st, source.Session) != systemSession(st, target) {
 		return false
 	}
 	if target.ProjectID == "" {
@@ -65,7 +65,20 @@ func runtimeTargetAllowed(st *state, source *sessionRecord, target Session, writ
 func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 	source := runtimeSource(st, r)
 	if source != nil && source.AutomationScopes != nil && r.URL.Path != "/api/v1/runtime/status" {
-		return runtimeModuleDenied()
+		if !allowsModule(*source.AutomationScopes, "sessions") {
+			return runtimeModuleDenied()
+		}
+		switch {
+		case r.Method == "GET" && (r.URL.Path == "/api/v1/runtime/targets" ||
+			r.URL.Path == "/api/v1/runtime/skills" || strings.HasPrefix(r.URL.Path, "/api/v1/runtime/skills/") ||
+			strings.HasSuffix(r.URL.Path, "/read")):
+		case r.Method == "POST" && (r.URL.Path == "/api/v1/runtime/sessions/start" ||
+			strings.HasSuffix(r.URL.Path, "/watch") || strings.HasSuffix(r.URL.Path, "/wait") ||
+			strings.HasSuffix(r.URL.Path, "/cancel") || strings.HasSuffix(r.URL.Path, "/send") ||
+			strings.HasSuffix(r.URL.Path, "/answer")):
+		default:
+			return runtimeModuleDenied()
+		}
 	}
 	switch r.Pattern {
 	case runtimeSkillsListRoute, runtimeSkillArchiveRoute:
@@ -733,6 +746,11 @@ func (s *Server) runtimeSend(st *state, r *http.Request, raw []byte) (int, any, 
 		env.Source = "session:" + source.Session.ID
 		env.SenderName = source.Session.HarnessID + " · " + source.Session.Title
 		env.AutoHop = source.AutoHopCount + 1
+		env.RootEventID = source.AutoRootEventID
+		env.AutomationScopes = source.AutomationScopes
+		if source.AutomationScopes != nil && env.AutoHop >= maxAutoHops {
+			return 0, nil, conflict("The automatic message hop limit was reached.")
+		}
 	}
 	id, dispatched, err := s.appendInbox(st, target, env)
 	if err != nil {

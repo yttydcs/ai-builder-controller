@@ -178,11 +178,13 @@ func (s *Server) appendSessionCancellation(rec *sessionRecord) {
 }
 
 type pendingOutboxSnapshot struct {
-	sessionID string
-	projectID string
-	ownerID   string
-	title     string
-	items     []SessionMessageOutbox
+	sessionID  string
+	projectID  string
+	ownerID    string
+	title      string
+	scope      string
+	residentID string
+	items      []SessionMessageOutbox
 }
 
 func (s *Server) flushSessionOutbox(ctx context.Context) error {
@@ -191,6 +193,13 @@ func (s *Server) flushSessionOutbox(ctx context.Context) error {
 	}
 	s.messages.outboxMu.Lock()
 	defer s.messages.outboxMu.Unlock()
+	if err := s.flushResidentMessageChanges(ctx); err != nil {
+		return err
+	}
+	s.flushHealthEvents(ctx)
+	if err := s.flushEventInboxes(ctx); err != nil {
+		return err
+	}
 	s.store.mu.Lock()
 	var snapshots []pendingOutboxSnapshot
 	for _, rec := range s.store.state.Sessions {
@@ -200,11 +209,13 @@ func (s *Server) flushSessionOutbox(ctx context.Context) error {
 		items := make([]SessionMessageOutbox, len(rec.MessageOutbox))
 		copy(items, rec.MessageOutbox)
 		snapshots = append(snapshots, pendingOutboxSnapshot{
-			sessionID: rec.Session.ID,
-			projectID: rec.Session.ProjectID,
-			ownerID:   rec.Session.OwnerID,
-			title:     rec.Session.Title,
-			items:     items,
+			sessionID:  rec.Session.ID,
+			projectID:  rec.Session.ProjectID,
+			ownerID:    rec.Session.OwnerID,
+			title:      rec.Session.Title,
+			scope:      sessionMessageScope(rec),
+			residentID: rec.Session.ResidentAgentID,
+			items:      items,
 		})
 	}
 	s.store.mu.Unlock()
@@ -216,10 +227,7 @@ func (s *Server) flushSessionOutbox(ctx context.Context) error {
 	processedKeys := map[string]map[string]bool{}
 	var syncErr error
 	for _, snap := range snapshots {
-		scope := "personal"
-		if snap.projectID != "" {
-			scope = "project"
-		}
+		scope := snap.scope
 		for _, item := range snap.items {
 			if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 				return s.syncOutboxItemPG(ctx, tx, snap, scope, item)
@@ -301,16 +309,22 @@ func (s *Server) syncOutboxItemPG(ctx context.Context, db pgx.Tx, snap pendingOu
 			return err
 		}
 		// Zero-Cost When Unobserved Gate: only emit external route deliveries if at least one active route observes this session!
-		if s.messages.hasActiveConsumer("session", snap.sessionID, snap.projectID, snap.ownerID, "session.permission.requested") {
+		if s.messages.hasScopedConsumer(scope, "session", snap.sessionID, snap.projectID, snap.ownerID, "session.permission.requested") {
 			_, err := s.emitSessionMessage(ctx, db, snap, scope, interactionID, "session.permission.requested", item, summary)
 			return err
 		}
 		return nil
 
 	case "session.turn.completed", "session.failed":
-		if s.messages.hasActiveConsumer("session", snap.sessionID, snap.projectID, snap.ownerID, item.Kind) {
-			_, err := s.emitSessionMessage(ctx, db, snap, scope, "", item.Kind, item, item.Title)
-			return err
+		observed := s.messages.hasScopedConsumer(scope, "session", snap.sessionID, snap.projectID, snap.ownerID, item.Kind) ||
+			snap.residentID != "" && s.messages.hasScopedConsumer(scope, "resident_agent", snap.residentID, snap.projectID, snap.ownerID, item.Kind)
+		if observed {
+			if _, err := s.emitSessionMessage(ctx, db, snap, scope, "", item.Kind, item, item.Title); err != nil {
+				return err
+			}
+		}
+		if !observed && scope == "project" && item.Kind == "session.failed" {
+			return s.emitHealthTx(ctx, db, healthEvent{scope: scope, project: snap.projectID, owner: snap.ownerID, kind: "project_health", ref: snap.projectID, eventType: item.Kind, severity: item.Severity, subjectKind: "session", subjectID: snap.sessionID, dedup: item.Key, root: item.RootEventID, hop: item.HopCount, scopes: item.AllowedScopes, details: map[string]any{"residentAgentId": snap.residentID, "details": item.Details}})
 		}
 		return nil
 	case "session_cancel":
@@ -359,6 +373,15 @@ func (s *Server) emitSessionMessage(ctx context.Context, tx pgx.Tx, snap pending
 		return PlatformEvent{}, err
 	}
 	payload := map[string]any{"sessionId": snap.sessionID, "sessionTitle": snap.title, "title": item.Title, "details": item.Details}
+	if snap.residentID != "" {
+		payload["residentAgentId"] = snap.residentID
+	}
+	if item.RouteKey != "" {
+		payload["routeKey"] = item.RouteKey
+	}
+	if item.RootEventID != "" {
+		payload["rootEventId"] = item.RootEventID
+	}
 	if interactionID != "" {
 		payload["interactionId"], payload["requestId"], payload["options"] = interactionID, item.RequestID, item.Options
 	}
@@ -366,8 +389,12 @@ func (s *Server) emitSessionMessage(ctx context.Context, tx pgx.Tx, snap pending
 	if err != nil {
 		return PlatformEvent{}, err
 	}
-	event, _, err := emitEventTx(ctx, tx, src, eventEmitInput{
-		Summary: summary, Sender: snap.title, EventType: eventType, Payload: raw, DedupKey: item.Key,
+	healthRef := ""
+	if scope == "project" && eventType == "session.failed" {
+		healthRef = snap.projectID
+	}
+	event, _, err := s.emitEventTx(ctx, tx, src, eventEmitInput{
+		Summary: summary, Sender: snap.title, EventType: eventType, Severity: item.Severity, Payload: raw, DedupKey: item.Key, routeResidentRef: snap.residentID, routeHealthRef: healthRef,
 		subjectKind: "session", subjectID: snap.sessionID, interactionID: interactionID,
 		allowedScopes: item.AllowedScopes, causationID: item.CausationID,
 	}, item.HopCount, item.RootEventID, item.CreatedAt)
@@ -538,23 +565,39 @@ func (s *Server) dispatchInteractionAPI(r *http.Request, a moduleIdentity, patte
 		}
 		s.store.mu.Unlock()
 
-		includePersonal := projectFilter == "" && a.scope("")
+		scope := r.URL.Query().Get("scope")
+		if scope != "" && !(scope == "project" && projectFilter == "") {
+			if _, err := messageScope(scope, projectFilter); err != nil {
+				return 0, nil, err
+			}
+		}
+		includeSystem := projectFilter == "" && (scope == "" || scope == "system") && s.messageRole(a, "system", a.userID, "") != ""
+		if scope == "system" {
+			if err := s.authorizeMessageScope(a, scope, projectFilter); err != nil {
+				return 0, nil, err
+			}
+		}
+		includePersonal := projectFilter == "" && (scope == "" || scope == "personal") && a.scope("") &&
+			(a.session == nil || sessionMessageScope(a.session) != "system")
+		if scope == "personal" || scope == "system" || a.session != nil && sessionMessageScope(a.session) == "system" {
+			visibleProjects = []string{}
+		}
 		if projectFilter != "" {
 			if !slices.Contains(visibleProjects, projectFilter) {
 				return 0, nil, messageForbidden()
 			}
 			visibleProjects = []string{projectFilter}
 		}
-		const visible = `((project_id='' AND owner_id=$1 AND $3) OR project_id=ANY($2))`
+		const visible = `((scope='personal' AND project_id='' AND owner_id=$1 AND $3) OR (scope='project' AND project_id=ANY($2)) OR ($4 AND scope='system' AND project_id=''))`
 		var openCount int64
 		err := db.QueryRow(ctx, "SELECT count(*) FROM aib_interactions WHERE "+visible+" AND status='open'",
-			a.userID, visibleProjects, includePersonal).Scan(&openCount)
+			a.userID, visibleProjects, includePersonal, includeSystem).Scan(&openCount)
 		if err != nil {
 			return 0, nil, err
 		}
 		rows, err := db.Query(ctx, "SELECT "+interactionFields+" FROM aib_interactions WHERE "+visible+`
- AND ($4='all' OR status=$4) ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT $5`,
-			a.userID, visibleProjects, includePersonal, statusFilter, limit)
+ AND ($5='all' OR status=$5) ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT $6`,
+			a.userID, visibleProjects, includePersonal, includeSystem, statusFilter, limit)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -579,7 +622,7 @@ func (s *Server) dispatchInteractionAPI(r *http.Request, a moduleIdentity, patte
 				if err != nil {
 					return 0, nil, err
 				}
-				if !canAct && (item.ProjectID == "" && item.OwnerID != a.userID ||
+				if !canAct && item.Scope != "system" && (item.ProjectID == "" && item.OwnerID != a.userID ||
 					item.ProjectID != "" && projectRole(st, a.userID, item.ProjectID) == "") {
 					continue
 				}
@@ -669,6 +712,9 @@ func (s *Server) respondMessageInteraction(ctx context.Context, a messageRespons
 	item, err := loadMessageInteraction(ctx, db, id)
 	if err != nil {
 		return 0, nil, err
+	}
+	if item.Scope == "system" && a.messageRole(st, item.Scope, item.OwnerID, item.ProjectID) == "" {
+		return 0, nil, siteAdminRequired()
 	}
 	rec := st.Sessions[item.SubjectID]
 	allowed, err := s.messageResponseAllowed(ctx, st, a.moduleIdentity, item)

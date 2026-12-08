@@ -32,6 +32,8 @@ type messageStore struct {
 	outboxDirty       atomic.Bool
 	indexDirty        atomic.Bool
 	outboxMu          sync.Mutex
+	healthMu          sync.Mutex
+	healthEvents      []healthEvent
 	consumers         atomic.Pointer[messageConsumerIndex]
 	consumerRefreshMu sync.Mutex
 	cancel            context.CancelFunc
@@ -134,9 +136,9 @@ type EventSource struct {
 const sourceSelect = `SELECT s.id,s.scope,s.project_id,s.owner_id,s.name,s.description,s.kind,s.channel_id,
  coalesce(c.name,''),coalesce(c.provider,''),
  (SELECT count(*) FROM aib_event_subscriptions b WHERE b.source_id=s.id),
- (SELECT count(*) FROM aib_events e WHERE e.source_id=s.id),
- (SELECT max(created_at) FROM aib_events e WHERE e.source_id=s.id),s.created_at,s.updated_at
- FROM aib_event_sources s LEFT JOIN aib_channels c ON c.id=s.channel_id`
+ (SELECT count(*) FROM aib_events e WHERE e.source_id=s.id AND e.scope=s.scope),
+ (SELECT max(created_at) FROM aib_events e WHERE e.source_id=s.id AND e.scope=s.scope),s.created_at,s.updated_at
+ FROM aib_event_sources s LEFT JOIN aib_channels c ON c.id=s.channel_id AND c.scope=s.scope`
 
 func scanEventSource(row pgx.Row) (s EventSource, err error) {
 	err = row.Scan(&s.ID, &s.Scope, &s.ProjectID, &s.OwnerID, &s.Name, &s.Description, &s.Kind, &s.ChannelID,
@@ -169,6 +171,7 @@ type eventAttachment struct {
 }
 
 type PlatformEvent struct {
+	Severity      string            `json:"severity"`
 	ID            string            `json:"id"`
 	SourceID      string            `json:"sourceId"`
 	SourceName    string            `json:"sourceName,omitempty"`
@@ -190,10 +193,10 @@ type PlatformEvent struct {
 	CreatedAt     time.Time `json:"createdAt"`
 }
 
-const eventFields = "id,source_id,project_id,scope,event_type,summary,sender,payload,attachments,hop_count,root_event_id,circuit_broken,created_at,allowed_scopes,schema_version,subject_kind,subject_id,causation_id"
+const eventFields = "id,source_id,project_id,scope,event_type,summary,sender,payload,attachments,hop_count,root_event_id,circuit_broken,created_at,allowed_scopes,schema_version,subject_kind,subject_id,causation_id,severity"
 
 func scanPlatformEvent(row pgx.Row) (e PlatformEvent, err error) {
-	err = row.Scan(&e.ID, &e.SourceID, &e.ProjectID, &e.Scope, &e.EventType, &e.Summary, &e.Sender, &e.Payload, &e.Attachments, &e.HopCount, &e.RootEventID, &e.CircuitBroken, &e.CreatedAt, &e.allowedScopes, &e.SchemaVersion, &e.SubjectKind, &e.SubjectID, &e.CausationID)
+	err = row.Scan(&e.ID, &e.SourceID, &e.ProjectID, &e.Scope, &e.EventType, &e.Summary, &e.Sender, &e.Payload, &e.Attachments, &e.HopCount, &e.RootEventID, &e.CircuitBroken, &e.CreatedAt, &e.allowedScopes, &e.SchemaVersion, &e.SubjectKind, &e.SubjectID, &e.CausationID, &e.Severity)
 	return
 }
 
@@ -206,6 +209,10 @@ func loadPlatformEvent(ctx context.Context, db tableDB, id string) (PlatformEven
 }
 
 type eventEmitInput struct {
+	threadRouteMatched                                          *bool
+	threadSessionID, threadRouteTargetID                        string
+	Severity                                                    string `json:"severity,omitempty"`
+	routeResidentRef, routeHealthRef                            string
 	Summary                                                     string          `json:"summary"`
 	Sender                                                      string          `json:"sender"`
 	EventType                                                   string          `json:"eventType"`
@@ -438,7 +445,7 @@ func matchesEvent(filter EventFilterConfig, e PlatformEvent) bool {
 	return true
 }
 
-func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitInput, hop int, root string, now time.Time) (PlatformEvent, bool, error) {
+func (s *Server) emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitInput, hop int, root string, now time.Time) (PlatformEvent, bool, error) {
 	var sourceID string
 	if err := tx.QueryRow(ctx, "SELECT id FROM aib_event_sources WHERE id=$1 AND deleted_at IS NULL FOR SHARE", src.ID).Scan(&sourceID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -461,19 +468,30 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 	}
 	if root == "" {
 		root = id
+		if in.EventType == "agent.route" && in.subjectKind == "session" {
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(in.Payload, &payload); err != nil {
+				return PlatformEvent{}, false, err
+			}
+			payload["rootEventId"], _ = json.Marshal(root)
+			in.Payload, err = json.Marshal(payload)
+			if err != nil {
+				return PlatformEvent{}, false, err
+			}
+		}
 	}
-	e := PlatformEvent{ID: id, SourceID: src.ID, SourceName: src.Name, ProjectID: src.ProjectID, Scope: src.Scope, EventType: in.EventType,
+	e := PlatformEvent{ID: id, SourceID: src.ID, SourceName: src.Name, ProjectID: src.ProjectID, Scope: src.Scope, EventType: in.EventType, Severity: in.Severity,
 		Summary: in.Summary, Sender: in.Sender, Payload: in.Payload, Attachments: in.attachments, HopCount: hop, RootEventID: root, CircuitBroken: hop >= maxAutoHops, SchemaVersion: 1, SubjectKind: in.subjectKind, SubjectID: in.subjectID, CausationID: in.causationID, CreatedAt: now, allowedScopes: in.allowedScopes}
-	tag, err := tx.Exec(ctx, `INSERT INTO aib_events (id,source_id,scope,project_id,dedup_key,hop_count,root_event_id,sender,event_type,summary,payload,attachments,circuit_broken,created_at,allowed_scopes,subject_kind,subject_id,causation_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT(source_id,dedup_key) DO NOTHING`,
-		e.ID, src.ID, e.Scope, e.ProjectID, in.DedupKey, e.HopCount, e.RootEventID, e.Sender, e.EventType, e.Summary, e.Payload, e.Attachments, e.CircuitBroken, now, e.allowedScopes, e.SubjectKind, e.SubjectID, e.CausationID)
+	tag, err := tx.Exec(ctx, `INSERT INTO aib_events (id,source_id,scope,project_id,dedup_key,hop_count,root_event_id,sender,event_type,summary,payload,attachments,circuit_broken,created_at,allowed_scopes,subject_kind,subject_id,causation_id,severity)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) ON CONFLICT(source_id,dedup_key) DO NOTHING`,
+		e.ID, src.ID, e.Scope, e.ProjectID, in.DedupKey, e.HopCount, e.RootEventID, e.Sender, e.EventType, e.Summary, e.Payload, e.Attachments, e.CircuitBroken, now, e.allowedScopes, e.SubjectKind, e.SubjectID, e.CausationID, e.Severity)
 	if err != nil {
 		return e, false, err
 	}
 	if tag.RowsAffected() == 0 {
 		old, err := scanPlatformEvent(tx.QueryRow(ctx, "SELECT "+eventFields+` FROM aib_events WHERE source_id=$1 AND dedup_key=$2
-   AND summary=$3 AND sender=$4 AND event_type=$5 AND payload=$6::jsonb AND attachments=$7::jsonb`,
-			src.ID, in.DedupKey, e.Summary, e.Sender, e.EventType, e.Payload, e.Attachments))
+   AND summary=$3 AND sender=$4 AND event_type=$5 AND payload=$6::jsonb AND attachments=$7::jsonb AND severity=$8`,
+			src.ID, in.DedupKey, e.Summary, e.Sender, e.EventType, e.Payload, e.Attachments, e.Severity))
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = problem(409, "DEDUP_CONFLICT", "The deduplication key already identifies a different event.")
 		}
@@ -491,6 +509,7 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 	if err != nil {
 		return e, false, err
 	}
+	enqueueAt := s.now().UTC()
 	batch := &pgx.Batch{}
 	for _, sub := range subs {
 		if !matchesEvent(sub.Filter, e) {
@@ -501,9 +520,9 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 			return e, false, err
 		}
 		batch.Queue(`INSERT INTO aib_event_deliveries(id,event_id,subscription_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at)
-  VALUES($1,$2,$3,$4,$5,$6,'realtime','pending',$7,$7,$7)`, delivery, e.ID, sub.ID, src.ID, sub.TargetKind, sub.TargetID, now)
+  VALUES($1,$2,$3,$4,$5,$6,'realtime','pending',$7,$7,$7)`, delivery, e.ID, sub.ID, src.ID, sub.TargetKind, sub.TargetID, enqueueAt)
 	}
-	if err := enqueueRouteDeliveriesTx(ctx, tx, batch, src, e, in, now); err != nil {
+	if err := enqueueRouteDeliveriesTx(ctx, tx, batch, src, e, in, enqueueAt); err != nil {
 		return e, false, err
 	}
 	return e, false, tx.SendBatch(ctx, batch).Close()
@@ -511,7 +530,7 @@ func emitEventTx(ctx context.Context, tx pgx.Tx, src EventSource, in eventEmitIn
 
 func (s *Server) persistMessageEvent(ctx context.Context, src EventSource, in eventEmitInput, hop int, root string) (e PlatformEvent, dedup bool, err error) {
 	err = pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
-		e, dedup, err = emitEventTx(ctx, tx, src, in, hop, root, s.now())
+		e, dedup, err = s.emitEventTx(ctx, tx, src, in, hop, root, s.now())
 		return err
 	})
 	if err == nil {
@@ -519,4 +538,8 @@ func (s *Server) persistMessageEvent(ctx context.Context, src EventSource, in ev
 		s.messages.signalBulk()
 	}
 	return
+}
+
+func validEventSeverity(s string) bool {
+	return s == "" || s == "warning" || s == "error" || s == "critical"
 }

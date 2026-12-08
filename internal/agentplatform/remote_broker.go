@@ -790,6 +790,13 @@ func (broker *remoteBroker) nodeFrame(peer *remotePeer, frame RemoteEnvelope) er
 		if err == nil && cache && cacheAvailable {
 			broker.cacheLocked(rec.Operation.ID, rec.Snapshot.OwnerID, frame.Result)
 		}
+		if err == nil && !success {
+			if deviceConnectionFailure(problem(422, code, "")) {
+				s.deviceHealth(rec.Snapshot.OwnerID, rec.Snapshot.DeviceID, "device.connection.failed", healthEvent{})
+			} else if remoteMutation(rec.Operation.Kind) {
+				s.deviceHealth(rec.Snapshot.OwnerID, rec.Snapshot.DeviceID, "device.exec.failed", healthEvent{})
+			}
+		}
 		return err
 	}
 	rec := s.store.state.Remote.Sessions[frame.SessionID]
@@ -865,6 +872,13 @@ func (broker *remoteBroker) nodeFrame(peer *remotePeer, frame RemoteEnvelope) er
 			return err
 		}
 		updated := s.store.state.Remote.Sessions[frame.SessionID].Session
+		if status == "failed" || status == "lost" {
+			if rec.Session.Status == "connecting" || deviceConnectionFailure(problem(422, frame.ErrorCode, "")) {
+				s.deviceHealth(rec.Snapshot.OwnerID, rec.Snapshot.DeviceID, "device.connection.failed", healthEvent{})
+			} else if frame.ErrorCode != "" {
+				s.deviceHealth(rec.Snapshot.OwnerID, rec.Snapshot.DeviceID, "device.exec.failed", healthEvent{})
+			}
+		}
 		if updated.Kind == "kubernetes_logs" && updated.Status == "closed" {
 			broker.mu.Lock()
 			if buffer := broker.buffers[frame.SessionID]; buffer != nil {

@@ -29,23 +29,28 @@ func scanIdentityBinding(row pgx.Row) (b MessageIdentityBinding, err error) {
 	return
 }
 
-func boundMessageUser(ctx context.Context, db tableDB, st *state, provider, app, external string) (string, error) {
+func lookupMessageBinding(ctx context.Context, db tableDB, provider, app, external string) (string, string, error) {
 	var user, via string
 	err := db.QueryRow(ctx, `SELECT user_id,verified_via FROM aib_identity_bindings
  WHERE provider=$1 AND app_id=$2 AND external_id=$3 AND revoked_at IS NULL
  AND verified_via IN ('bot_code','oauth','manual') AND (provider<>'feishu' OR verified_via<>'bot_code' OR feishu_ws_verified)`, provider, app, external).Scan(&user, &via)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	if err != nil {
-		return "", err
+	return user, via, err
+}
+
+func trustedMessageBinding(st *state, user, via string) bool {
+	// Older versions labeled directory-derived bindings as manual.
+	return st.Users[user] != nil && (via != "manual" || isSiteAdmin(st, user))
+}
+
+func boundMessageUser(ctx context.Context, db tableDB, st *state, provider, app, external string) (string, error) {
+	user, via, err := lookupMessageBinding(ctx, db, provider, app, external)
+	if !trustedMessageBinding(st, user, via) {
+		user = ""
 	}
-	// Older versions labeled directory-derived bindings as manual. Only a
-	// current site administrator can have a trusted manual binding.
-	if st.Users[user] == nil || via == "manual" && !isSiteAdmin(st, user) {
-		return "", nil
-	}
-	return user, nil
+	return user, err
 }
 
 func (s *Server) messageIdentityBindings(r *http.Request, a moduleIdentity, pattern string, raw []byte) (int, any, error) {
@@ -68,8 +73,6 @@ func (s *Server) messageIdentityBindings(r *http.Request, a moduleIdentity, patt
 		bindings, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (MessageIdentityBinding, error) { return scanIdentityBinding(row) })
 		return 200, map[string]any{"bindings": bindings}, err
 	case "POST /api/v1/messages/identity-bindings/{id}/delete":
-		s.store.mu.Lock()
-		defer s.store.mu.Unlock()
 		tag, err := db.Exec(ctx, "UPDATE aib_identity_bindings SET revoked_at=$3 WHERE id=$1 AND user_id=$2", r.PathValue("id"), a.userID, s.now())
 		if err != nil {
 			return 0, nil, err
@@ -102,7 +105,7 @@ func (s *Server) messageIdentityBindings(r *http.Request, a moduleIdentity, patt
 		if err != nil {
 			return 0, nil, err
 		}
-		if s.messageRole(a, channel.OwnerID, channel.ProjectID) == "" {
+		if s.messageRole(a, channel.Scope, channel.OwnerID, channel.ProjectID) == "" {
 			return 0, nil, missing()
 		}
 		cfg, err := s.channelConfiguration(channel)

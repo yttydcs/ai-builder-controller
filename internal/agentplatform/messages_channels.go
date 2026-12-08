@@ -213,13 +213,17 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 	switch pattern {
 	case "GET /api/v1/channels":
 		project := r.URL.Query().Get("projectId")
-		if _, err := messageScope(r.URL.Query().Get("scope"), project); err != nil {
+		scope, err := messageScope(r.URL.Query().Get("scope"), project)
+		if err != nil {
 			return 0, nil, err
 		}
-		if s.messageRole(a, a.userID, project) == "" {
+		if err := s.authorizeMessageScope(a, scope, project); err != nil {
+			return 0, nil, err
+		}
+		if s.messageRole(a, scope, a.userID, project) == "" {
 			return 0, nil, messageForbidden()
 		}
-		rows, err := db.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE deleted_at IS NULL AND project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY created_at DESC,id", project, a.userID)
+		rows, err := db.Query(ctx, "SELECT "+channelFields+" FROM aib_channels WHERE deleted_at IS NULL AND project_id=$1 AND scope=$3 AND ($3<>'personal' OR owner_id=$2) ORDER BY created_at DESC,id", project, a.userID, scope)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -240,7 +244,10 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 		if err != nil {
 			return 0, nil, err
 		}
-		if !editable(s.messageRole(a, a.userID, in.ProjectID)) {
+		if err := s.authorizeMessageScope(a, scope, in.ProjectID); err != nil {
+			return 0, nil, err
+		}
+		if !editable(s.messageRole(a, scope, a.userID, in.ProjectID)) {
 			return 0, nil, messageForbidden()
 		}
 		id, err := newID("ch_")
@@ -252,9 +259,14 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 		c, err = s.saveChannel(ctx, c, in, true)
 		return 201, map[string]any{"channel": c}, err
 	case "GET /api/v1/channels/{id}/sends":
-		var ownerID, projectID string
-		err := db.QueryRow(ctx, "SELECT owner_id,project_id FROM aib_channels WHERE id=$1", id).Scan(&ownerID, &projectID)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && s.messageRole(a, ownerID, projectID) == "" {
+		var ownerID, projectID, scope string
+		err := db.QueryRow(ctx, "SELECT owner_id,project_id,scope FROM aib_channels WHERE id=$1", id).Scan(&ownerID, &projectID, &scope)
+		if err == nil {
+			if err := s.authorizeMessageScope(a, scope, projectID); err != nil {
+				return 0, nil, err
+			}
+		}
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && s.messageRole(a, scope, ownerID, projectID) == "" {
 			return 0, nil, missing()
 		}
 		if err != nil {
@@ -267,7 +279,10 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 	if err != nil {
 		return 0, nil, err
 	}
-	role := s.messageRole(a, c.OwnerID, c.ProjectID)
+	if err := s.authorizeMessageScope(a, c.Scope, c.ProjectID); err != nil {
+		return 0, nil, err
+	}
+	role := s.messageRole(a, c.Scope, c.OwnerID, c.ProjectID)
 	if role == "" {
 		return 0, nil, missing()
 	}

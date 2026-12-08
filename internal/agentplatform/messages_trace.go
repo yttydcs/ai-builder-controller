@@ -50,6 +50,9 @@ func (s *Server) messageTrace(ctx context.Context, a moduleIdentity, id string) 
 	if err != nil {
 		return 0, nil, err
 	}
+	if err := s.authorizeMessageScope(a, start.Scope, start.ProjectID); err != nil {
+		return 0, nil, err
+	}
 	sources, err := s.visibleMessageSources(ctx, a, true)
 	if err != nil {
 		return 0, nil, err
@@ -112,48 +115,62 @@ func (s *Server) messageTrace(ctx context.Context, a moduleIdentity, id string) 
 	visibleItems := make([]MessageInteraction, 0, len(items))
 	interactionIDs := make([]string, 0, len(items))
 	for _, item := range items {
-		if s.messageRole(a, item.OwnerID, item.ProjectID) != "" {
+		if s.messageRole(a, item.Scope, item.OwnerID, item.ProjectID) != "" {
 			visibleItems = append(visibleItems, item)
 			interactionIDs = append(interactionIDs, item.ID)
 		}
 	}
 	rows, err = db.Query(ctx, `SELECT s.id,s.channel_id,c.name,coalesce(s.delivery_id,''),s.interaction_id,
- s.op,s.provider_message_id,s.content_version,s.status,s.last_error,s.created_at,c.owner_id,c.project_id
+ s.op,s.provider_message_id,s.content_version,s.status,s.last_error,s.created_at,c.owner_id,c.project_id,c.scope
  FROM aib_channel_sends s JOIN aib_channels c ON c.id=s.channel_id
  WHERE s.delivery_id=ANY($1) OR s.interaction_id=ANY($2) ORDER BY s.created_at,s.id`, deliveryIDs, interactionIDs)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer rows.Close()
-	sends := []messageTraceSend{}
-	for rows.Next() {
-		var send messageTraceSend
-		var owner, project string
-		if err := rows.Scan(&send.ID, &send.ChannelID, &send.ChannelName, &send.DeliveryID, &send.InteractionID, &send.Op,
-			&send.ProviderMessageID, &send.ContentVersion, &send.Status, &send.LastError, &send.CreatedAt, &owner, &project); err != nil {
-			return 0, nil, err
-		}
-		if s.messageRole(a, owner, project) != "" {
-			sends = append(sends, send)
+	type scopedSend struct {
+		messageTraceSend
+		owner, project, scope string
+	}
+	records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (send scopedSend, err error) {
+		err = row.Scan(&send.ID, &send.ChannelID, &send.ChannelName, &send.DeliveryID, &send.InteractionID, &send.Op,
+			&send.ProviderMessageID, &send.ContentVersion, &send.Status, &send.LastError, &send.CreatedAt, &send.owner, &send.project, &send.scope)
+		return
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	sends := make([]messageTraceSend, 0, len(records))
+	s.store.mu.Lock()
+	for _, send := range records {
+		if a.messageRole(&s.store.state, send.scope, send.owner, send.project) != "" {
+			sends = append(sends, send.messageTraceSend)
 		}
 	}
-	return 200, map[string]any{"rootEventId": root, "events": events, "deliveries": deliveries, "interactions": visibleItems, "sends": sends}, rows.Err()
+	s.store.mu.Unlock()
+	return 200, map[string]any{"rootEventId": root, "events": events, "deliveries": deliveries, "interactions": visibleItems, "sends": sends}, nil
 }
 
 func (s *Server) messageTraceTarget(ctx context.Context, a moduleIdentity, d *EventDelivery) error {
 	var q string
 	switch d.TargetKind {
 	case "channel":
-		q = "SELECT name,owner_id,project_id FROM aib_channels WHERE id=$1"
+		q = "SELECT name,owner_id,project_id,scope FROM aib_channels WHERE id=$1"
 	case "script":
-		q = "SELECT name,owner_id,project_id FROM aib_scripts WHERE id=$1"
+		q = "SELECT name,owner_id,project_id,scope FROM aib_scripts WHERE id=$1"
 	case "table":
-		q = "SELECT name,owner_id,project_id FROM aib_data_tables WHERE id=$1"
+		q = "SELECT name,owner_id,project_id,scope FROM aib_data_tables WHERE id=$1"
+	case "resident_agent":
+		s.store.mu.Lock()
+		defer s.store.mu.Unlock()
+		if resident := s.store.state.ResidentAgents[d.TargetID]; resident != nil && a.messageRole(&s.store.state, resident.Scope, resident.OwnerID, resident.ProjectID) != "" {
+			d.TargetName = resident.Name
+		}
+		return nil
 	case "session":
 		s.store.mu.Lock()
 		defer s.store.mu.Unlock()
 		st := &s.store.state
-		if rec := st.Sessions[d.TargetID]; rec != nil && a.scriptRole(st, rec.Session.OwnerID, rec.Session.ProjectID) != "" {
+		if rec := st.Sessions[d.TargetID]; rec != nil && a.messageRole(st, sessionMessageScope(rec), rec.Session.OwnerID, rec.Session.ProjectID) != "" {
 			d.TargetName = rec.Session.Title
 		}
 		return nil
@@ -163,12 +180,12 @@ func (s *Server) messageTraceTarget(ctx context.Context, a moduleIdentity, d *Ev
 	if d.TargetKind == "table" && s.tables == nil {
 		return nil
 	}
-	var name, owner, project string
-	err := s.messages.pg.QueryRow(ctx, q, d.TargetID).Scan(&name, &owner, &project)
+	var name, owner, project, scope string
+	err := s.messages.pg.QueryRow(ctx, q, d.TargetID).Scan(&name, &owner, &project, &scope)
 	if err == pgx.ErrNoRows {
 		return nil
 	}
-	if err == nil && s.messageRole(a, owner, project) != "" {
+	if err == nil && s.messageRole(a, scope, owner, project) != "" {
 		d.TargetName = name
 	}
 	return err

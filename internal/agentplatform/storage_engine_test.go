@@ -23,7 +23,7 @@ func testStorageState() *state {
 
 func newStorageEngineTest(t *testing.T, st *state) *storageStore {
 	t.Helper()
-	s, err := openStorageStore(Config{StateFile: filepath.Join(t.TempDir(), "state.json"), AdminToken: testStorageKey}, st, time.Now)
+	s, err := openStorageStore(Config{StateFile: filepath.Join(t.TempDir(), "state.json"), AdminToken: testStorageKey}, st, time.Now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

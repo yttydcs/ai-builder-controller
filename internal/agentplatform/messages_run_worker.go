@@ -49,7 +49,7 @@ func (s *Server) advanceMessageBatch(ctx context.Context) (bool, error) {
 		return worked, err
 	}
 	db := s.messages.pg
-	rows, err := db.Query(ctx, `SELECT r.id,r.target_id,r.project_id,r.owner_id FROM aib_runs r
+	rows, err := db.Query(ctx, `SELECT r.id,r.target_id,r.scope,r.project_id,r.owner_id FROM aib_runs r
  WHERE (r.status='running' AND (SELECT count(*) FROM aib_work_items WHERE run_id=r.id AND status='running') < r.max_concurrency
   AND EXISTS (SELECT 1 FROM aib_work_items WHERE run_id=r.id AND status='pending')
   AND NOT EXISTS (`+messageBatchRealtimeWork+`))
@@ -59,7 +59,7 @@ func (s *Server) advanceMessageBatch(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate messageBatchCandidate, err error) {
-		err = row.Scan(&candidate.id, &candidate.targetID, &candidate.projectID, &candidate.ownerID)
+		err = row.Scan(&candidate.id, &candidate.targetID, &candidate.scope, &candidate.projectID, &candidate.ownerID)
 		return
 	})
 	if err != nil {
@@ -75,7 +75,7 @@ func (s *Server) advanceMessageBatch(ctx context.Context) (bool, error) {
 }
 
 type messageBatchCandidate struct {
-	id, targetID, projectID, ownerID string
+	id, targetID, scope, projectID, ownerID string
 }
 
 func (s *Server) advanceMessageBatchCandidate(ctx context.Context, candidate messageBatchCandidate) (bool, error) {
@@ -89,9 +89,9 @@ func (s *Server) advanceMessageBatchCandidate(ctx context.Context, candidate mes
 		return false, err
 	}
 	allowed := false
-	if err == nil && script.ProjectID == candidate.projectID && script.ConcurrencyPolicy != "cancel_previous" {
+	if err == nil && script.Scope == candidate.scope && script.ProjectID == candidate.projectID && script.ConcurrencyPolicy != "cancel_previous" {
 		s.store.mu.Lock()
-		allowed = scriptRunAuthority(&s.store.state, ScriptRun{ProjectID: candidate.projectID, TriggeredByUser: candidate.ownerID,
+		allowed = scriptRunAuthority(&s.store.state, ScriptRun{Scope: script.Scope, ProjectID: candidate.projectID, TriggeredByUser: candidate.ownerID,
 			ownerID: script.OwnerID, authorizedBy: script.AuthorizedBy})
 		s.store.mu.Unlock()
 	}
@@ -261,10 +261,10 @@ func (s *Server) completeMessageRun(ctx context.Context, tx pgx.Tx, id string) e
 
 func (s *Server) emitMessageRunSummary(ctx context.Context, tx pgx.Tx, run MessageBatchRun, version int64) error {
 	tableRef, scriptRef := "", ""
-	if run.SourceKind == "table_view" && s.messages.hasActiveConsumer("table", run.SourceRef, run.ProjectID, run.OwnerID, "batch.run.completed") {
+	if run.SourceKind == "table_view" && s.messages.hasScopedConsumer(run.Scope, "table", run.SourceRef, run.ProjectID, run.OwnerID, "batch.run.completed") {
 		tableRef = run.SourceRef
 	}
-	if s.messages.hasActiveConsumer("script", run.TargetID, run.ProjectID, run.OwnerID, "batch.run.completed") {
+	if s.messages.hasScopedConsumer(run.Scope, "script", run.TargetID, run.ProjectID, run.OwnerID, "batch.run.completed") {
 		scriptRef = run.TargetID
 	}
 	if (run.SummaryRouteID == "" && tableRef == "" && scriptRef == "") || !allowsModule(run.allowedScopes, "messages") {
@@ -278,7 +278,7 @@ func (s *Server) emitMessageRunSummary(ctx context.Context, tx pgx.Tx, run Messa
 	if err != nil {
 		return err
 	}
-	_, _, err = emitEventTx(ctx, tx, source, eventEmitInput{EventType: "batch.run.completed", Summary: run.Name + " · " + run.Status,
+	_, _, err = s.emitEventTx(ctx, tx, source, eventEmitInput{EventType: "batch.run.completed", Summary: run.Name + " · " + run.Status,
 		Payload: body, DedupKey: fmt.Sprintf("run:%s:%d:completed", run.ID, version), routeID: run.SummaryRouteID,
 		subjectKind: "run", subjectID: run.ID, routeSourceKind: "table", routeSourceRef: tableRef, routeScriptRef: scriptRef, allowedScopes: run.allowedScopes}, 0, "", run.UpdatedAt)
 	return err

@@ -167,7 +167,7 @@ func (s *Server) saveScript(ctx context.Context, st *state, a moduleIdentity, id
 	d := ScriptDetail{OwnerID: a.userID, ProjectID: in.ProjectID, AuthorizedBy: a.userID, ExecMode: "inline", ConcurrencyPolicy: "queue",
 		MaxParallel: 4, TimeoutSeconds: 300, EnvVars: []scriptEnv{}, Milestones: []ScriptMilestoneDef{}, CronTZ: "Asia/Shanghai", Version: 1, CreatedAt: now}
 	if create {
-		d.Scope, err = validateTableScope(in.Scope, in.ProjectID)
+		d.Scope, err = messageScope(in.Scope, in.ProjectID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -180,6 +180,15 @@ func (s *Server) saveScript(ctx context.Context, st *state, a moduleIdentity, id
 		if err != nil {
 			return 0, nil, err
 		}
+	}
+	role, err := a.scriptAccess(st, d.Scope, d.OwnerID, d.ProjectID)
+	if err != nil && (!create || d.Scope == "system") {
+		return 0, nil, err
+	}
+	if !a.canWrite() || !editable(role) {
+		return 0, nil, scriptForbidden()
+	}
+	if !create {
 		if in.Scope != "" && in.Scope != d.Scope || in.ProjectID != "" && in.ProjectID != d.ProjectID {
 			return 0, nil, invalid("A script cannot move between scopes.")
 		}
@@ -187,13 +196,6 @@ func (s *Server) saveScript(ctx context.Context, st *state, a moduleIdentity, id
 			return 0, nil, problem(409, "SCRIPT_CHANGED", "Reload the script before editing it.")
 		}
 		d.Version++
-	}
-	role := a.scriptRole(st, d.OwnerID, d.ProjectID)
-	if role == "" && !create {
-		return 0, nil, missing()
-	}
-	if !a.canWrite() || !editable(role) {
-		return 0, nil, scriptForbidden()
 	}
 	executionEdit := create || in.Runtime != nil || in.ExecMode != nil || in.Code != nil || in.MachineID != nil || in.EnvVars != nil ||
 		in.RepoBranch != nil || in.TimeoutSeconds != nil || in.ConcurrencyPolicy != nil || in.MaxParallel != nil
@@ -256,7 +258,7 @@ func (s *Server) saveScript(ctx context.Context, st *state, a moduleIdentity, id
 		if err != nil {
 			return 0, nil, err
 		}
-		if src.ProjectID != d.ProjectID || !editable(a.scriptRole(st, src.OwnerID, src.ProjectID)) {
+		if src.Scope != d.Scope || src.ProjectID != d.ProjectID || !editable(a.messageRole(st, src.Scope, src.OwnerID, src.ProjectID)) {
 			return 0, nil, messageForbidden()
 		}
 	}
@@ -390,20 +392,20 @@ func (s *Server) dispatchScriptHTTP(r *http.Request, st *state, a moduleIdentity
 	}
 	if action == "list" || action == "runs" {
 		project := query.Get("projectId")
-		_, err := validateTableScope(query.Get("scope"), project)
+		scope, err := messageScope(query.Get("scope"), project)
 		if err != nil {
 			return 0, nil, err
 		}
-		if a.scriptRole(st, a.userID, project) == "" {
-			return 0, nil, missing()
+		if _, err := a.scriptAccess(st, scope, a.userID, project); err != nil {
+			return 0, nil, err
 		}
 		if action == "runs" {
-			runs, err := s.listScriptRuns(ctx, db, r, "project_id=$2 AND ($2<>'' OR owner_id=$3)", project, a.userID)
+			runs, err := s.listScriptRuns(ctx, db, r, "project_id=$2 AND ($3<>'personal' OR owner_id=$4) AND (scope=$3 OR (scope='' AND $3<>'system'))", project, scope, a.userID)
 			return 200, map[string]any{"runs": runs}, err
 		}
 		// The list projection carries metadata, with source and environment only on show.
 		fields := strings.Replace(strings.Replace(scriptFields, ",code,", ",'',", 1), ",env_vars,", ",'[]'::jsonb,", 1)
-		rows, err := db.Query(ctx, "SELECT "+fields+" FROM aib_scripts WHERE project_id=$1 AND ($1<>'' OR owner_id=$2) ORDER BY updated_at DESC,id", project, a.userID)
+		rows, err := db.Query(ctx, "SELECT "+fields+" FROM aib_scripts WHERE scope=$1 AND project_id=$2 AND ($1<>'personal' OR owner_id=$3) ORDER BY updated_at DESC,id", scope, project, a.userID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -415,9 +417,9 @@ func (s *Server) dispatchScriptHTTP(r *http.Request, st *state, a moduleIdentity
 		if err != nil {
 			return 0, nil, err
 		}
-		role := a.scriptRole(st, run.ownerID, run.ProjectID)
-		if role == "" {
-			return 0, nil, missing()
+		role, err := a.scriptAccess(st, run.Scope, run.ownerID, run.ProjectID)
+		if err != nil {
+			return 0, nil, err
 		}
 		switch action {
 		case "status":
@@ -446,9 +448,9 @@ func (s *Server) dispatchScriptHTTP(r *http.Request, st *state, a moduleIdentity
 	if err != nil {
 		return 0, nil, err
 	}
-	role := a.scriptRole(st, d.OwnerID, d.ProjectID)
-	if role == "" {
-		return 0, nil, missing()
+	role, err := a.scriptAccess(st, d.Scope, d.OwnerID, d.ProjectID)
+	if err != nil {
+		return 0, nil, err
 	}
 	switch action {
 	case "show":
@@ -639,7 +641,7 @@ func (s *Server) enqueueScript(ctx context.Context, tx pgx.Tx, d ScriptDetail, i
 	if origin.kind == "cron" {
 		authority = origin.user
 	}
-	r := ScriptRun{ID: id, ScriptID: d.ID, ScriptVersion: d.Version, ProjectID: d.ProjectID, TriggeredByKind: origin.kind, TriggeredByUser: origin.user,
+	r := ScriptRun{ID: id, ScriptID: d.ID, ScriptVersion: d.Version, Scope: d.Scope, ProjectID: d.ProjectID, TriggeredByKind: origin.kind, TriggeredByUser: origin.user,
 		HopCount: origin.hop, TriggerEventID: origin.triggerEvent, RootEventID: origin.rootEvent, allowedScopes: scopes, Status: "queued", InputPayload: in.Input, CreatedAt: now, ownerID: d.OwnerID, authorizedBy: authority, branch: branch, requestedMachine: machine,
 		TriggeredBySessionID: origin.sessionID, enqueued: true}
 	if len(d.Milestones) > 0 {
@@ -650,9 +652,9 @@ func (s *Server) enqueueScript(ctx context.Context, tx pgx.Tx, d ScriptDetail, i
 		priority = -1
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO aib_script_runs (id,script_id,script_version,project_id,triggered_by_kind,triggered_by_user,hop_count,
-		status,input_payload,created_at,owner_id,authorized_by,definition,requested_machine,branch,request_hash,trigger_event_id,root_event_id,allowed_scopes,progress,triggered_by_session_id,queue_priority)
-		VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
-		id, d.ID, d.Version, d.ProjectID, origin.kind, origin.user, origin.hop, in.Input, now, d.OwnerID, authority, d, machine, branch, hash, origin.triggerEvent, origin.rootEvent, scopes, r.Progress, r.TriggeredBySessionID, priority)
+		status,input_payload,created_at,owner_id,authorized_by,definition,requested_machine,branch,request_hash,trigger_event_id,root_event_id,allowed_scopes,progress,triggered_by_session_id,queue_priority,scope)
+		VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+		id, d.ID, d.Version, d.ProjectID, origin.kind, origin.user, origin.hop, in.Input, now, d.OwnerID, authority, d, machine, branch, hash, origin.triggerEvent, origin.rootEvent, scopes, r.Progress, r.TriggeredBySessionID, priority, r.Scope)
 	return r, err
 }
 

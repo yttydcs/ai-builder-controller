@@ -37,10 +37,33 @@ func collaboratorRole(role string) bool {
 	return role == "viewer" || role == "editor" || role == "admin"
 }
 
+func systemNativeSession(st *state, machineID, nativeID string) bool {
+	if nativeID == "" {
+		return false
+	}
+	for _, record := range st.Sessions {
+		session := record.Session
+		if session.MachineID == machineID && session.NativeSessionID == nativeID && systemSession(st, session) {
+			return true
+		}
+	}
+	return false
+}
+
+func systemNativeSessionDenied() error {
+	return problem(403, "SYSTEM_SESSION_RESTRICTED", "Only site administrators can access system session history outside projects.")
+}
+
 func (s *Server) nativeHistoryAccess(st *state, userID, machineID, harnessID, projectID, nativeID string, write bool) error {
 	m := st.Machines[machineID]
 	if m == nil {
 		return missing()
+	}
+	if systemNativeSession(st, machineID, nativeID) {
+		if projectID != "" || !isSiteAdmin(st, userID) {
+			return systemNativeSessionDenied()
+		}
+		return nil
 	}
 	known := false
 	for _, record := range st.Sessions {
@@ -289,6 +312,9 @@ func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pa
 		}
 		if err := jsonFields(raw, &input); err != nil {
 			return err
+		}
+		if (input.ProjectID != "" || !isSiteAdmin(st, p.UserID)) && systemNativeSession(st, input.MachineID, input.ResumeID) {
+			return systemNativeSessionDenied()
 		}
 		if err := s.executionScope(st, p.UserID, input.MachineID, input.ProjectID, input.Cwd, true); err != nil {
 			return err

@@ -32,6 +32,18 @@ type MessageInput struct {
 	cloudSkillSources []cloudSkillSource
 }
 type InboxEnvelope struct {
+	EventID           string `json:"eventId,omitempty"`
+	AuthorizedBy      string `json:"authorizedBy,omitempty"`
+	SourceScope       string `json:"sourceScope,omitempty"`
+	ResidentAgentID   string `json:"residentAgentId,omitempty"`
+	RouteID           string `json:"routeId,omitempty"`
+	RouteTargetID     string `json:"routeTargetId,omitempty"`
+	SubscriptionID    string `json:"subscriptionId,omitempty"`
+	DirectThreadReply bool   `json:"directThreadReply,omitempty"`
+	ExternalProvider  string `json:"externalProvider,omitempty"`
+	ExternalAppID     string `json:"externalAppId,omitempty"`
+	ExternalSenderID  string `json:"externalSenderId,omitempty"`
+
 	SenderUserID     string              `json:"senderUserId,omitempty"`
 	SenderAvatar     string              `json:"senderAvatar,omitempty"`
 	SenderAnonymous  bool                `json:"senderAnonymous,omitempty"`
@@ -59,7 +71,7 @@ type ingestReceipt struct {
 }
 
 func isEventEnvelope(env InboxEnvelope) bool {
-	return env.Kind == "connector" && env.RootEventID != "" && len(env.References) == 1 && env.References[0].Kind == "event"
+	return env.EventID != "" || env.RootEventID != "" && strings.HasPrefix(env.Source, "event:") && (env.Kind == "connector" || env.Kind == "user")
 }
 
 func hasMachineInbox(st *state, machineID string) bool {
@@ -121,8 +133,55 @@ func (s *Server) appendInbox(st *state, r *sessionRecord, env InboxEnvelope) (st
 // Called only inside a Controller transaction. Queue removal, open/message
 // ordering, counters and display events commit together with the durable queue.
 func (s *Server) pumpSessionInbox(st *state, record *sessionRecord) (bool, error) {
+	return s.pumpSessionInboxWithEvents(st, record, nil)
+}
+
+func (s *Server) pumpSessionInboxWithEvents(st *state, record *sessionRecord, checked *inboxVerification) (bool, error) {
 	if len(record.Inbox) == 0 || sessionBusy(record.Session.Status) || record.Session.ArchivedAt != nil || record.WorktreeCleaned {
 		return false, nil
+	}
+	if residentInboxPaused(st, record) {
+		return false, nil
+	}
+	record.Inbox = slices.DeleteFunc(record.Inbox, func(env InboxEnvelope) bool {
+		return !s.inboxEnvelopeAuthorized(st, record, env)
+	})
+	if len(record.Inbox) == 0 {
+		return false, nil
+	}
+	verifiedReferences := map[string]ResourceReference{}
+	for _, env := range record.Inbox {
+		if needsInboxVerification(env) && (checked == nil || !checked.envelopes[env.ID]) {
+			s.markSessionOutboxDirty()
+			return false, nil
+		}
+	}
+	record.Inbox = slices.DeleteFunc(record.Inbox, func(env InboxEnvelope) bool {
+		if !isEventEnvelope(env) {
+			return false
+		}
+		event := checked.events[inboxEventID(env)]
+		if !event.allowed(st, record, env) || !checked.authorized(st, record, env, event) {
+			return true
+		}
+		if event.scope == sessionMessageScope(record) {
+			verifiedReferences[event.ref.ID] = event.ref
+		}
+		return false
+	})
+	if len(record.Inbox) == 0 {
+		return false, nil
+	}
+	for _, env := range record.Inbox {
+		for _, ref := range env.References {
+			if ref.Kind != "event" {
+				continue
+			}
+			event := checked.events[ref.ID]
+			if event.allowed(st, record, InboxEnvelope{}) && event.scope == sessionMessageScope(record) {
+				verifiedReferences[ref.ID] = event.ref
+			}
+		}
 	}
 	m := st.Machines[record.Session.MachineID]
 	if m == nil || !s.machineAvailable(st, m.Machine) {
@@ -154,29 +213,6 @@ func (s *Server) pumpSessionInbox(st *state, record *sessionRecord) (bool, error
 			}
 		}
 		if !idle {
-			return false, nil
-		}
-	}
-	// Remove queued automation whose event was deleted or is no longer visible.
-	var eventRefs []ResourceReference
-	for _, env := range record.Inbox {
-		if isEventEnvelope(env) {
-			eventRefs = append(eventRefs, env.References[0])
-		}
-	}
-	if len(eventRefs) > 0 {
-		visible, err := s.loadEventReferences(st, record.Session.OwnerID, record.Session.ProjectID, eventRefs)
-		if err != nil {
-			return false, err
-		}
-		record.Inbox = slices.DeleteFunc(record.Inbox, func(env InboxEnvelope) bool {
-			if !isEventEnvelope(env) {
-				return false
-			}
-			_, ok := visible[env.References[0].ID]
-			return !ok
-		})
-		if len(record.Inbox) == 0 {
 			return false, nil
 		}
 	}
@@ -258,16 +294,39 @@ func (s *Server) pumpSessionInbox(st *state, record *sessionRecord) (bool, error
 		}
 	}
 	// Reference access can change while queued. Never deliver stale grants.
-	refs, err := s.resolveReferences(st, record.Session.OwnerID, record, input.References, false)
+	var refs []ResourceReference
+	var err error
+	if len(verifiedReferences) > 0 || checked != nil {
+		refs, err = s.resolveReferencesWithEvents(st, record.Session.OwnerID, record, input.References, false, verifiedReferences)
+	} else {
+		refs, err = s.resolveReferences(st, record.Session.OwnerID, record, input.References, false)
+	}
 	if err != nil {
 		return false, s.inboxBlocked(record, err)
 	}
 	input.References = refs
+	priorScopes, priorRoot, priorHop, priorCircuit := record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount, record.CircuitBroken
+	if !reset && priorScopes != nil {
+		incomingScopes = intersectModuleScopes(incomingScopes, *priorScopes)
+	}
+	if incomingScopes != nil && !human {
+		autoApprove := false
+		input.AutoApprove = &autoApprove
+	}
+	record.AutomationScopes = automationScopePointer(incomingScopes)
+	record.AutoHopCount, record.AutoRootEventID = nextHop, nextRoot
+	if reset {
+		record.CircuitBroken = false
+		if human || eventHop < 0 {
+			record.AutoHopCount, record.AutoRootEventID = 0, ""
+		}
+	}
 	request, _ := http.NewRequest("POST", "/", nil)
 	request.SetPathValue("id", record.Session.ID)
 	withActor(request, principal{UserID: record.Session.OwnerID})
 	_, _, err = s.dispatchMessage(st, request, input, data)
 	if err != nil {
+		record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount, record.CircuitBroken = priorScopes, priorRoot, priorHop, priorCircuit
 		if e, ok := err.(*apiError); ok && (e.status == 409 || e.status == 403 || e.status == 422 || e.code == "CLOUD_SKILL_NOT_FOUND") {
 			return false, s.inboxBlocked(record, err)
 		}
@@ -275,23 +334,6 @@ func (s *Server) pumpSessionInbox(st *state, record *sessionRecord) (bool, error
 	}
 	record.Inbox = nil
 	record.InboxError = ""
-	if !reset && record.AutomationScopes != nil {
-		incomingScopes = intersectModuleScopes(incomingScopes, *record.AutomationScopes)
-	}
-	record.AutomationScopes = automationScopePointer(incomingScopes)
-	if reset {
-		record.AutoHopCount = 0
-		record.AutoRootEventID = nextRoot
-		if human || eventHop < 0 {
-			record.AutoRootEventID = ""
-		} else {
-			record.AutoHopCount = nextHop
-		}
-		record.CircuitBroken = false
-	} else {
-		record.AutoHopCount = nextHop
-		record.AutoRootEventID = nextRoot
-	}
 	return true, nil
 }
 func (s *Server) deleteInbox(st *state, r *http.Request, _ []byte) (int, any, error) {

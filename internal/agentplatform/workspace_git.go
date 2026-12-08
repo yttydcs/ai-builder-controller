@@ -285,6 +285,10 @@ func (s *Server) worktreeOpenPayload(st *state, record *sessionRecord, payload m
 		return problem(422, "NODE_UPDATE_REQUIRED", "Update this Node before creating worktrees.")
 	}
 	payload["worktree"], payload["locationMode"] = true, "attached"
+	execution := st.Machines[executionMachineID(record)]
+	if record.WorktreeIfGit && execution != nil && execution.Machine.WorktreeIfGit && (loc == nil || loc.Mode != "managed") {
+		payload["worktreeIfGit"] = true
+	}
 	if loc != nil {
 		payload["locationMode"] = loc.Mode
 		if p := st.Projects[loc.ProjectID]; p != nil {

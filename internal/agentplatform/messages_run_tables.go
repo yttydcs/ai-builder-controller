@@ -35,7 +35,7 @@ func (s *Server) snapshotMessageTable(ctx context.Context, a moduleIdentity, in 
 		}
 		keys[row] = true
 	}
-	actor := s.messageTableActor(a.userID, in.ProjectID)
+	actor := s.messageTableActor(a.userID, in.Scope, in.ProjectID, in.SourceRef)
 	actor.token = a.token
 	var name string
 	items := []MessageWorkItem{}
@@ -43,6 +43,9 @@ func (s *Server) snapshotMessageTable(ctx context.Context, a moduleIdentity, in 
 		t, err := loadTableWithColumns(ctx, tx, in.SourceRef, false)
 		if err != nil {
 			return err
+		}
+		if t.Scope != in.Scope {
+			return messageForbidden()
 		}
 		level := "read"
 		if in.WritebackConfig.Enabled {
@@ -80,10 +83,15 @@ func (s *Server) snapshotMessageTable(ctx context.Context, a moduleIdentity, in 
 	return name, items, err
 }
 
-func (s *Server) messageTableActor(user, project string) tableActor {
+func (s *Server) messageTableActor(user, scope, project, tableID string) tableActor {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	return tableActor{userID: user, roles: tableProjectRoles(&s.store.state, user), runtimeProject: &project}
+	st := &s.store.state
+	a := tableActor{userID: user, roles: tableProjectRoles(st, user), runtimeProject: &project}
+	if scope == "system" && isSiteAdmin(st, user) {
+		a.systemRouteTableID = tableID
+	}
+	return a
 }
 
 func validateMessageWriteback(t TableSummary, config MessageWritebackConfig) error {
@@ -118,7 +126,7 @@ func (s *Server) writeBackMessageItem(ctx context.Context, run MessageBatchRun, 
 		return tablesUnconfigured()
 	}
 	cfg := run.WritebackConfig
-	actor := s.messageTableActor(run.OwnerID, run.ProjectID)
+	actor := s.messageTableActor(run.OwnerID, run.Scope, run.ProjectID, run.SourceRef)
 	actor.messageScopes = run.allowedScopes
 	cells := map[string]any{}
 	for col, value := range map[string]string{
@@ -130,6 +138,9 @@ func (s *Server) writeBackMessageItem(ctx context.Context, run MessageBatchRun, 
 	}
 	input := tableRowsInput{Patches: []map[string]any{{"rowId": item.ItemKey, "expectedVersion": json.Number(fmt.Sprint(item.inputVersion)), "cells": cells}}}
 	input.beforeWrite = func(tx pgx.Tx, t *TableSummary, _ *tableRowsInput) error {
+		if t.Scope != run.Scope {
+			return messageForbidden()
+		}
 		var status string
 		err := tx.QueryRow(ctx, `SELECT w.status FROM aib_runs r JOIN aib_work_items w ON w.run_id=r.id
  WHERE r.id=$1 AND w.id=$2 AND w.script_run_id=$3 FOR UPDATE OF r,w`, run.ID, item.ID, item.scriptRunID).Scan(&status)
@@ -156,7 +167,7 @@ func (s *Server) writeBackMessageItem(ctx context.Context, run MessageBatchRun, 
 }
 
 func (s *Server) emitTableMessageChange(ctx context.Context, tx pgx.Tx, t TableSummary, actor tableActor, patches []preparedTablePatch) error {
-	if !s.messages.hasActiveConsumer("table", t.ID, t.ProjectID, t.OwnerID, "table.rows.changed") {
+	if !s.messages.hasScopedConsumer(t.Scope, "table", t.ID, t.ProjectID, t.OwnerID, "table.rows.changed") {
 		return nil
 	}
 	if t.collabNotice == nil || !strings.HasPrefix(t.collabNotice.Kind, "rows_") || len(t.collabNotice.RowIDs) == 0 {
@@ -195,7 +206,7 @@ func (s *Server) emitTableMessageChange(ctx context.Context, tx pgx.Tx, t TableS
 	if err != nil {
 		return err
 	}
-	_, _, err = emitEventTx(ctx, tx, src, eventEmitInput{Summary: t.Name + " rows changed", EventType: "table.rows.changed",
+	_, _, err = s.emitEventTx(ctx, tx, src, eventEmitInput{Summary: t.Name + " rows changed", EventType: "table.rows.changed",
 		DedupKey: fmt.Sprintf("table:%s:%d", t.ID, t.Revision), Payload: payload, subjectKind: "table", subjectID: t.ID,
 		causationID: cause, allowedScopes: scopes}, hop, root, now)
 	return err

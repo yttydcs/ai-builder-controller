@@ -72,7 +72,11 @@ func (s *Server) openPublicShare(w http.ResponseWriter, r *http.Request) {
 		writeError(w, shareExpired())
 		return
 	}
-	session := st.Sessions[record.Share.SessionID]
+	session, err := publicShareSession(st, record)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	viewer, err := s.publicShareViewer(st, r, input.publicShareVisitor, record.Share)
 	if err != nil {
 		writeError(w, err)
@@ -104,6 +108,9 @@ func (s *Server) publicShareAccess(st *state, r *http.Request, input publicShare
 	record := s.publicShareByToken(st, input.ShareToken)
 	if record == nil || !record.Share.available(s.now()) {
 		return nil, PresenceViewer{}, shareExpired()
+	}
+	if _, err := publicShareSession(st, record); err != nil {
+		return nil, PresenceViewer{}, err
 	}
 	viewer, err := s.publicShareViewer(st, r, input, record.Share)
 	if err != nil {
@@ -150,6 +157,21 @@ func (s *Server) pollPublicShare(w http.ResponseWriter, r *http.Request) {
 	viewer.FocusSequence = min(input.FocusSequence, int64(len(visibleSessionEvents(session, record.access(session.Session.ID)))))
 	_, viewers := s.updatePresence(session.Session.ID, viewer, input.presenceTab(), input.Leave)
 	writeJSON(w, 200, s.publicSharePage(st, record, input.AfterSequence, viewers))
+}
+
+func systemSessionShareDenied() error {
+	return problem(403, "SYSTEM_SESSION_SHARE_FORBIDDEN", "System sessions cannot be shared.")
+}
+
+func publicShareSession(st *state, share *sessionShareRecord) (*sessionRecord, error) {
+	session := st.Sessions[share.Share.SessionID]
+	if session == nil {
+		return nil, shareExpired()
+	}
+	if systemSession(st, session.Session) {
+		return nil, systemSessionShareDenied()
+	}
+	return session, nil
 }
 
 var publicSessionPrivateFields = [...]string{"cwd", "machineId", "worktreeBranch", "parentSessionId", "sessionId"}

@@ -161,8 +161,10 @@ CREATE INDEX IF NOT EXISTS aib_interaction_responses_interaction ON aib_interact
 
 ALTER TABLE aib_event_sources ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 -- Use a distinct index name to migrate existing installations once.
-CREATE UNIQUE INDEX IF NOT EXISTS aib_event_sources_active_origin
- ON aib_event_sources(origin_kind,origin_ref) WHERE kind='system' AND origin_kind IN ('session','table','run') AND deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS aib_event_sources_scoped_active_origin
+ ON aib_event_sources(scope,project_id,(CASE WHEN scope='personal' THEN owner_id ELSE '' END),origin_kind,origin_ref)
+ WHERE kind='system' AND origin_kind IN ('session','table','run','resident_agent','system_health','project_health','machine','device','script') AND deleted_at IS NULL;
+DROP INDEX IF EXISTS aib_event_sources_active_origin;
 DROP INDEX IF EXISTS aib_event_sources_system_origin;
 
 CREATE INDEX IF NOT EXISTS aib_events_root ON aib_events(root_event_id,created_at,id);
@@ -268,3 +270,10 @@ UPDATE aib_identity_bindings SET revoked_at=now()
 ALTER TABLE aib_event_deliveries ADD COLUMN IF NOT EXISTS ingress_ws_verified BOOL NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS aib_event_deliveries_realtime_script ON aib_event_deliveries (target_id,next_retry_at)
  WHERE lane='realtime' AND target_kind='script' AND status IN ('pending','delivering');
+
+ALTER TABLE aib_events ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT '';
+ALTER TABLE aib_route_sources ADD COLUMN IF NOT EXISTS severities TEXT[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS aib_event_deliveries_route_cooldown ON aib_event_deliveries(route_id,source_id,created_at DESC) WHERE route_id<>'';
+CREATE INDEX IF NOT EXISTS aib_conversation_links_session ON aib_conversation_links(session_id);
+
+ALTER TABLE aib_conversation_links ADD COLUMN IF NOT EXISTS route_target_id TEXT NOT NULL DEFAULT '';

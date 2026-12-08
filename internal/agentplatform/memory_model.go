@@ -520,7 +520,7 @@ func normalizePATScopes(input []string) ([]string, error) {
 	var scopes []string
 	for _, scope := range input {
 		switch scope {
-		case "memory", "files", "tables", "messages", "scripts":
+		case "memory", "files", "tables", "messages", "scripts", "sessions":
 		default:
 			return nil, invalid("scopes may include memory, files, tables, messages and scripts.")
 		}

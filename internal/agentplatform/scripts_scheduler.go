@@ -178,7 +178,7 @@ func (s *Server) fireDueScripts(ctx context.Context, st *state) error {
 			return err
 		}
 		for _, d := range due {
-			run := ScriptRun{TriggeredByUser: d.AuthorizedBy, ownerID: d.OwnerID, authorizedBy: d.AuthorizedBy, ProjectID: d.ProjectID}
+			run := ScriptRun{Scope: d.Scope, TriggeredByUser: d.AuthorizedBy, ownerID: d.OwnerID, authorizedBy: d.AuthorizedBy, ProjectID: d.ProjectID}
 			next, parseErr := nextScriptFire(d.CronExpr, d.CronTZ, now)
 			if parseErr != nil || !scriptRunAuthority(st, run) {
 				if _, err := tx.Exec(ctx, "UPDATE aib_scripts SET cron_enabled=false,next_fire_at=NULL WHERE id=$1", d.ID); err != nil {
@@ -202,20 +202,20 @@ func (s *Server) fireDueScripts(ctx context.Context, st *state) error {
 }
 
 type scriptReservation struct {
-	id, script, project, user, authority, owner, logical, worker, instance, status string
-	deadline                                                                       *time.Time
-	payloadSent                                                                    bool
-	bulk                                                                           bool
+	id, script, scope, project, user, authority, owner, logical, worker, instance, status string
+	deadline                                                                              *time.Time
+	payloadSent                                                                           bool
+	bulk                                                                                  bool
 }
 
 func (s *Server) scriptReservations(ctx context.Context) ([]scriptReservation, error) {
-	rows, err := s.scripts.pg.Query(ctx, `SELECT id,script_id,project_id,triggered_by_user,authorized_by,owner_id,
+	rows, err := s.scripts.pg.Query(ctx, `SELECT id,script_id,scope,project_id,triggered_by_user,authorized_by,owner_id,
 		machine_id,worker_machine_id,instance_id,status,deadline_at,payload_sent,`+scriptRunBulkPredicate+` FROM aib_script_runs WHERE status IN `+scriptActiveStates)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (r scriptReservation, err error) {
-		err = row.Scan(&r.id, &r.script, &r.project, &r.user, &r.authority, &r.owner, &r.logical, &r.worker, &r.instance, &r.status, &r.deadline, &r.payloadSent, &r.bulk)
+		err = row.Scan(&r.id, &r.script, &r.scope, &r.project, &r.user, &r.authority, &r.owner, &r.logical, &r.worker, &r.instance, &r.status, &r.deadline, &r.payloadSent, &r.bulk)
 		return
 	})
 }
@@ -269,7 +269,7 @@ func (s *Server) advanceScripts(ctx context.Context) error {
 		if r.bulk {
 			bulkByScript[r.script]++
 		}
-		authorized := scriptRunAuthority(st, ScriptRun{ProjectID: r.project, TriggeredByUser: r.user, ownerID: r.owner, authorizedBy: r.authority}) &&
+		authorized := scriptRunAuthority(st, ScriptRun{Scope: r.scope, ProjectID: r.project, TriggeredByUser: r.user, ownerID: r.owner, authorizedBy: r.authority}) &&
 			scriptMachineAllowed(st, ScriptDetail{OwnerID: r.owner, ProjectID: r.project}, r.authority, r.logical)
 		if r.status != "canceling" && (lost || !authorized || r.deadline != nil && !now.Before(*r.deadline)) {
 			reason := "canceled"
@@ -410,15 +410,9 @@ func (s *Server) settleDeletedWorkerScripts(ctx context.Context, st *state, work
 	return nil
 }
 
-func (s *Server) suspendMemberScripts(ctx context.Context, st *state, project, user string) error {
+func (s *Server) suspendMemberScripts(ctx context.Context, project, user string, machines []string) error {
 	if s.scripts == nil {
 		return nil
-	}
-	machines := map[string]bool{}
-	for id, m := range st.Machines {
-		if m.Machine.OwnerID == user {
-			machines[id] = true
-		}
 	}
 	var canceled scriptCanceledRuns
 	err := pgx.BeginFunc(ctx, s.scripts.pg, func(tx pgx.Tx) error {
@@ -426,10 +420,12 @@ func (s *Server) suspendMemberScripts(ctx context.Context, st *state, project, u
 			return err
 		}
 		return s.cancelScripts(ctx, tx, &canceled, "project_id=$2 AND (triggered_by_user=$3 OR authorized_by=$3 OR machine_id=ANY($4) OR requested_machine=ANY($4))",
-			"canceled", project, user, sortedKeys(machines))
+			"canceled", project, user, machines)
 	})
 	if err == nil {
+		s.store.mu.Lock()
 		canceled.emit(s)
+		s.store.mu.Unlock()
 		s.scripts.signal()
 	}
 	return err

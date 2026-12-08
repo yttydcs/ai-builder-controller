@@ -266,6 +266,9 @@ func (s *Server) activatePoolSwitch(st *state, record *sessionRecord) error {
 		return err
 	}
 	if candidate.ID == "" {
+		if project := record.Session.ProjectID; project != "" {
+			s.emitHealth(healthEvent{scope: "project", project: project, kind: "project_health", ref: project, eventType: "account_pool.exhausted", severity: "warning", subjectKind: "account_pool", subjectID: pool.ID}.causedBy(record))
+		}
 		return s.failPoolSession(record, pool.Name, "暂无可用健康账号")
 	}
 	op, err := s.queuePoolAccountPush(st, m, record.Session.HarnessID, candidate)

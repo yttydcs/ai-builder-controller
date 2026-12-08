@@ -155,7 +155,30 @@ func inboundConnectionError(provider string, err error) string {
 }
 
 func (s *Server) connectorStatus(ctx context.Context, c MessageChannel, status string, connected bool, description string) {
-	if err := s.channelStatus(ctx, c, map[string]any{"status": status, "connected": connected, "lastError": description}); err != nil && ctx.Err() == nil {
+	patch := map[string]any{"status": status, "connected": connected, "lastError": description}
+	e := healthEvent{scope: c.Scope, project: c.ProjectID, owner: c.OwnerID, kind: "project_health", ref: c.ProjectID,
+		eventType: "channel.disconnected", severity: "warning", subjectKind: "channel", subjectID: c.ID}
+	if c.Scope == "system" {
+		e.kind, e.ref, e.eventType, e.severity = "system_health", "platform", "system.channel.disconnected", "error"
+	}
+	if status == "error" && (c.Scope == "system" || c.Scope == "project") && s.messages.observesHealth(e) {
+		if err := pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE aib_channels SET status_summary=status_summary || $3::jsonb
+ WHERE id=$1 AND version=$2 AND status_summary->>'status' IS DISTINCT FROM 'error'`, c.ID, c.Version, patch)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+			e.details = map[string]any{"error": description}
+			return s.emitHealthTx(ctx, tx, e)
+		}); err == nil {
+			s.messages.signal()
+			s.messages.signalBulk()
+			return
+		} else if ctx.Err() == nil {
+			log.Print("could not persist inbound channel health event")
+		}
+	}
+	if err := s.channelStatus(ctx, c, patch); err != nil && ctx.Err() == nil {
 		log.Print("could not persist inbound channel connection status")
 	}
 }
