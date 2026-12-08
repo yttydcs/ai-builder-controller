@@ -61,6 +61,8 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 		Worktree             *bool             `json:"worktree,omitempty"`
 		UncommittedPatch     string            `json:"uncommittedPatch,omitempty"`
 		HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
+		HandoffUpToSequence  json.RawMessage   `json:"handoffUpToSequence,omitempty"`
+		HandoffMode          *string           `json:"handoffMode,omitempty"`
 		MachineID            string            `json:"machineId"`
 		HarnessID            string            `json:"harnessId"`
 		Cwd                  string            `json:"cwd"`
@@ -78,6 +80,21 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 	}
 	if len(input.UncommittedPatch) > 512<<10 {
 		return 0, nil, invalid("uncommittedPatch exceeds 512 KiB.")
+	}
+	var handoffUpToSequence int64
+	if input.HandoffUpToSequence != nil {
+		if input.HandoffFromSessionID == "" || json.Unmarshal(input.HandoffUpToSequence, &handoffUpToSequence) != nil || handoffUpToSequence <= 0 {
+			return 0, nil, invalid("handoffUpToSequence must be a positive integer and requires handoffFromSessionId.")
+		}
+	}
+	handoffMode := ""
+	if input.HandoffMode != nil {
+		handoffMode = *input.HandoffMode
+		if handoffMode != "handoff" && handoffMode != "branch" {
+			return 0, nil, invalid("handoffMode must be handoff or branch.")
+		}
+	} else if input.HandoffFromSessionID != "" {
+		handoffMode = "handoff"
 	}
 	var workspace *workspaceRecord
 	if input.WorkspaceID != "" {
@@ -179,6 +196,8 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 		}
 	}
 	record.Session.HandoffFromSessionID = input.HandoffFromSessionID
+	record.Session.HandoffUpToSequence = handoffUpToSequence
+	record.Session.HandoffMode = handoffMode
 	record.HandoffPending = input.HandoffFromSessionID != ""
 	record.Session.ConfigOptions = input.ConfigOptions
 	record.WorktreeIfGit, _ = r.Context().Value(unattendedWorktreeKey{}).(bool)
@@ -518,11 +537,23 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 		if source == nil || !s.canReadSession(st, record.Session.OwnerID, source.Session) {
 			return 0, nil, missing()
 		}
+		visibleSource := s.sessionRecordFor(st, record.Session.OwnerID, source)
+		if visibleSource == nil {
+			return 0, nil, missing()
+		}
 		if eventData == nil {
 			eventData = map[string]any{}
 		}
-		eventData["handoffFrom"] = map[string]any{"id": source.Session.ID, "title": source.Session.Title, "harnessId": source.Session.HarnessID}
-		prompt = handoffPrompt(s.sessionRecordFor(st, record.Session.OwnerID, source)) + prompt
+		mode := record.Session.HandoffMode
+		if mode == "" {
+			mode = "handoff"
+		}
+		upToSequence := record.Session.HandoffUpToSequence
+		eventData["handoffFrom"] = map[string]any{
+			"id": source.Session.ID, "title": source.Session.Title, "harnessId": source.Session.HarnessID,
+			"upToSequence": upToSequence, "mode": mode,
+		}
+		prompt = handoffPrompt(visibleSource, upToSequence) + prompt
 	}
 	if len(input.References) > 0 {
 		prompt = s.referencePrompt(st, actor(r).UserID, input.References) + prompt
@@ -559,7 +590,7 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	}
 	restoreContext := ""
 	if cluster && !live {
-		restoreContext = handoffPrompt(record)
+		restoreContext = handoffPrompt(record, 0)
 	}
 	if len(cloudSkills) > 0 {
 		boundedPayload := payload

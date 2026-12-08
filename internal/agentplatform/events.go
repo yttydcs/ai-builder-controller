@@ -89,7 +89,10 @@ func (s *Server) events(st *state, r *http.Request, raw []byte) (int, any, error
 
 func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
-		Events []IncomingEvent `json:"events"`
+		Events []struct {
+			IncomingEvent
+			Data json.RawMessage `json:"data"`
+		} `json:"events"`
 	}
 	if err := decodeBody(raw, &input); err != nil {
 		return 0, nil, err
@@ -104,7 +107,11 @@ func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any,
 	if !sessionRunsOn(record, r.PathValue("id")) {
 		return 0, nil, problem(403, "SESSION_FORBIDDEN", "This session belongs to another machine.")
 	}
-	for _, incoming := range input.Events {
+	for _, event := range input.Events {
+		incoming := event.IncomingEvent
+		if incoming.Type != "context_usage" && len(event.Data) > 0 && json.Unmarshal(event.Data, &incoming.Data) != nil {
+			return 0, nil, invalid("Invalid event data: data must be an object.")
+		}
 		// Old durable outboxes may still contain optional observations.
 		if incoming.Type == "catalog_observed" {
 			continue
@@ -115,6 +122,20 @@ func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any,
 			}
 			return r
 		}, incoming.Text)
+		if !safeID(incoming.EventID) || !bounded(incoming.Text, 100000) {
+			return 0, nil, invalid("Each event needs a safe eventId and text no longer than 100000 characters.")
+		}
+		if incoming.CreatedAt != "" {
+			if _, err := time.Parse(time.RFC3339Nano, incoming.CreatedAt); err != nil {
+				return 0, nil, invalid("Event createdAt must be an RFC3339 timestamp.")
+			}
+		}
+		if incoming.Type == "context_usage" {
+			if err := s.updateContextUsage(record, event.Data); err != nil {
+				return 0, nil, err
+			}
+			continue
+		}
 		encoded, err := json.Marshal(incoming)
 		if err != nil {
 			return 0, nil, invalid("Invalid event data.")
@@ -147,15 +168,37 @@ func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any,
 	return 200, map[string]bool{"ok": true}, nil
 }
 
-func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingEvent) error {
-	if !safeID(incoming.EventID) || !bounded(incoming.Text, 100000) {
-		return invalid("Each event needs a safe eventId and text no longer than 100000 characters.")
+func (s *Server) updateContextUsage(record *sessionRecord, raw json.RawMessage) error {
+	var counts map[string]*int64
+	if err := json.Unmarshal(raw, &counts); err != nil {
+		return invalid("context_usage data must contain nonnegative integer token counts.")
 	}
-	if incoming.CreatedAt != "" {
-		if _, err := time.Parse(time.RFC3339Nano, incoming.CreatedAt); err != nil {
-			return invalid("Event createdAt must be an RFC3339 timestamp.")
+	usage := SessionContextUsage{}
+	fields := map[string]*int64{
+		"usedTokens": &usage.UsedTokens, "contextWindow": &usage.ContextWindow,
+		"inputTokens": &usage.InputTokens, "cachedTokens": &usage.CachedTokens,
+		"outputTokens": &usage.OutputTokens, "totalTokens": &usage.TotalTokens,
+	}
+	for key, count := range counts {
+		field := fields[key]
+		if field == nil || count == nil || *count < 0 {
+			return invalid("context_usage data has an unknown field or a count that is not a nonnegative integer: " + key)
 		}
+		*field = *count
 	}
+	if usage.UsedTokens == 0 && usage.ContextWindow == 0 {
+		return invalid("context_usage requires positive usedTokens or contextWindow.")
+	}
+	if _, hasWindow := counts["contextWindow"]; !hasWindow && record.Session.ContextUsage != nil {
+		usage.ContextWindow = record.Session.ContextUsage.ContextWindow
+	}
+	usage.UpdatedAt = s.now().UTC()
+	record.Session.ContextUsage = &usage
+	record.Session.UpdatedAt = usage.UpdatedAt
+	return nil
+}
+
+func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingEvent) error {
 	current := &record.Session
 	// Delayed durable outboxes retain useful history after a Node restart, but
 	// cannot revive a process already marked lost or closed by the controller.

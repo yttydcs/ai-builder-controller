@@ -258,7 +258,7 @@ func TestM2HandoffFirstDispatchOnly(t *testing.T) {
 	status, result = f.request("POST", "/api/v1/sessions", ownerToken, f.key(), map[string]any{"machineId": machine, "harnessId": "codex", "cwd": "/work/project", "title": "Handoff", "handoffFromSessionId": source})
 	expect(t, status, 201, result)
 	id := result["id"].(string)
-	if result["handoffFromSessionId"] != source {
+	if result["handoffFromSessionId"] != source || result["handoffMode"] != "handoff" || result["handoffUpToSequence"] != nil {
 		t.Fatal(result)
 	}
 	f.event(machine, node, id, "handoff-idle", "status", map[string]any{"status": "idle"})

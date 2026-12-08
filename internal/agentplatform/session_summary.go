@@ -82,6 +82,7 @@ func projectSessionView(session Session, access *SharedSessionAccess, events []E
 			session.Status = "idle"
 		}
 		session.QueuedInboxCount, session.CircuitBroken, session.Error = 0, false, ""
+		session.ContextUsage = nil
 		session.UpdatedAt = session.CreatedAt
 		if len(events) > 0 {
 			if stamp, err := time.Parse(time.RFC3339Nano, events[len(events)-1].CreatedAt); err == nil {

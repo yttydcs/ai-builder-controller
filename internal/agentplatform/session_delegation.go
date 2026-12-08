@@ -497,7 +497,15 @@ func (s *Server) runtimeCancel(st *state, r *http.Request, raw []byte) (int, any
 	return 200, result, nil
 }
 
-func handoffPrompt(source *sessionRecord) string {
+func handoffPrompt(source *sessionRecord, upToSequence int64) string {
+	if upToSequence > 0 {
+		prefix := *source
+		prefix.Events = source.Events[:min(int64(len(source.Events)), upToSequence)]
+		// Current status and errors may come from turns after the cutoff.
+		prefix.Session.Status, prefix.Session.Error = "", ""
+		prefix.PendingPermissions = nil
+		source = &prefix
+	}
 	turns := extractSessionTurns(source)
 	start := len(turns) - 4
 	if start < 0 {
@@ -520,6 +528,13 @@ func handoffPrompt(source *sessionRecord) string {
 		}
 		summary = append(summary, entry)
 	}
-	meta, _ := json.Marshal(map[string]any{"id": source.Session.ID, "title": source.Session.Title, "harnessId": source.Session.HarnessID, "modelId": source.Session.ModelID, "cwd": source.Session.Cwd, "totalTurns": len(turns), "recentTurns": summary})
-	return "<handoff_context>\n" + string(meta) + "\nRead full history: aib session read " + source.Session.ID + "\n</handoff_context>\n"
+	context := map[string]any{"id": source.Session.ID, "title": source.Session.Title, "harnessId": source.Session.HarnessID, "modelId": source.Session.ModelID, "cwd": source.Session.Cwd, "totalTurns": len(turns), "recentTurns": summary}
+	historyHint := ""
+	if upToSequence > 0 {
+		context["upToSequence"] = upToSequence
+	} else {
+		historyHint = "Read full history: aib session read " + source.Session.ID + "\n"
+	}
+	meta, _ := json.Marshal(context)
+	return "<handoff_context>\n" + string(meta) + "\n" + historyHint + "</handoff_context>\n"
 }

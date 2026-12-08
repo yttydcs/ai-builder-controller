@@ -86,6 +86,8 @@ type Session struct {
 	DelegationDepth      int               `json:"delegationDepth,omitempty"`
 	RoutedCrossMachine   bool              `json:"routedCrossMachine,omitempty"`
 	HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
+	HandoffUpToSequence  int64             `json:"handoffUpToSequence,omitempty"`
+	HandoffMode          string            `json:"handoffMode,omitempty"`
 	Role                 string            `json:"role,omitempty"`
 	QueuedInboxCount     int               `json:"queuedInboxCount,omitempty"`
 	CircuitBroken        bool              `json:"circuitBroken,omitempty"`
@@ -106,6 +108,18 @@ type Session struct {
 	UpdatedAt            time.Time         `json:"updatedAt"`
 	ArchivedAt           *time.Time        `json:"archivedAt,omitempty"`
 	Error                string            `json:"error,omitempty"`
+
+	ContextUsage *SessionContextUsage `json:"contextUsage,omitempty"`
+}
+
+type SessionContextUsage struct {
+	UsedTokens    int64     `json:"usedTokens"`
+	ContextWindow int64     `json:"contextWindow,omitempty"`
+	InputTokens   int64     `json:"inputTokens,omitempty"`
+	CachedTokens  int64     `json:"cachedTokens,omitempty"`
+	OutputTokens  int64     `json:"outputTokens,omitempty"`
+	TotalTokens   int64     `json:"totalTokens,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 type Command struct {

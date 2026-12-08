@@ -583,7 +583,7 @@ func (s *Server) rolloverResidentAgent(st *state, r *http.Request, raw []byte) (
 		if err != nil {
 			return 0, nil, err
 		}
-		rec.ResidentHandoff = strings.Replace(handoffPrompt(old), "</handoff_context>", string(detail)+"\n</handoff_context>", 1)
+		rec.ResidentHandoff = strings.Replace(handoffPrompt(old, 0), "</handoff_context>", string(detail)+"\n</handoff_context>", 1)
 		s.queueResidentMessageChange(st, residentMessageChange{PreviousSessionID: previous, SessionID: rec.Session.ID})
 	} else if in.Note != "" {
 		detail, _ := json.Marshal(in.Note)
