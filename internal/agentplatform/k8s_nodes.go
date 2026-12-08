@@ -146,6 +146,9 @@ func (s *Server) createK8sNodeMachine(st *state, r *http.Request, raw []byte) (i
 	if !label(input.Name, 128) || !bounded(input.Description, 1024) || input.K8sNodeConfig == nil {
 		return 0, nil, invalid("A bounded name, description and k8sNodeConfig are required.")
 	}
+	if strings.TrimSpace(input.K8sNodeConfig.Image) == "" && st.SystemSettings != nil && strings.TrimSpace(st.SystemSettings.NodeUpdate.DefaultWorkerImage) != "" {
+		input.K8sNodeConfig.Image = strings.TrimSpace(st.SystemSettings.NodeUpdate.DefaultWorkerImage)
+	}
 	normalizeK8sNodeConfig(input.K8sNodeConfig)
 	if len(st.Machines) >= 1024 || len(st.Enrollments) >= 10000 {
 		return 0, nil, errStateLimit

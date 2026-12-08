@@ -50,7 +50,10 @@ func (s *Server) refreshUnchangedHeartbeat(st *state, r *http.Request, raw []byt
 	if err != nil {
 		return false, err
 	}
-	if old.GitProxyRuntime != input.GitProxyRuntime || old.WorkspaceRuntime != input.WorkspaceRuntime || old.WorktreeIfGit != input.WorktreeIfGit || old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
+	if !input.nodeBuildReport.matches(old) || old.GitProxyRuntime != input.GitProxyRuntime || old.WorkspaceRuntime != input.WorkspaceRuntime || old.WorktreeIfGit != input.WorktreeIfGit || old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
+		return false, nil
+	}
+	if _, eligible := s.autoNodeUpdate(st, m, input); eligible {
 		return false, nil
 	}
 	m.Machine.LastSeen = s.now().UTC()
@@ -119,6 +122,7 @@ func (s *Server) issueEnrollment(st *state, r *http.Request, raw []byte) (int, a
 
 func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
+		nodeBuildReport
 		NodeStorage      bool               `json:"nodeStorage,omitempty"`
 		Storage          *NodeStorageReport `json:"storage,omitempty"`
 		WorkspaceRuntime bool               `json:"workspaceRuntime,omitempty"`
@@ -151,7 +155,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	if !label(input.Name, 128) {
 		return 0, nil, invalid("A bounded machine name is required.")
 	}
-	report := report{GitProxyRuntime: input.GitProxyRuntime, WorkspaceRuntime: input.WorkspaceRuntime, ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, WorktreeIfGit: input.WorktreeIfGit, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
+	report := report{nodeBuildReport: input.nodeBuildReport, GitProxyRuntime: input.GitProxyRuntime, WorkspaceRuntime: input.WorkspaceRuntime, ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, WorktreeIfGit: input.WorktreeIfGit, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
 	report.NodeStorage, report.Storage = input.NodeStorage, input.Storage
 	if err := validateReport(report); err != nil {
 		return 0, nil, invalid(err.Error())
@@ -175,6 +179,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		rec.Machine.OS = input.OS
 		rec.Machine.Arch = input.Arch
 		rec.Machine.Version = input.Version
+		input.nodeBuildReport.apply(&rec.Machine)
 		rec.Machine.InstanceID = input.InstanceID
 		rec.Machine.Capacity = input.Capacity
 		rec.Machine.Roots = input.Roots
@@ -210,6 +215,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		return 0, nil, err
 	}
 	m := Machine{ControllerURL: strings.TrimSuffix(input.ControllerURL, "/"), OwnerID: e.OwnerID, ID: id, Name: input.Name, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, LastSeen: s.now().UTC(), Online: true}
+	input.nodeBuildReport.apply(&m)
 	st.Machines[id] = &machineRecord{Machine: m, TokenHash: digest([]byte(token))}
 	st.Machines[id].Machine.WorkspaceRuntime = input.WorkspaceRuntime
 	st.Machines[id].Machine.GitProxyRuntime = input.GitProxyRuntime
@@ -314,6 +320,8 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 			return 0, nil, err
 		}
 	}
+	reconcileNodeUpdate(m, input)
+	input.nodeBuildReport.apply(&m.Machine)
 	m.Machine.ControllerURL = strings.TrimSuffix(input.ControllerURL, "/")
 	m.Machine.OS = input.OS
 	m.Machine.Arch = input.Arch
@@ -351,6 +359,12 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 	}
 	if err := s.reconcileConfigurationSync(st, m.Machine.ID); err != nil {
 		return 0, nil, err
+	}
+	if artifact, eligible := s.autoNodeUpdate(st, m, input); eligible {
+		in := nodeUpdateRequest{Version: st.systemSettings().NodeUpdate.TargetVersion}
+		if _, err := s.appendNodeUpdate(st, m, in, artifact); err != nil {
+			return 0, nil, err
+		}
 	}
 	return 200, map[string]bool{"ok": true}, nil
 }
@@ -485,6 +499,14 @@ func (s *Server) commands(st *state, r *http.Request, raw []byte) (int, any, err
 				continue
 			}
 			command := record.Command
+			if command.Type == "self_update" && !supportsNodeUpdate(m) {
+				continue
+			}
+			legacyGit := !m.Machine.WorkspaceRuntime && (command.Type == "open" || command.Type == "repo_sync")
+			if _, hasCredentials := command.Payload["gitCredentials"]; legacyGit && hasCredentials {
+				command.Payload = maps.Clone(command.Payload)
+				delete(command.Payload, "gitCredentials")
+			}
 			if len(record.GitCredentialCipher) > 0 {
 				raw, err := s.store.unseal(record.GitCredentialCipher)
 				if err != nil {
@@ -497,7 +519,7 @@ func (s *Server) commands(st *state, r *http.Request, raw []byte) (int, any, err
 				command.Payload = maps.Clone(command.Payload)
 				command.Payload["gitCredential"] = credential
 			}
-			if len(record.GitCredentialsCipher) > 0 {
+			if !legacyGit && len(record.GitCredentialsCipher) > 0 {
 				raw, err := s.store.unseal(record.GitCredentialsCipher)
 				if err != nil {
 					return 0, nil, err
@@ -552,6 +574,8 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 		return s.scriptCommandResult(r.Context(), r.PathValue("id"), run, r.PathValue("commandId"), raw)
 	}
 	var input struct {
+		Restarting        bool                   `json:"restarting,omitempty"`
+		Version           string                 `json:"version,omitempty"`
 		WorkspaceResult   json.RawMessage        `json:"workspaceResult,omitempty"`
 		GitDiff           json.RawMessage        `json:"gitDiff,omitempty"`
 		WorkspaceProbe    json.RawMessage        `json:"workspaceProbe,omitempty"`
@@ -622,6 +646,14 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			return 0, nil, invalid("accountFailure requires a failed open or message command.")
 		}
 		result := commandResult{OK: *input.OK, Error: input.Error}
+		if record.Command.Type == "self_update" {
+			if result.OK && (!input.Restarting || input.Version != record.Command.Payload["version"]) ||
+				!result.OK && (input.Restarting || input.Version != "") {
+				return 0, nil, invalid("Successful self_update results require restarting and the target version.")
+			}
+		} else if input.Restarting || input.Version != "" {
+			return 0, nil, invalid("Restarting and version require a self_update command.")
+		}
 		if workspaceCommandType(record.Command.Type) {
 			result.DataHash = digest(input.WorkspaceResult)
 		} else if len(input.WorkspaceResult) > 0 {
@@ -685,6 +717,20 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 		}
 		if record.Retired || record.InstanceID != st.Machines[r.PathValue("id")].Machine.InstanceID {
 			record.Result = &result
+			return 200, map[string]bool{"ok": true}, nil
+		}
+		if record.Command.Type == "self_update" {
+			record.Result = &result
+			m := st.Machines[record.Command.MachineID]
+			if result.OK {
+				m.Machine.UpdateStatus = "restarting"
+			} else {
+				message := result.Error
+				if message == "" {
+					message = "Node self-update failed."
+				}
+				failNodeUpdate(m, message)
+			}
 			return 200, map[string]bool{"ok": true}, nil
 		}
 		if workspaceCommandType(record.Command.Type) {

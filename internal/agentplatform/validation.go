@@ -15,6 +15,7 @@ const maxNativeSessionIDChars = 4096
 var errStateLimit = errors.New("state capacity reached; archive the private state before accepting more history")
 
 type report struct {
+	nodeBuildReport
 	NodeStorage      bool               `json:"nodeStorage,omitempty"`
 	Storage          *NodeStorageReport `json:"storage,omitempty"`
 	ScriptExecution  bool               `json:"scriptExecution,omitempty"`
@@ -128,6 +129,9 @@ func pathAllowed(cwd string, m Machine) bool {
 }
 
 func validateReport(r report) error {
+	if !r.nodeBuildReport.valid() {
+		return errors.New("invalid Node build metadata or selfUpdateMode")
+	}
 	if err := validateNodeStorageReport(r.Storage); err != nil {
 		return err
 	}

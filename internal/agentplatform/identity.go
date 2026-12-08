@@ -96,7 +96,10 @@ func (s *Server) browserRequest(r *http.Request, beforeLogin bool) error {
 	}
 	storageUpload := r.Method == http.MethodPut &&
 		strings.HasPrefix(r.URL.Path, storageAPI+"/volumes/") && strings.HasSuffix(r.URL.Path, "/upload")
-	if !storageUpload && !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	releaseUpload := r.Method == http.MethodPost && r.URL.Path == nodeReleaseUploadPath && strings.HasPrefix(contentType, "multipart/form-data;")
+	releaseDelete := r.Method == http.MethodDelete && r.Pattern == nodeReleaseDeleteRoute && r.ContentLength == 0
+	if !storageUpload && !releaseUpload && !releaseDelete && !strings.HasPrefix(contentType, "application/json") {
 		return problem(415, "UNSUPPORTED_MEDIA_TYPE", "Send a JSON request body.")
 	}
 	if beforeLogin && r.Header.Get("X-AIBuilder-Request") != "1" {

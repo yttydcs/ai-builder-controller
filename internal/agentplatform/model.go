@@ -66,6 +66,15 @@ type Machine struct {
 	AccountSync      bool                  `json:"accountSync,omitempty"`
 	SessionConfig    bool                  `json:"sessionConfig,omitempty"`
 	CatalogProbe     bool                  `json:"catalogProbe,omitempty"`
+
+	NodeChannel         string `json:"nodeChannel,omitempty"`
+	NodeCommit          string `json:"nodeCommit,omitempty"`
+	BuildTime           string `json:"buildTime,omitempty"`
+	SelfUpdateMode      string `json:"selfUpdateMode,omitempty"`
+	SelfUpdate          bool   `json:"selfUpdate"`
+	UpdateStatus        string `json:"updateStatus"`
+	UpdateTargetVersion string `json:"updateTargetVersion,omitempty"`
+	UpdateError         string `json:"updateError,omitempty"`
 }
 
 type Session struct {
@@ -146,6 +155,7 @@ type Event struct {
 }
 
 type machineRecord struct {
+	FailedNodeUpdates      map[string]bool                    `json:"failedNodeUpdates,omitempty"`
 	K8sNodeTokenCipher     []byte                             `json:"k8sNodeTokenCipher,omitempty"`
 	K8sNodeEnrollmentHash  string                             `json:"k8sNodeEnrollmentHash,omitempty"`
 	K8sNodeNeedsReconcile  bool                               `json:"k8sNodeNeedsReconcile,omitempty"`
@@ -298,6 +308,7 @@ type replay struct {
 }
 
 type state struct {
+	SystemSettings         *SystemSettings                     `json:"systemSettings,omitempty"`
 	Workspaces             map[string]*workspaceRecord         `json:"workspaces,omitempty"`
 	ResidentAgents         map[string]*ResidentAgentRecord     `json:"residentAgents,omitempty"`
 	ResidentMessageChanges []residentMessageChange             `json:"residentMessageChanges,omitempty"`

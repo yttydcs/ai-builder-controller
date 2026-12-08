@@ -8,6 +8,7 @@ func TestProjectHostScopedGitCredentialsStayInController(t *testing.T) {
 	m3Isolate(t)
 	f := setup(t)
 	machine, node, report := f.machine("linux", 4)
+	report["workspaceRuntime"] = true
 	enableM1(f, machine, node, report)
 	owner := newAccount(f, "multi-git-owner@example.test", "bootstrap", "")
 	otherProj := owner.project("OtherInvite")
@@ -108,6 +109,7 @@ func TestHostScopedGitCredentialMachineBoundaryAndScriptSensitivity(t *testing.T
 
 	ownerMachine, ownerNode, ownerReport := accountMachine(t, owner)
 	adminMachine, adminNode, adminReport := accountMachine(t, admin)
+	ownerReport["workspaceRuntime"], adminReport["workspaceRuntime"] = true, true
 	enableM1(f, ownerMachine, ownerNode, ownerReport)
 	enableM1(f, adminMachine, adminNode, adminReport)
 

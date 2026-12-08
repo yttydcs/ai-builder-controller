@@ -154,6 +154,9 @@ func canReadMachine(st *state, userID, machineID string) bool {
 }
 func publicMachine(st *state, userID string, machine Machine) Machine {
 	machine = machineCatalogRevisions(st, machine)
+	if machine.UpdateStatus == "" {
+		machine.UpdateStatus = "idle"
+	}
 	if machine.OwnerID == userID {
 		return machine
 	}
@@ -260,6 +263,16 @@ func (s *Server) sessionExecutionScope(st *state, session Session) error {
 
 func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pattern string) error {
 	p := actor(r)
+	switch pattern {
+	case "GET /api/v1/system-settings", "PUT /api/v1/system-settings", "POST /api/v1/machines/{id}/update", "POST /api/v1/machines/update-batch":
+		if !isSiteAdmin(st, p.UserID) {
+			return siteAdminRequired()
+		}
+		if pattern == "PUT /api/v1/system-settings" && p.CookieToken == "" {
+			return problem(403, "CSRF_INVALID", "Sign in as a site administrator and supply the account CSRF token.")
+		}
+		return nil
+	}
 	if pattern == "POST /api/v1/machines/{id}/settings" {
 		return machineSettingsAccess(st, p, r.PathValue("id"))
 	}

@@ -125,6 +125,9 @@ func openStore(path, adminToken string) (*store, error) {
 }
 
 func validateState(s state) error {
+	if cfg := s.SystemSettings; cfg != nil && (cfg.Version < 1 || validateNodeUpdateSettings(cfg.NodeUpdate) != nil) {
+		return errors.New("invalid persisted system settings")
+	}
 	if err := validateCatalogRecords(s); err != nil {
 		return err
 	}
@@ -275,6 +278,19 @@ func validateState(s state) error {
 			logical := s.Machines[c.WorkspaceMachineID]
 			if c.Command.SessionID != "" || !workspaceIDPattern.MatchString(c.WorkspaceID) || logical == nil || c.Command.MachineID != c.WorkspaceMachineID && s.Machines[c.Command.MachineID].HiddenClusterID != c.WorkspaceMachineID || len(c.WorkspaceResult) > 768<<10 {
 				return errors.New("invalid first-class workspace command")
+			}
+		} else if c.Command.Type == "self_update" {
+			payload := c.Command.Payload
+			version, _ := payload["version"].(string)
+			checksum, _ := payload["sha256"].(string)
+			size, _ := payload["size"].(float64)
+			osName, _ := payload["os"].(string)
+			arch, _ := payload["arch"].(string)
+			_, idle := payload["requireIdle"].(bool)
+			_, force := payload["force"].(bool)
+			if c.Command.SessionID != "" || len(payload) != 7 || !validNodeReleaseVersion(version) || !validHash(checksum) ||
+				nodeBinaryNames[osName+"/"+arch] == "" || size <= 0 || size > maxNodeBinaryBytes || size != float64(int64(size)) || !idle || !force {
+				return errors.New("invalid self-update command")
 			}
 		} else if c.Command.Type == "workspace_probe" || c.Command.Type == "workspace_files" || c.Command.Type == "repo_sync" || c.Command.Type == "git_diff" {
 			if c.Command.SessionID != "" {

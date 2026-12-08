@@ -248,6 +248,9 @@ func (s *Server) createClusterMachine(st *state, r *http.Request, raw []byte) (i
 	if !label(input.Name, 128) || !bounded(input.Description, 1024) || input.ClusterConfig == nil {
 		return 0, nil, invalid("A bounded name, description and clusterConfig are required.")
 	}
+	if input.ClusterConfig.Image == "" {
+		input.ClusterConfig.Image = st.systemSettings().NodeUpdate.DefaultWorkerImage
+	}
 	normalizeClusterConfig(input.ClusterConfig)
 	if len(st.Machines) >= 1024 {
 		return 0, nil, errStateLimit

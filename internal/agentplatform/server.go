@@ -88,6 +88,7 @@ type Server struct {
 	poolQuotaCancel     context.CancelFunc
 	poolQuotaWG         sync.WaitGroup
 	officialSkills      *officialSkillsRuntime
+	nodeReleaseMu       sync.RWMutex
 }
 
 type apiError struct {
@@ -247,7 +248,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		if r.Method == http.MethodOptions && !protocolGateway {
 			method := r.Header.Get("Access-Control-Request-Method")
-			if method != "GET" && method != "POST" && method != "PATCH" && method != "DELETE" && !(storageAPIRequest && (method == "PUT" || method == "HEAD")) {
+			settingsAPIRequest := r.URL.Path == "/api/v1/system-settings"
+			if method != "GET" && method != "POST" && method != "PATCH" && method != "DELETE" && !(storageAPIRequest && (method == "PUT" || method == "HEAD")) && !(settingsAPIRequest && method == "PUT") {
 				writeError(w, problem(405, "METHOD_NOT_ALLOWED", "Only GET, POST, PATCH and DELETE are supported."))
 				return
 			}
@@ -263,6 +265,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-CSRF-Token, X-AIBuilder-Request, MCP-Protocol-Version, X-Share-View-Token, X-AIBuilder-Client, Content-Encoding, "+expectedActorHeader)
+			if settingsAPIRequest {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, OPTIONS")
+			}
 			if storageAPIRequest {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
 				w.Header().Add("Access-Control-Allow-Headers", "Range, If-None-Match, If-Range")
@@ -331,6 +336,7 @@ func (s *Server) routes() {
 	s.accountSyncRoutes()
 	s.accountPoolRoutes()
 	s.clusterRoutes()
+	s.nodeReleaseRoutes()
 	s.configurationSyncRoutes()
 	s.route("GET /api/v1/configuration-variables", "admin", false, s.getConfigurationVariables)
 	s.route("POST /api/v1/configuration-variables", "admin", true, s.setConfigurationVariables)
@@ -358,6 +364,10 @@ func (s *Server) routes() {
 	}
 	s.mux.HandleFunc("GET /healthz", health)
 	s.mux.HandleFunc("GET /api/v1/healthz", health)
+	s.route("GET /api/v1/system-settings", "admin", false, s.getSystemSettings)
+	s.route("PUT /api/v1/system-settings", "admin", true, s.putSystemSettings)
+	s.route("POST /api/v1/machines/{id}/update", "admin", true, s.updateNode)
+	s.route("POST /api/v1/machines/update-batch", "admin", true, s.updateNodes)
 	s.route("GET /api/v1/machines", "admin", false, s.listMachines)
 	s.route("POST /api/v1/machines/{id}/metadata", "admin", true, s.updateMachineMetadata)
 	s.route("POST /api/v1/machines/{id}/settings", "admin", true, s.updateMachineSettings)
