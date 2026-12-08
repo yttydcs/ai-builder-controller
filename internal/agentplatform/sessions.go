@@ -57,6 +57,7 @@ func (s *Server) openSession(st *state, r *http.Request, raw []byte) (int, any, 
 func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, parent *sessionRecord) (int, any, error) {
 	var input struct {
 		AutoApprove          *bool             `json:"autoApprove,omitempty"`
+		WorkspaceID          string            `json:"workspaceId,omitempty"`
 		Worktree             *bool             `json:"worktree,omitempty"`
 		UncommittedPatch     string            `json:"uncommittedPatch,omitempty"`
 		HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
@@ -77,6 +78,18 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 	}
 	if len(input.UncommittedPatch) > 512<<10 {
 		return 0, nil, invalid("uncommittedPatch exceeds 512 KiB.")
+	}
+	var workspace *workspaceRecord
+	if input.WorkspaceID != "" {
+		var err error
+		workspace, err = s.sessionWorkspaceSelection(st, actor(r).UserID, input.WorkspaceID, input.MachineID, input.ProjectID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if input.UncommittedPatch != "" {
+			return 0, nil, invalid("Include uncommitted changes when deriving the workspace.")
+		}
+		input.MachineID, input.ProjectID, input.Cwd = workspace.Workspace.MachineID, workspace.Workspace.ProjectID, workspace.Workspace.Path
 	}
 	systemHandoff := false
 	if input.HandoffFromSessionID != "" {
@@ -176,7 +189,7 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 			record.Session.Worktree = p.Project.DefaultWorktree
 		}
 	}
-	if input.ProjectID != "" && matchedLocation(st, record.Session) == nil && m.Machine.OwnerID == actor(r).UserID && isDefaultManagedPath(m.Machine, input.ProjectID, input.Cwd) {
+	if workspace == nil && input.ProjectID != "" && matchedLocation(st, record.Session) == nil && m.Machine.OwnerID == actor(r).UserID && isDefaultManagedPath(m.Machine, input.ProjectID, input.Cwd) {
 		locID, err := newID("location_")
 		if err != nil {
 			return 0, nil, err
@@ -188,7 +201,7 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 		}
 		st.Locations[locID] = &ProjectLocation{ID: locID, ProjectID: input.ProjectID, MachineID: input.MachineID, Cwd: mRoot, Mode: "managed", SyncStatus: syncState, CreatedAt: now}
 	}
-	if loc := worktreeLocation(st, record.Session); loc != nil && loc.Mode == "managed" {
+	if loc := worktreeLocation(st, record.Session); workspace == nil && loc != nil && loc.Mode == "managed" {
 		if record.Session.Worktree {
 			if input.ResumeSessionID == "" {
 				record.Session.Cwd = loc.Cwd
@@ -197,9 +210,23 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 			record.Session.Cwd = defaultManagedPrimaryCwd(m.Machine, loc.Cwd)
 		}
 	}
+	if workspace != nil {
+		record.ExplicitWorkspace = true
+		record.Session.WorkspaceID = workspace.Workspace.ID
+		record.Session.Worktree = false
+		record.WorktreeIfGit = false
+	} else if !record.Session.Worktree {
+		if w := workspaceAtPath(st, record.Session.OwnerID, record.Session.MachineID, record.Session.ProjectID, record.Session.Cwd, true); w != nil {
+			record.Session.WorkspaceID = w.Workspace.ID
+		}
+	}
+	record.Session = sessionWorkspaceView(st, record.Session)
 	if record.Session.Worktree {
 		record.WorktreeSourceCwd = record.Session.Cwd
 		record.PendingUncommittedPatch = input.UncommittedPatch
+	}
+	if _, err := s.ensureWorkspaceRebuild(st, workspaceByID(st, record.Session.WorkspaceID)); err != nil {
+		return 0, nil, err
 	}
 	if m.Machine.Kind == "kubernetes_cluster" && !s.bindClusterWorker(st, record) {
 		if err := s.waitForClusterWorker(st, record, input.ResumeSessionID, nil); err != nil {
@@ -224,6 +251,9 @@ func sessionOpenPayload(st *state, record *sessionRecord, resumeID string) map[s
 	payload := map[string]any{"harnessId": session.HarnessID, "cwd": session.Cwd, "title": session.Title}
 	if m := st.Machines[session.MachineID]; m != nil && m.Machine.Kind == "kubernetes_cluster" {
 		payload["persistArchive"] = true
+		if m.Machine.ClusterConfig != nil && m.Machine.ClusterConfig.WorkspaceStorage == "pvc" {
+			payload["archiveMode"] = "native_only"
+		}
 		if record.NeedsArchiveRestore {
 			payload["restoreArchive"] = true
 			if session.Worktree {
@@ -240,6 +270,15 @@ func sessionOpenPayload(st *state, record *sessionRecord, resumeID string) map[s
 	if session.ProjectID != "" {
 		payload["projectId"] = session.ProjectID
 		payload["scopeCwd"] = projectScopeCwd(st, session.MachineID, session.ProjectID, session.Cwd)
+	}
+	if w := workspaceByID(st, session.WorkspaceID); w != nil {
+		payload["workspace"] = workspaceView(st, w)
+		if record.NeedsArchiveRestore && !session.Worktree && emptyDirWorkspace(st, w) && w.WorkerMachineID != "" {
+			payload["restoreNativeOnly"] = true
+		}
+		if session.ProjectID != "" {
+			payload["scopeCwd"] = w.Workspace.Path
+		}
 	}
 	if session.ModelID != "" {
 		payload["modelId"] = session.ModelID
@@ -579,6 +618,9 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	allocated := false
 	if cluster && !live {
 		record.Hibernated = true
+		if _, err := s.ensureWorkspaceRebuild(st, workspaceByID(st, record.Session.WorkspaceID)); err != nil {
+			return 0, nil, err
+		}
 		if !s.bindClusterWorkerForMessage(st, record, payload) {
 			if err := s.waitForClusterWorker(st, record, record.Session.NativeSessionID, maps.Clone(payload)); err != nil {
 				return 0, nil, err

@@ -69,10 +69,10 @@ func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 			return runtimeModuleDenied()
 		}
 		switch {
-		case r.Method == "GET" && (r.URL.Path == "/api/v1/runtime/targets" ||
+		case r.Method == "GET" && (r.URL.Path == "/api/v1/runtime/targets" || r.URL.Path == "/api/v1/runtime/workspace" ||
 			r.URL.Path == "/api/v1/runtime/skills" || strings.HasPrefix(r.URL.Path, "/api/v1/runtime/skills/") ||
 			strings.HasSuffix(r.URL.Path, "/read")):
-		case r.Method == "POST" && (r.URL.Path == "/api/v1/runtime/sessions/start" ||
+		case r.Method == "POST" && (r.URL.Path == "/api/v1/runtime/sessions/start" || r.URL.Path == "/api/v1/runtime/workspace/fork" ||
 			strings.HasSuffix(r.URL.Path, "/watch") || strings.HasSuffix(r.URL.Path, "/wait") ||
 			strings.HasSuffix(r.URL.Path, "/cancel") || strings.HasSuffix(r.URL.Path, "/send") ||
 			strings.HasSuffix(r.URL.Path, "/answer")):
@@ -81,6 +81,11 @@ func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 		}
 	}
 	switch r.Pattern {
+	case "GET /api/v1/runtime/workspace", "POST /api/v1/runtime/workspace/fork":
+		if source == nil {
+			return memoryUnauthorized()
+		}
+		return nil
 	case runtimeSkillsListRoute, runtimeSkillArchiveRoute:
 		if source == nil {
 			return memoryUnauthorized()
@@ -122,7 +127,21 @@ func (s *Server) queueRuntimeOpen(st *state, record *sessionRecord, resumeID str
 }
 func (s *Server) queueRuntimeOpenPayload(st *state, record *sessionRecord, resumeID string, payload map[string]any) (Command, error) {
 	m := st.Machines[executionMachineID(record)]
-	if (resumeID == "" || record.NeedsArchiveRestore) && (record.Session.WorktreeBranch == "" || record.NeedsArchiveRestore) {
+	if !m.Machine.WorkspaceRuntime {
+		delete(payload, "workspace")
+		delete(payload, "archiveMode")
+		delete(payload, "restoreNativeOnly")
+	}
+	workspace := workspaceByID(st, record.Session.WorkspaceID)
+	if workspace != nil && m.Machine.WorkspaceRuntime {
+		payload["workspace"] = s.workspaceViewFor(st, workspace, record.Session.OwnerID)
+	}
+	needsLegacyBoot := false
+	if record.ExplicitWorkspace && workspace != nil && workspace.Workspace.SourceLocationID != "" {
+		loc := st.Locations[workspace.Workspace.SourceLocationID]
+		needsLegacyBoot = loc != nil && loc.Mode == "managed"
+	}
+	if (!record.ExplicitWorkspace || needsLegacyBoot) && (resumeID == "" || record.NeedsArchiveRestore) && (record.Session.WorktreeBranch == "" || record.NeedsArchiveRestore) {
 		if err := s.worktreeOpenPayload(st, record, payload); err != nil {
 			return Command{}, err
 		}
@@ -149,6 +168,13 @@ func (s *Server) queueRuntimeOpenPayload(st *state, record *sessionRecord, resum
 		return Command{}, invalid("The Node must report controllerUrl before using the session runtime.")
 	}
 	payload["runtimeEndpoint"], payload["sessionToken"] = endpoint, secret
+	var project Project
+	if p := st.Projects[record.Session.ProjectID]; p != nil {
+		project = p.Project
+	}
+	if hosts := gitProxyHosts(sessionGitRemotes(st, project, workspace)); len(hosts) > 0 && m.Machine.GitProxyRuntime {
+		payload["gitProxyHosts"] = hosts
+	}
 	return s.queue(st, record, "open", payload)
 }
 

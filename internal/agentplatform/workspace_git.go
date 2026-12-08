@@ -183,6 +183,12 @@ func validateGitCredentialResource(r personalResource) error {
 	return nil
 }
 
+type gitBootstrapCredential struct {
+	Type     string `json:"type"`
+	Username string `json:"username,omitempty"`
+	Secret   string `json:"secret"`
+}
+
 func (s *Server) resolveGitCredentialLocked(st *state, p Project, machineOwnerID, credID string) (map[string]any, error) {
 	r := s.resources.state.Records[credID]
 	if !manageable(projectRole(st, r.OwnerID, p.ID)) {
@@ -201,37 +207,73 @@ func (s *Server) resolveGitCredentialLocked(st *state, p Project, machineOwnerID
 	return map[string]any{"type": r.CredentialType, "username": r.Username, "secret": content.Secret}, nil
 }
 
+// Bootstrap may use a key in a short-lived Node SSH agent. HTTPS credentials
+// are resolved and used exclusively by the Controller Git proxy.
 func (s *Server) gitCredentialPayload(st *state, p Project, machineOwnerID string, payload map[string]any) error {
-	if !p.hasGitCredentials() {
-		return nil
-	}
+	manifest, _ := payload["repoManifest"].(*RepoManifest)
 	s.resources.mu.Lock()
 	defer s.resources.mu.Unlock()
-	if p.GitCredentialID != "" {
-		cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, p.GitCredentialID)
-		if err != nil {
-			return err
-		}
-		payload["gitCredential"] = cred
-	}
-	if len(p.GitCredentialIDs) > 0 {
-		byHost := make(map[string]any, len(p.GitCredentialIDs))
-		for _, host := range sortedKeys(p.GitCredentialIDs) {
-			credID := p.GitCredentialIDs[host]
-			if credID == "" {
+	keys := map[string]any{}
+	for _, remote := range gitManifestRemotes(manifest) {
+		host, _, https := gitProxyRemote(remote)
+		ssh := false
+		if !https {
+			host, ssh = bootstrapSSHHost(remote)
+			if !ssh {
 				continue
 			}
-			cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, credID)
+		} else {
+			payload["gitBootstrapProxy"] = true
+		}
+		id := p.GitCredentialIDs[host]
+		if id == "" {
+			id = p.GitCredentialID
+		}
+		if id == "" {
+			continue
+		}
+		credential := s.resources.state.Records[id]
+		if https && credential.CredentialType == "ssh_key" && p.GitCredentialIDs[host] == "" {
+			continue
+		}
+		if !manageable(projectRole(st, credential.OwnerID, p.ID)) {
+			return invalid("The bound Git credential must belong to a current project manager.")
+		}
+		if err := validateGitCredentialResource(credential); err != nil {
+			return err
+		}
+		if credential.OwnerID != machineOwnerID {
+			return problem(403, "CREDENTIAL_MACHINE_MISMATCH", "The execution machine and Git credential must have the same owner.")
+		}
+		if ssh {
+			if credential.CredentialType != "ssh_key" {
+				return invalid("SSH Git bootstrap requires an SSH key.")
+			}
+			key, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, id)
 			if err != nil {
 				return err
 			}
-			byHost[host] = cred
-		}
-		if len(byHost) > 0 {
-			payload["gitCredentials"] = byHost
+			keys[host] = key
+		} else if credential.CredentialType == "ssh_key" {
+			return invalid("HTTPS Git bootstrap requires an HTTPS credential.")
 		}
 	}
+	if len(keys) > 0 {
+		payload["gitCredentials"] = keys
+	}
 	return nil
+}
+
+func bootstrapSSHHost(remote string) (string, bool) {
+	if u, err := url.Parse(remote); err == nil && u.Scheme == "ssh" && u.Host != "" {
+		host, err := normalizeGitCredentialHost(u.Host)
+		return host, err == nil
+	}
+	if addr, _, ok := strings.Cut(remote, ":"); ok && strings.HasPrefix(addr, "git@") {
+		host, err := normalizeGitCredentialHost(strings.TrimPrefix(addr, "git@"))
+		return host, err == nil
+	}
+	return "", false
 }
 
 func (s *Server) queueRepoSync(st *state, loc *ProjectLocation) (Command, error) {

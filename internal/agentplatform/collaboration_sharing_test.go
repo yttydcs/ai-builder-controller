@@ -592,7 +592,7 @@ func TestCollaborationPrivateGitCredentialMachineBoundary(t *testing.T) {
 	expect(t, status, 200, body)
 	items := body["commands"].([]any)
 	command := items[len(items)-1].(map[string]any)
-	if command["payload"].(map[string]any)["gitCredential"].(map[string]any)["secret"] != "fixture-admin-secret" {
+	if payload := command["payload"].(map[string]any); payload["gitCredential"] != nil || payload["gitBootstrapProxy"] != true {
 		t.Fatal("own machine did not receive the Git credential")
 	}
 }

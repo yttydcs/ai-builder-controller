@@ -146,6 +146,7 @@ type unattendedWorktreeKey struct{}
 
 func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
+		WorkspaceID      string            `json:"workspaceId,omitempty"`
 		Worktree         bool              `json:"worktree,omitempty"`
 		UncommittedPatch string            `json:"uncommittedPatch,omitempty"`
 		HarnessID        string            `json:"harnessId"`
@@ -186,6 +187,21 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	if project != "" && !editable(projectRole(st, actor(r).UserID, project)) {
 		return 0, nil, problem(403, "PROJECT_READ_ONLY", "Only project owners and editors can delegate tasks.")
 	}
+	selectedWorkspace := input.WorkspaceID
+	if selectedWorkspace == "" && parent != nil && parent.ExplicitWorkspace && input.Cwd == "" && !input.Worktree && (input.MachineID == "" || input.MachineID == parent.Session.MachineID) {
+		selectedWorkspace = parent.Session.WorkspaceID
+	}
+	var workspace *workspaceRecord
+	if selectedWorkspace != "" {
+		workspace, err = s.sessionWorkspaceSelection(st, actor(r).UserID, selectedWorkspace, input.MachineID, project)
+		if err != nil {
+			return 0, nil, err
+		}
+		if workspace.Workspace.ProjectID != project {
+			return 0, nil, missing()
+		}
+		input.MachineID, input.Cwd = workspace.Workspace.MachineID, workspace.Workspace.Path
+	}
 	preferred := ""
 	if p := st.Projects[project]; p != nil {
 		preferred = p.Project.DefaultMachineID
@@ -223,6 +239,12 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	}
 	targets := s.runtimeTargets(st, r, project)
 	var chosen *runtimeTarget
+	if workspace != nil {
+		m := st.Machines[input.MachineID]
+		if h, ok := findHarness(m.Machine, input.HarnessID); ok && h.Available && s.machineAvailable(st, m.Machine) {
+			chosen = &runtimeTarget{MachineID: input.MachineID, Cwd: input.Cwd}
+		}
+	}
 	for i := range targets {
 		t := &targets[i]
 		if input.MachineID != "" && t.MachineID != input.MachineID || !targetHasHarness(*t, input.HarnessID) {
@@ -243,8 +265,10 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	if input.Cwd == "" {
 		input.Cwd = chosen.Cwd
 	}
-	if err := s.executionScope(st, actor(r).UserID, chosen.MachineID, project, input.Cwd, true); err != nil {
-		return 0, nil, err
+	if workspace == nil {
+		if err := s.executionScope(st, actor(r).UserID, chosen.MachineID, project, input.Cwd, true); err != nil {
+			return 0, nil, err
+		}
 	}
 	if input.Title == "" {
 		input.Title = "Delegate · " + input.HarnessID
@@ -252,11 +276,11 @@ func (s *Server) runtimeStart(st *state, r *http.Request, raw []byte) (int, any,
 	if h, ok := findHarness(st.Machines[chosen.MachineID].Machine, input.HarnessID); !ok || !h.Capabilities.Prompt {
 		return 0, nil, problem(422, "UNSUPPORTED", "The negotiated Harness does not support prompts.")
 	}
-	if unattended && !input.Worktree {
+	if unattended && !input.Worktree && workspace == nil {
 		input.Worktree = true
 		r = r.WithContext(context.WithValue(r.Context(), unattendedWorktreeKey{}, true))
 	}
-	openInput := map[string]any{"machineId": chosen.MachineID, "projectId": project, "harnessId": input.HarnessID, "cwd": input.Cwd, "title": input.Title, "modelId": input.ModelID, "configOptions": input.ConfigOptions, "worktree": input.Worktree, "uncommittedPatch": input.UncommittedPatch}
+	openInput := map[string]any{"workspaceId": selectedWorkspace, "machineId": chosen.MachineID, "projectId": project, "harnessId": input.HarnessID, "cwd": input.Cwd, "title": input.Title, "modelId": input.ModelID, "configOptions": input.ConfigOptions, "worktree": input.Worktree, "uncommittedPatch": input.UncommittedPatch}
 	encoded, _ := json.Marshal(openInput)
 	_, response, err := s.openSessionWithParent(st, r, encoded, parent)
 	if err != nil {

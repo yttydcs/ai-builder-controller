@@ -15,19 +15,21 @@ import (
 )
 
 type ClusterMachineConfig struct {
-	DeviceResourceID string            `json:"deviceResourceId"`
-	Namespace        string            `json:"namespace"`
-	Image            string            `json:"image"`
-	ImagePullPolicy  string            `json:"imagePullPolicy,omitempty"`
-	ControllerURL    string            `json:"controllerUrl"`
-	Env              map[string]string `json:"env,omitempty"`
-	MinReplicas      int               `json:"minReplicas"`
-	MaxReplicas      int               `json:"maxReplicas"`
-	IdleTTLSeconds   int               `json:"idleTtlSeconds"`
-	WorkspaceStorage string            `json:"workspaceStorage"`
-	StorageClassName string            `json:"storageClassName,omitempty"`
-	StorageSizeGiB   int               `json:"storageSizeGiB,omitempty"`
-	AccountPoolIDs   map[string]string `json:"accountPoolIds,omitempty"`
+	WorkspaceStorageAccessMode string            `json:"workspaceStorageAccessMode,omitempty"`
+	ExistingPVCName            string            `json:"existingPvcName,omitempty"`
+	DeviceResourceID           string            `json:"deviceResourceId"`
+	Namespace                  string            `json:"namespace"`
+	Image                      string            `json:"image"`
+	ImagePullPolicy            string            `json:"imagePullPolicy,omitempty"`
+	ControllerURL              string            `json:"controllerUrl"`
+	Env                        map[string]string `json:"env,omitempty"`
+	MinReplicas                int               `json:"minReplicas"`
+	MaxReplicas                int               `json:"maxReplicas"`
+	IdleTTLSeconds             int               `json:"idleTtlSeconds"`
+	WorkspaceStorage           string            `json:"workspaceStorage"`
+	StorageClassName           string            `json:"storageClassName,omitempty"`
+	StorageSizeGiB             int               `json:"storageSizeGiB,omitempty"`
+	AccountPoolIDs             map[string]string `json:"accountPoolIds,omitempty"`
 }
 type ClusterWorkerSummary struct {
 	WorkerID           string            `json:"workerId"`
@@ -149,6 +151,12 @@ func normalizeClusterConfig(c *ClusterMachineConfig) {
 	if c.WorkspaceStorage == "" {
 		c.WorkspaceStorage = "platform"
 	}
+	if c.WorkspaceStorage == "emptyDir" {
+		c.WorkspaceStorage = "platform"
+	}
+	if c.WorkspaceStorage == "pvc" && c.WorkspaceStorageAccessMode == "" {
+		c.WorkspaceStorageAccessMode = "rwo"
+	}
 	if c.WorkspaceStorage == "pvc" && c.StorageSizeGiB == 0 {
 		c.StorageSizeGiB = 20
 	}
@@ -172,6 +180,9 @@ func validateClusterConfig(c *ClusterMachineConfig) error {
 	}
 	if c.WorkspaceStorage != "platform" && c.WorkspaceStorage != "pvc" || c.WorkspaceStorage == "pvc" && (c.StorageSizeGiB < 1 || c.StorageSizeGiB > 1024) || c.StorageClassName != "" && !validDNSSubdomain(c.StorageClassName) {
 		return invalid("Use platform or pvc storage and a valid storage class/size.")
+	}
+	if c.WorkspaceStorageAccessMode != "" && c.WorkspaceStorageAccessMode != "rwo" && c.WorkspaceStorageAccessMode != "rwx" || c.ExistingPVCName != "" && !validDNSSubdomain(c.ExistingPVCName) || c.WorkspaceStorage != "pvc" && (c.WorkspaceStorageAccessMode != "" || c.ExistingPVCName != "") {
+		return invalid("PVC access mode must be rwo or rwx, and existingPvcName must be a valid PVC name.")
 	}
 	return nil
 }
@@ -256,7 +267,7 @@ func (s *Server) createClusterMachine(st *state, r *http.Request, raw []byte) (i
 		return 0, nil, err
 	}
 	now := s.now().UTC()
-	m := Machine{ID: id, Kind: "kubernetes_cluster", ClusterConfig: input.ClusterConfig, OwnerID: actor(r).UserID, Name: input.Name, Description: input.Description, MetadataVersion: 1, OS: "linux", Arch: "amd64", Version: "cluster-v1", InstanceID: instance, Capacity: input.ClusterConfig.MaxReplicas, Roots: []string{"/workspace"}, Harnesses: input.Harnesses, LastSeen: now, AIBRuntime: true, CloudSkills: true, WorkspaceProbe: true, AccountSync: true, ResourceSync: true, SessionConfig: true}
+	m := Machine{ID: id, Kind: "kubernetes_cluster", ClusterConfig: input.ClusterConfig, OwnerID: actor(r).UserID, Name: input.Name, Description: input.Description, MetadataVersion: 1, OS: "linux", Arch: "amd64", Version: "cluster-v1", InstanceID: instance, Capacity: input.ClusterConfig.MaxReplicas, Roots: []string{"/workspace"}, Harnesses: input.Harnesses, LastSeen: now, AIBRuntime: true, CloudSkills: true, WorkspaceProbe: true, WorkspaceRuntime: true, AccountSync: true, ResourceSync: true, SessionConfig: true}
 	if err := validateReport(report{OS: m.OS, Arch: m.Arch, Version: m.Version, InstanceID: m.InstanceID, Capacity: m.Capacity, Roots: m.Roots, Harnesses: m.Harnesses}); err != nil {
 		return 0, nil, invalid(err.Error())
 	}
@@ -296,6 +307,18 @@ func (s *Server) patchClusterMachine(st *state, r *http.Request, raw []byte) (in
 		if err := strictDecode(input.ClusterConfig, &cfg); err != nil {
 			return 0, nil, invalid("Invalid clusterConfig.")
 		}
+		if _, explicit := fields["workspaceStorageAccessMode"]; !explicit && cfg.WorkspaceStorage == "pvc" && m.Machine.ClusterConfig.WorkspaceStorage == "pvc" && cfg.WorkspaceStorageAccessMode == "" && m.Machine.ClusterConfig.MaxReplicas > 1 {
+			// Older shared claims were created as RWX before the access mode was stored.
+			cfg.WorkspaceStorageAccessMode = "rwx"
+		}
+		if cfg.WorkspaceStorage != "pvc" && m.Machine.ClusterConfig.WorkspaceStorage == "pvc" {
+			if _, explicit := fields["workspaceStorageAccessMode"]; !explicit {
+				cfg.WorkspaceStorageAccessMode = ""
+			}
+			if _, explicit := fields["existingPvcName"]; !explicit {
+				cfg.ExistingPVCName = ""
+			}
+		}
 		normalizeClusterConfig(&cfg)
 		if err := s.validateOwnedClusterConfig(m.Machine.OwnerID, m.Machine.ID, &cfg); err != nil {
 			return 0, nil, err
@@ -323,7 +346,21 @@ func (s *Server) patchClusterMachine(st *state, r *http.Request, raw []byte) (in
 	if (cfg.DeviceResourceID != m.Machine.ClusterConfig.DeviceResourceID || cfg.Namespace != m.Machine.ClusterConfig.Namespace) && s.clusterWorkerCount(st, m.Machine.ID) > 0 {
 		return 0, nil, conflict("Drain existing workers before changing cluster device or namespace.")
 	}
-	rotatePods := !maps.Equal(cfg.Env, m.Machine.ClusterConfig.Env) || cfg.Image != m.Machine.ClusterConfig.Image || cfg.ControllerURL != m.Machine.ClusterConfig.ControllerURL
+	previous := m.Machine.ClusterConfig
+	if cfg.WorkspaceStorage != previous.WorkspaceStorage || cfg.ExistingPVCName != previous.ExistingPVCName || cfg.Namespace != previous.Namespace || cfg.DeviceResourceID != previous.DeviceResourceID {
+		for _, w := range st.Workspaces {
+			if !w.Deleted && w.Workspace.MachineID == m.Machine.ID {
+				return 0, nil, problem(409, "CLUSTER_WORKSPACES_EXIST", "Remove or migrate the cluster's workspace bindings before changing its backing storage.")
+			}
+		}
+		for _, session := range st.Sessions {
+			if session.Session.MachineID == m.Machine.ID && !terminal(session.Session.Status) {
+				return 0, nil, problem(409, "CLUSTER_SESSIONS_EXIST", "Close cluster sessions before changing their backing storage.")
+			}
+		}
+	}
+	storageChanged := cfg.WorkspaceStorage != previous.WorkspaceStorage || cfg.ExistingPVCName != previous.ExistingPVCName || cfg.WorkspaceStorageAccessMode != previous.WorkspaceStorageAccessMode || cfg.StorageClassName != previous.StorageClassName || cfg.StorageSizeGiB != previous.StorageSizeGiB
+	rotatePods := storageChanged || !maps.Equal(cfg.Env, previous.Env) || cfg.Image != previous.Image || cfg.ControllerURL != previous.ControllerURL
 	if cfg.Image != m.Machine.ClusterConfig.Image {
 		invalidateCatalog(st, m.Machine.ID, "")
 	}
@@ -514,9 +551,26 @@ func (s *Server) bindClusterWorkerForMessage(st *state, r *sessionRecord, messag
 		ids = slices.DeleteFunc(ids, func(id string) bool { return id == r.WorkerMachineID })
 		ids = append([]string{r.WorkerMachineID}, ids...)
 	}
+	workspace := workspaceByID(st, r.Session.WorkspaceID)
+	if workspace != nil && workspace.Workspace.NeedsRebuild {
+		return false
+	}
 	for _, id := range ids {
 		w := st.Machines[id]
-		if w == nil || w.HiddenClusterID != cluster.Machine.ID || w.Draining || w.CatalogProbeLease != nil || !machineOnline(w.Machine, s.now()) || workerLiveSessions(st, id)+s.scriptActiveSlots(id) > 0 {
+		if workspace != nil && workspace.WorkerMachineID != "" && workspace.WorkerMachineID != id {
+			continue
+		}
+		if r.ExplicitWorkspace && w != nil && !w.Machine.WorkspaceRuntime {
+			continue
+		}
+		if w == nil || w.HiddenClusterID != cluster.Machine.ID || w.RotateOut || (w.Draining && (workspace == nil || workspace.WorkerMachineID != id)) || w.CatalogProbeLease != nil || !machineOnline(w.Machine, s.now()) {
+			continue
+		}
+		limit := 1
+		if workspace != nil && workspace.WorkerMachineID == id {
+			limit = max(1, w.Machine.Capacity)
+		}
+		if workerLiveSessions(st, id)+s.scriptActiveSlots(id) >= limit {
 			continue
 		}
 		if needsCloudSkills && !w.Machine.CloudSkills {
@@ -606,6 +660,26 @@ func (s *Server) assignWaitingClusterSessions(st *state, clusterID string) error
 			r.Session.Error = ""
 		}
 		if r.Session.MachineID != clusterID || !r.WaitingClusterWorker || r.Session.ArchivedAt != nil || terminal(r.Session.Status) {
+			continue
+		}
+		if w := workspaceByID(st, r.Session.WorkspaceID); w != nil && w.Workspace.NeedsRebuild {
+			if w.PendingCommandID == "" && w.Workspace.Error == "" {
+				if _, err := s.ensureWorkspaceRebuild(st, w); err != nil {
+					if declared, ok := err.(*apiError); ok {
+						w.Workspace.Error = declared.message
+					} else {
+						return err
+					}
+				}
+			}
+			if w.PendingCommandID == "" && w.Workspace.Error != "" {
+				r.WaitingClusterWorker = false
+				r.PendingClusterMessage, r.PendingClusterResumeID = nil, ""
+				r.Session.Status, r.Session.Error = "error", w.Workspace.Error
+				if err := s.systemEvent(r, "error", r.Session.Error, nil); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if h, ok := findHarness(st.Machines[clusterID].Machine, r.Session.HarnessID); !ok || !h.Available {

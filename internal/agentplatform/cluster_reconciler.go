@@ -193,8 +193,33 @@ type clusterPodTask struct {
 
 func (s *Server) clusterPodSpec(m *machineRecord, worker, pod string, resolvedEnv map[string]string) RemoteClusterPodSpec {
 	c := m.Machine.ClusterConfig
-	return RemoteClusterPodSpec{ClusterMachineID: m.Machine.ID, WorkerID: worker, PodName: pod, Namespace: c.Namespace, Image: c.Image, ImagePullPolicy: c.ImagePullPolicy, ControllerURL: c.ControllerURL, Env: resolvedEnv, WorkspaceStorage: c.WorkspaceStorage, StorageClassName: c.StorageClassName, StorageSizeGiB: c.StorageSizeGiB, SharedWorkspace: c.MaxReplicas > 1}
+	return RemoteClusterPodSpec{ClusterMachineID: m.Machine.ID, WorkerID: worker, PodName: pod, Namespace: c.Namespace, Image: c.Image, ImagePullPolicy: c.ImagePullPolicy, ControllerURL: c.ControllerURL, Env: resolvedEnv, WorkspaceStorage: c.WorkspaceStorage, WorkspaceStorageAccessMode: c.WorkspaceStorageAccessMode, ExistingPVCName: c.ExistingPVCName, StorageClassName: c.StorageClassName, StorageSizeGiB: c.StorageSizeGiB, SharedWorkspace: c.MaxReplicas > 1}
 }
+
+func clusterReclaimPayload(worker *machineRecord) map[string]any {
+	payload := map[string]any{}
+	if worker.Machine.WorkspaceRuntime {
+		payload["allowArchiveFailure"] = true
+	}
+	return payload
+}
+
+func workerHasPendingCommand(st *state, worker string, now time.Time) bool {
+	for _, c := range st.Commands {
+		if c.Command.MachineID != worker || c.Retired || c.Result != nil {
+			continue
+		}
+		if c.Command.Type == "inspect" {
+			op := st.Operations[c.Command.ID]
+			if op == nil || op.Operation.Status != "pending" || !now.Before(op.Operation.ExpiresAt) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr error) {
 	defer func() {
 		if resultErr != nil && ctx.Err() == nil {
@@ -309,13 +334,13 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr err
 			}
 			scriptWaiting := s.scriptPendingSlots(id) > 0 && w.Machine.ScriptExecution && !w.Draining
 			shouldReclaim := w.RotateOut || ((w.Draining || now.Sub(w.LastActiveAt) >= time.Duration(m.Machine.ClusterConfig.IdleTTLSeconds)*time.Second) && live+len(m.ClusterProvisioning) > clusterCatalogDesired(m, 0, now))
-			if !w.Machine.Revoked && w.CatalogProbeLease == nil && !scriptWaiting && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && shouldReclaim {
+			if !w.Machine.Revoked && w.CatalogProbeLease == nil && !scriptWaiting && !workspaceWorkerInUse(&next, workerID) && workerBusySessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && shouldReclaim {
 				w.Draining = true
 				canQueueReclaim := !w.RotateOut || w.RotateReclaimAfter == nil || !now.Before(*w.RotateReclaimAfter)
 				if canQueueReclaim {
 					for _, r := range next.Sessions {
 						if sessionRunsOn(r, workerID) && r.Session.Status == "idle" && !r.Hibernated && r.ClusterReclaimCommandID == "" {
-							c, err := s.queue(&next, r, "reclaim", map[string]any{})
+							c, err := s.queue(&next, r, "reclaim", clusterReclaimPayload(w))
 							if err != nil {
 								return err
 							}
@@ -329,13 +354,18 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr err
 						pending = true
 					}
 				}
-				if workerLiveSessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && !pending {
+				if workerLiveSessions(&next, workerID)+s.scriptActiveSlots(workerID) == 0 && !pending && !workerHasPendingCommand(&next, workerID, now) {
 					w.Machine.Revoked = true
 					w.Machine.Online = false
 					live--
 				}
 			}
 			if w.Machine.Revoked && !w.PodDeleted {
+				for _, workspace := range next.Workspaces {
+					if workspace.WorkerMachineID == workerID {
+						s.detachUnavailableWorkspace(&next, workspace)
+					}
+				}
 				finishCatalogProbe(&next, w, "failed", "Catalog probe Worker was revoked.", now)
 				for _, r := range next.Sessions {
 					if sessionRunsOn(r, workerID) {
@@ -353,7 +383,13 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr err
 		if err := s.failUnavailableClusterSessions(&next, id); err != nil {
 			return err
 		}
+		s.advanceWorkspaceCommands(&next)
 		waiting = s.scriptPendingSlots(id)
+		for _, c := range next.Commands {
+			if workspacePending(c) && c.WorkspaceMachineID == id && c.Command.MachineID == id {
+				waiting = max(1, waiting)
+			}
+		}
 		for _, r := range next.Sessions {
 			if r.Session.MachineID == id && r.WaitingClusterWorker {
 				waiting++
@@ -386,7 +422,7 @@ func (s *Server) reconcileCluster(ctx context.Context, id string) (resultErr err
 				for _, r := range next.Sessions {
 					w := next.Machines[r.WorkerMachineID]
 					if r.Session.MachineID == id && r.Session.Status == "idle" && !r.Hibernated && r.ClusterReclaimCommandID == "" && w != nil && !w.Draining {
-						c, err := s.queue(&next, r, "reclaim", map[string]any{})
+						c, err := s.queue(&next, r, "reclaim", clusterReclaimPayload(w))
 						if err != nil {
 							return err
 						}
@@ -651,6 +687,14 @@ func pruneDeletedClusterWorkers(st *state, clusterID string) {
 		commands := st.Commands[:0]
 		for _, command := range st.Commands {
 			if command.Command.MachineID == id {
+				if workspaceCommandType(command.Command.Type) && command.WorkspaceMachineID == clusterID && st.Machines[clusterID] != nil {
+					if command.Result == nil {
+						command.Retired = true
+					}
+					command.Command.MachineID, command.InstanceID = clusterID, st.Machines[clusterID].Machine.InstanceID
+					commands = append(commands, command)
+					continue
+				}
 				if operation := st.Operations[command.Command.ID]; operation != nil && operation.Operation.Status == "pending" {
 					operation.Operation.Status, operation.Operation.Error = "failed", "Cluster Worker was deleted."
 				}

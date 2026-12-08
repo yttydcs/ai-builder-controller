@@ -48,27 +48,28 @@ type Config struct {
 }
 
 type Server struct {
-	presenceMu        sync.Mutex
-	presence          map[string]map[string]presenceEntry
-	runtimeChanged    chan struct{}
-	probeWaiters      map[string]chan probeOutcome
-	diffWaiters       map[string]chan probeOutcome
-	cleanupWaiters    map[string]chan commandResult
-	devicePermissions map[string]devicePermissionWaiter
-	store             *store
-	adminHash         string
-	origins           map[string]bool
-	now               func() time.Time
-	mux               *http.ServeMux
-	auth              *authRuntime
-	results           map[string]resultSequenceCache
-	resources         *resourceStore
-	memories          *memoryStore
-	tables            *tableStore
-	scripts           *scriptStore
-	messages          *messageStore
-	remote            *remoteBroker
-	storage           *storageStore
+	gitUpstreamTransport http.RoundTripper
+	presenceMu           sync.Mutex
+	presence             map[string]map[string]presenceEntry
+	runtimeChanged       chan struct{}
+	probeWaiters         map[string]chan probeOutcome
+	diffWaiters          map[string]chan probeOutcome
+	cleanupWaiters       map[string]chan commandResult
+	devicePermissions    map[string]devicePermissionWaiter
+	store                *store
+	adminHash            string
+	origins              map[string]bool
+	now                  func() time.Time
+	mux                  *http.ServeMux
+	auth                 *authRuntime
+	results              map[string]resultSequenceCache
+	resources            *resourceStore
+	memories             *memoryStore
+	tables               *tableStore
+	scripts              *scriptStore
+	messages             *messageStore
+	remote               *remoteBroker
+	storage              *storageStore
 	// authFence serializes Controller membership mutations (write lock) against
 	// memory authorization/commit critical sections (read lock). Lock order:
 	// authFence -> store.mu -> memories.mu; memory operations must release
@@ -215,7 +216,8 @@ func (s *Server) Close() error {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	protocolGateway := strings.HasPrefix(r.URL.Path, "/dav/") || strings.HasPrefix(r.URL.Path, "/mirrors/")
 	storageAPIRequest := strings.HasPrefix(r.URL.Path, storageAPI+"/")
-	storageStream := protocolGateway || strings.HasPrefix(r.URL.Path, "/api/v1/node/storage-transfers/") ||
+	storageStream := protocolGateway || strings.HasPrefix(r.URL.Path, runtimeGitProxyPrefix) || strings.HasPrefix(r.URL.Path, nodeGitProxyPrefix) ||
+		strings.HasPrefix(r.URL.Path, scriptGitProxyPrefix) || strings.HasPrefix(r.URL.Path, "/api/v1/node/storage-transfers/") ||
 		storageAPIRequest && (strings.HasSuffix(r.URL.Path, "/upload") || strings.HasSuffix(r.URL.Path, "/content"))
 	if storageStream {
 		controller := http.NewResponseController(w)
@@ -447,7 +449,12 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 			defer s.authFence.Unlock()
 		}
 		s.store.mu.Lock()
-		defer s.store.mu.Unlock()
+		locked := true
+		defer func() {
+			if locked {
+				s.store.mu.Unlock()
+			}
+		}()
 		if err := s.authorize(&s.store.state, r, role); err != nil {
 			writeError(w, err)
 			return
@@ -483,7 +490,7 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 				writeError(w, invalid("Idempotency-Key must be a stable UUID; reuse it when retrying this request."))
 				return
 			}
-			requestHash = digest(append([]byte(r.Method+" "+r.URL.Path+"\n"), raw...))
+			requestHash = digest(append([]byte(r.Method+" "+workspaceRequestPath(r, pattern)+"\n"), raw...))
 			replayKey = actor(r).UserID + ":" + key
 			if runtimeSource(&s.store.state, r) != nil {
 				replayKey = actor(r).UserID + ":" + digest([]byte(r.Header.Get("Authorization") + ":" + key))[:32]
@@ -512,6 +519,17 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 						return
 					}
 				}
+				if old.Status == 202 && workspaceTicketRoute(pattern) {
+					var ticket workspaceTicket
+					if err := json.Unmarshal(response, &ticket); err != nil {
+						writeError(w, err)
+						return
+					}
+					locked = false
+					s.store.mu.Unlock()
+					s.finishWorkspaceHTTP(w, r, ticket)
+					return
+				}
 				w.WriteHeader(old.Status)
 				_, _ = w.Write(response)
 				return
@@ -534,6 +552,7 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 			return
 		}
 		if mutates && pattern != catalogObservationRoute {
+			s.advanceWorkspaceCommands(current)
 			if err := s.advanceClusterSessions(current); err != nil {
 				writeError(w, err)
 				return
@@ -612,6 +631,12 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 					return
 				}
 			}
+		}
+		if ticket, ok := response.(workspaceTicket); ok {
+			locked = false
+			s.store.mu.Unlock()
+			s.finishWorkspaceHTTP(w, r, ticket)
+			return
 		}
 		w.WriteHeader(status)
 		_, _ = w.Write(encoded)

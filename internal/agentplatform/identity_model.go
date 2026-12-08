@@ -25,6 +25,7 @@ type accountSession struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 type Project struct {
+	GitPushPolicy       string            `json:"gitPushPolicy,omitempty"`
 	AccountPoolIDs      map[string]string `json:"accountPoolIds,omitempty"`
 	DefaultAutoApprove  bool              `json:"defaultAutoApprove,omitempty"`
 	DefaultWorktree     bool              `json:"defaultWorktree,omitempty"`

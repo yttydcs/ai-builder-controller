@@ -1,7 +1,10 @@
 // Package agentplatform owns the machines, direct sessions and durable command queue.
 package agentplatform
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type Capabilities struct {
 	Prompt      bool `json:"prompt"`
@@ -24,46 +27,53 @@ type Harness struct {
 }
 
 type Machine struct {
-	Kind            string                `json:"kind,omitempty"`
-	ClusterConfig   *ClusterMachineConfig `json:"clusterConfig,omitempty"`
-	ClusterStatus   *ClusterMachineStatus `json:"clusterStatus,omitempty"`
-	K8sNodeConfig   *K8sNodeConfig        `json:"k8sNodeConfig,omitempty"`
-	K8sNodeStatus   *K8sNodeStatus        `json:"k8sNodeStatus,omitempty"`
-	WorkspaceProbe  bool                  `json:"workspaceProbe,omitempty"`
-	WorktreeIfGit   bool                  `json:"worktreeIfGit,omitempty"`
-	ScriptExecution bool                  `json:"scriptExecution,omitempty"`
-	AIBRuntime      bool                  `json:"aibRuntime,omitempty"`
-	CloudSkills     bool                  `json:"cloudSkills,omitempty"`
-	ControllerURL   string                `json:"controllerUrl,omitempty"`
-	RemoteRelay     *RemoteRelayStatus    `json:"remoteRelay,omitempty"`
-	NodeStorage     bool                  `json:"nodeStorage,omitempty"`
-	Storage         *NodeStorageReport    `json:"storage,omitempty"`
-	StorageRelay    *StorageRelayStatus   `json:"storageRelay,omitempty"`
-	MachineSettings bool                  `json:"machineSettings,omitempty"`
-	SettingsVersion int64                 `json:"settingsVersion,omitempty"`
-	Resources       *MachineResources     `json:"resources,omitempty"`
-	OwnerID         string                `json:"ownerId,omitempty"`
-	ID              string                `json:"id"`
-	Name            string                `json:"name"`
-	Description     string                `json:"description,omitempty"`
-	MetadataVersion int64                 `json:"metadataVersion,omitempty"`
-	OS              string                `json:"os"`
-	Arch            string                `json:"arch"`
-	Version         string                `json:"version"`
-	InstanceID      string                `json:"instanceId"`
-	Capacity        int                   `json:"capacity"`
-	Roots           []string              `json:"roots"`
-	Harnesses       []Harness             `json:"harnesses"`
-	LastSeen        time.Time             `json:"lastSeen"`
-	Online          bool                  `json:"online"`
-	Revoked         bool                  `json:"revoked"`
-	ResourceSync    bool                  `json:"resourceSync,omitempty"`
-	AccountSync     bool                  `json:"accountSync,omitempty"`
-	SessionConfig   bool                  `json:"sessionConfig,omitempty"`
-	CatalogProbe    bool                  `json:"catalogProbe,omitempty"`
+	WorkspaceRuntime bool                  `json:"workspaceRuntime,omitempty"`
+	GitProxyRuntime  bool                  `json:"gitProxyRuntime,omitempty"`
+	Kind             string                `json:"kind,omitempty"`
+	ClusterConfig    *ClusterMachineConfig `json:"clusterConfig,omitempty"`
+	ClusterStatus    *ClusterMachineStatus `json:"clusterStatus,omitempty"`
+	K8sNodeConfig    *K8sNodeConfig        `json:"k8sNodeConfig,omitempty"`
+	K8sNodeStatus    *K8sNodeStatus        `json:"k8sNodeStatus,omitempty"`
+	WorkspaceProbe   bool                  `json:"workspaceProbe,omitempty"`
+	WorktreeIfGit    bool                  `json:"worktreeIfGit,omitempty"`
+	ScriptExecution  bool                  `json:"scriptExecution,omitempty"`
+	AIBRuntime       bool                  `json:"aibRuntime,omitempty"`
+	CloudSkills      bool                  `json:"cloudSkills,omitempty"`
+	ControllerURL    string                `json:"controllerUrl,omitempty"`
+	RemoteRelay      *RemoteRelayStatus    `json:"remoteRelay,omitempty"`
+	NodeStorage      bool                  `json:"nodeStorage,omitempty"`
+	Storage          *NodeStorageReport    `json:"storage,omitempty"`
+	StorageRelay     *StorageRelayStatus   `json:"storageRelay,omitempty"`
+	MachineSettings  bool                  `json:"machineSettings,omitempty"`
+	SettingsVersion  int64                 `json:"settingsVersion,omitempty"`
+	Resources        *MachineResources     `json:"resources,omitempty"`
+	OwnerID          string                `json:"ownerId,omitempty"`
+	ID               string                `json:"id"`
+	Name             string                `json:"name"`
+	Description      string                `json:"description,omitempty"`
+	MetadataVersion  int64                 `json:"metadataVersion,omitempty"`
+	OS               string                `json:"os"`
+	Arch             string                `json:"arch"`
+	Version          string                `json:"version"`
+	InstanceID       string                `json:"instanceId"`
+	Capacity         int                   `json:"capacity"`
+	Roots            []string              `json:"roots"`
+	Harnesses        []Harness             `json:"harnesses"`
+	LastSeen         time.Time             `json:"lastSeen"`
+	Online           bool                  `json:"online"`
+	Revoked          bool                  `json:"revoked"`
+	ResourceSync     bool                  `json:"resourceSync,omitempty"`
+	AccountSync      bool                  `json:"accountSync,omitempty"`
+	SessionConfig    bool                  `json:"sessionConfig,omitempty"`
+	CatalogProbe     bool                  `json:"catalogProbe,omitempty"`
 }
 
 type Session struct {
+	WorkspaceID          string            `json:"workspaceId,omitempty"`
+	WorkspaceName        string            `json:"workspaceName,omitempty"`
+	WorkspaceKind        string            `json:"workspaceKind,omitempty"`
+	WorkspaceOriginPath  string            `json:"workspaceOriginPath,omitempty"`
+	WorkspaceBranch      string            `json:"workspaceBranch,omitempty"`
 	ResidentScope        string            `json:"residentScope,omitempty"`
 	ResidentAgentID      string            `json:"residentAgentId,omitempty"`
 	ResidentEpoch        int64             `json:"residentEpoch,omitempty"`
@@ -145,6 +155,7 @@ type machineRecord struct {
 }
 
 type sessionRecord struct {
+	ExplicitWorkspace         bool                             `json:"explicitWorkspace,omitempty"`
 	FailureReported           bool                             `json:"failureReported,omitempty"`
 	WorktreeIfGit             bool                             `json:"worktreeIfGit,omitempty"`
 	ResidentRoleKind          string                           `json:"residentRoleKind,omitempty"`
@@ -239,14 +250,19 @@ type commandResult struct {
 }
 
 type commandRecord struct {
-	GitCredentialCipher  []byte         `json:"gitCredentialCipher,omitempty"`
-	GitCredentialsCipher []byte         `json:"gitCredentialsCipher,omitempty"`
-	RuntimeTokenCipher   []byte         `json:"runtimeTokenCipher,omitempty"`
-	ReceiptOnly          bool           `json:"receiptOnly,omitempty"`
-	Command              Command        `json:"command"`
-	InstanceID           string         `json:"instanceId"`
-	Retired              bool           `json:"retired,omitempty"`
-	Result               *commandResult `json:"result,omitempty"`
+	WorkspaceID          string          `json:"workspaceId,omitempty"`
+	WorkspaceParentID    string          `json:"workspaceParentId,omitempty"`
+	WorkspaceMachineID   string          `json:"workspaceMachineId,omitempty"`
+	WorkspaceDependsOn   string          `json:"workspaceDependsOn,omitempty"`
+	WorkspaceResult      json.RawMessage `json:"workspaceResult,omitempty"`
+	GitCredentialCipher  []byte          `json:"gitCredentialCipher,omitempty"`
+	GitCredentialsCipher []byte          `json:"gitCredentialsCipher,omitempty"`
+	RuntimeTokenCipher   []byte          `json:"runtimeTokenCipher,omitempty"`
+	ReceiptOnly          bool            `json:"receiptOnly,omitempty"`
+	Command              Command         `json:"command"`
+	InstanceID           string          `json:"instanceId"`
+	Retired              bool            `json:"retired,omitempty"`
+	Result               *commandResult  `json:"result,omitempty"`
 }
 
 type enrollment struct {
@@ -268,6 +284,8 @@ type replay struct {
 }
 
 type state struct {
+	GitPushApprovals       map[string]gitPushApproval          `json:"gitPushApprovals,omitempty"`
+	Workspaces             map[string]*workspaceRecord         `json:"workspaces,omitempty"`
 	ResidentAgents         map[string]*ResidentAgentRecord     `json:"residentAgents,omitempty"`
 	ResidentMessageChanges []residentMessageChange             `json:"residentMessageChanges,omitempty"`
 	CatalogSeq             uint64                              `json:"catalogSeq,omitempty"`

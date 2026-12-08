@@ -64,19 +64,21 @@ type RemoteOpen struct {
 	Logs      *RemoteLogOptions `json:"logs,omitempty"`
 }
 type RemoteClusterPodSpec struct {
-	ClusterMachineID string            `json:"clusterMachineId"`
-	WorkerID         string            `json:"workerId"`
-	PodName          string            `json:"podName"`
-	Namespace        string            `json:"namespace"`
-	Image            string            `json:"image,omitempty"`
-	ImagePullPolicy  string            `json:"imagePullPolicy,omitempty"`
-	ControllerURL    string            `json:"controllerUrl,omitempty"`
-	Env              map[string]string `json:"env,omitempty"`
-	EnrollmentToken  string            `json:"enrollmentToken,omitempty"`
-	WorkspaceStorage string            `json:"workspaceStorage,omitempty"`
-	StorageClassName string            `json:"storageClassName,omitempty"`
-	StorageSizeGiB   int               `json:"storageSizeGiB,omitempty"`
-	SharedWorkspace  bool              `json:"sharedWorkspace,omitempty"`
+	ClusterMachineID           string            `json:"clusterMachineId"`
+	WorkerID                   string            `json:"workerId"`
+	PodName                    string            `json:"podName"`
+	Namespace                  string            `json:"namespace"`
+	Image                      string            `json:"image,omitempty"`
+	ImagePullPolicy            string            `json:"imagePullPolicy,omitempty"`
+	ControllerURL              string            `json:"controllerUrl,omitempty"`
+	Env                        map[string]string `json:"env,omitempty"`
+	EnrollmentToken            string            `json:"enrollmentToken,omitempty"`
+	WorkspaceStorage           string            `json:"workspaceStorage,omitempty"`
+	StorageClassName           string            `json:"storageClassName,omitempty"`
+	StorageSizeGiB             int               `json:"storageSizeGiB,omitempty"`
+	WorkspaceStorageAccessMode string            `json:"workspaceStorageAccessMode,omitempty"`
+	ExistingPVCName            string            `json:"existingPvcName,omitempty"`
+	SharedWorkspace            bool              `json:"sharedWorkspace,omitempty"`
 }
 
 type RemoteClusterNodeSpec struct {

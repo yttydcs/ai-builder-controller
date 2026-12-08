@@ -198,6 +198,7 @@ func (s *Server) patchProject(st *state, r *http.Request, raw []byte) (int, any,
 		DefaultAutoApprove  *bool                   `json:"defaultAutoApprove,omitempty"`
 		DefaultWorktree     *bool                   `json:"defaultWorktree,omitempty"`
 		MemoryLibraryIDs    *[]string               `json:"memoryLibraryIds"`
+		GitPushPolicy       *string                 `json:"gitPushPolicy"`
 		GitCredentialID     *string                 `json:"gitCredentialId"`
 		GitCredentialIDs    *map[string]string      `json:"gitCredentialIds"`
 		Name                *string                 `json:"name"`
@@ -245,6 +246,12 @@ func (s *Server) patchProject(st *state, r *http.Request, raw []byte) (int, any,
 				p.Project.AccountPoolIDs[provider] = id
 			}
 		}
+	}
+	if input.GitPushPolicy != nil {
+		if !validGitPushPolicy(*input.GitPushPolicy) {
+			return 0, nil, invalid("Invalid gitPushPolicy.")
+		}
+		p.Project.GitPushPolicy = *input.GitPushPolicy
 	}
 	if input.GitCredentialID != nil {
 		if err := s.validateGitCredential(p.Project.OwnerID, *input.GitCredentialID, actor(r).UserID); err != nil {

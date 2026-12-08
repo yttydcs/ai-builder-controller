@@ -18,6 +18,8 @@ type report struct {
 	NodeStorage      bool               `json:"nodeStorage,omitempty"`
 	Storage          *NodeStorageReport `json:"storage,omitempty"`
 	ScriptExecution  bool               `json:"scriptExecution,omitempty"`
+	WorkspaceRuntime bool               `json:"workspaceRuntime,omitempty"`
+	GitProxyRuntime  bool               `json:"gitProxyRuntime,omitempty"`
 	WorkspaceProbe   bool               `json:"workspaceProbe,omitempty"`
 	WorktreeIfGit    bool               `json:"worktreeIfGit,omitempty"`
 	AIBRuntime       bool               `json:"aibRuntime,omitempty"`

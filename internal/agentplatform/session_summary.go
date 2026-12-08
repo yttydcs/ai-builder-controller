@@ -57,6 +57,7 @@ func (s *Server) sessionViewFor(st *state, record *sessionRecord, share *session
 	} else {
 		view = s.sessionReadView(record)
 	}
+	view.Session = sessionWorkspaceView(st, view.Session)
 	if owner := st.Users[record.Session.OwnerID]; owner != nil {
 		view.OwnerName = owner.User.Name
 	}

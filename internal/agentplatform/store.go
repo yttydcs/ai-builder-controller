@@ -241,6 +241,14 @@ func validateState(s state) error {
 			seenEvents[event.EventID] = true
 		}
 	}
+	for id, w := range s.Workspaces {
+		if w == nil || !workspaceIDPattern.MatchString(id) || w.Workspace.ID != id || w.Workspace.MachineID == "" || w.Workspace.Path == "" || w.Workspace.Kind != "main" && w.Workspace.Kind != "branch" {
+			return errors.New("invalid workspace record")
+		}
+		if w.Workspace.Kind == "branch" && (!workspaceIDPattern.MatchString(w.Workspace.ParentWorkspaceID) || w.Workspace.OriginPath == "" || !validWorkspaceGitBranch(w.Workspace.BranchName)) {
+			return errors.New("invalid workspace lineage")
+		}
+	}
 	seen := map[string]bool{}
 	for _, c := range s.Commands {
 		if c == nil || !safeID(c.Command.ID) || seen[c.Command.ID] || s.Machines[c.Command.MachineID] == nil {
@@ -262,6 +270,11 @@ func validateState(s state) error {
 		} else if c.Command.Type == "machine_settings" {
 			if c.Command.SessionID != "" || s.MachineSettings[c.Command.ID] == nil && !c.Retired {
 				return errors.New("invalid machine settings command")
+			}
+		} else if workspaceCommandType(c.Command.Type) {
+			logical := s.Machines[c.WorkspaceMachineID]
+			if c.Command.SessionID != "" || !workspaceIDPattern.MatchString(c.WorkspaceID) || logical == nil || c.Command.MachineID != c.WorkspaceMachineID && s.Machines[c.Command.MachineID].HiddenClusterID != c.WorkspaceMachineID || len(c.WorkspaceResult) > 768<<10 {
+				return errors.New("invalid first-class workspace command")
 			}
 		} else if c.Command.Type == "workspace_probe" || c.Command.Type == "workspace_files" || c.Command.Type == "repo_sync" || c.Command.Type == "git_diff" {
 			if c.Command.SessionID != "" {

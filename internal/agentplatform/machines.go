@@ -50,7 +50,7 @@ func (s *Server) refreshUnchangedHeartbeat(st *state, r *http.Request, raw []byt
 	if err != nil {
 		return false, err
 	}
-	if old.WorktreeIfGit != input.WorktreeIfGit || old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
+	if old.GitProxyRuntime != input.GitProxyRuntime || old.WorkspaceRuntime != input.WorkspaceRuntime || old.WorktreeIfGit != input.WorktreeIfGit || old.WorkspaceProbe != input.WorkspaceProbe || old.AIBRuntime != input.AIBRuntime || old.CloudSkills != input.CloudSkills || old.ScriptExecution != input.ScriptExecution || old.ControllerURL != strings.TrimSuffix(input.ControllerURL, "/") || old.OS != input.OS || old.Arch != input.Arch || old.Version != input.Version || old.InstanceID != input.InstanceID || old.Capacity != capacity || old.SettingsVersion != version || old.MachineSettings != input.MachineSettings || old.ResourceSync != input.ResourceSync || old.AccountSync != input.AccountSync || old.SessionConfig != input.SessionConfig || old.CatalogProbe != input.CatalogProbe || !reflect.DeepEqual(old.Roots, input.Roots) || !reflect.DeepEqual(old.Harnesses, input.Harnesses) {
 		return false, nil
 	}
 	m.Machine.LastSeen = s.now().UTC()
@@ -119,29 +119,31 @@ func (s *Server) issueEnrollment(st *state, r *http.Request, raw []byte) (int, a
 
 func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error) {
 	var input struct {
-		NodeStorage     bool               `json:"nodeStorage,omitempty"`
-		Storage         *NodeStorageReport `json:"storage,omitempty"`
-		WorkspaceProbe  bool               `json:"workspaceProbe,omitempty"`
-		WorktreeIfGit   bool               `json:"worktreeIfGit,omitempty"`
-		ScriptExecution bool               `json:"scriptExecution,omitempty"`
-		AIBRuntime      bool               `json:"aibRuntime,omitempty"`
-		CloudSkills     bool               `json:"cloudSkills,omitempty"`
-		ControllerURL   string             `json:"controllerUrl,omitempty"`
-		MachineSettings bool               `json:"machineSettings,omitempty"`
-		SettingsVersion int64              `json:"settingsVersion,omitempty"`
-		Resources       *MachineResources  `json:"resources,omitempty"`
-		Name            string             `json:"name"`
-		OS              string             `json:"os"`
-		Arch            string             `json:"arch"`
-		Version         string             `json:"version"`
-		InstanceID      string             `json:"instanceId"`
-		Capacity        int                `json:"capacity"`
-		Roots           []string           `json:"roots"`
-		Harnesses       []Harness          `json:"harnesses"`
-		ResourceSync    bool               `json:"resourceSync,omitempty"`
-		AccountSync     bool               `json:"accountSync,omitempty"`
-		SessionConfig   bool               `json:"sessionConfig,omitempty"`
-		CatalogProbe    bool               `json:"catalogProbe,omitempty"`
+		NodeStorage      bool               `json:"nodeStorage,omitempty"`
+		Storage          *NodeStorageReport `json:"storage,omitempty"`
+		WorkspaceRuntime bool               `json:"workspaceRuntime,omitempty"`
+		GitProxyRuntime  bool               `json:"gitProxyRuntime,omitempty"`
+		WorkspaceProbe   bool               `json:"workspaceProbe,omitempty"`
+		WorktreeIfGit    bool               `json:"worktreeIfGit,omitempty"`
+		ScriptExecution  bool               `json:"scriptExecution,omitempty"`
+		AIBRuntime       bool               `json:"aibRuntime,omitempty"`
+		CloudSkills      bool               `json:"cloudSkills,omitempty"`
+		ControllerURL    string             `json:"controllerUrl,omitempty"`
+		MachineSettings  bool               `json:"machineSettings,omitempty"`
+		SettingsVersion  int64              `json:"settingsVersion,omitempty"`
+		Resources        *MachineResources  `json:"resources,omitempty"`
+		Name             string             `json:"name"`
+		OS               string             `json:"os"`
+		Arch             string             `json:"arch"`
+		Version          string             `json:"version"`
+		InstanceID       string             `json:"instanceId"`
+		Capacity         int                `json:"capacity"`
+		Roots            []string           `json:"roots"`
+		Harnesses        []Harness          `json:"harnesses"`
+		ResourceSync     bool               `json:"resourceSync,omitempty"`
+		AccountSync      bool               `json:"accountSync,omitempty"`
+		SessionConfig    bool               `json:"sessionConfig,omitempty"`
+		CatalogProbe     bool               `json:"catalogProbe,omitempty"`
 	}
 	if err := decodeBody(raw, &input); err != nil {
 		return 0, nil, err
@@ -149,7 +151,7 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	if !label(input.Name, 128) {
 		return 0, nil, invalid("A bounded machine name is required.")
 	}
-	report := report{ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, WorktreeIfGit: input.WorktreeIfGit, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
+	report := report{GitProxyRuntime: input.GitProxyRuntime, WorkspaceRuntime: input.WorkspaceRuntime, ScriptExecution: input.ScriptExecution, WorkspaceProbe: input.WorkspaceProbe, WorktreeIfGit: input.WorktreeIfGit, AIBRuntime: input.AIBRuntime, CloudSkills: input.CloudSkills, ControllerURL: input.ControllerURL, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, ResourceSync: input.ResourceSync, AccountSync: input.AccountSync, SessionConfig: input.SessionConfig, CatalogProbe: input.CatalogProbe, MachineSettings: input.MachineSettings, SettingsVersion: input.SettingsVersion, Resources: input.Resources}
 	report.NodeStorage, report.Storage = input.NodeStorage, input.Storage
 	if err := validateReport(report); err != nil {
 		return 0, nil, invalid(err.Error())
@@ -177,6 +179,8 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 		rec.Machine.Capacity = input.Capacity
 		rec.Machine.Roots = input.Roots
 		rec.Machine.Harnesses = input.Harnesses
+		rec.Machine.WorkspaceRuntime = input.WorkspaceRuntime
+		rec.Machine.GitProxyRuntime = input.GitProxyRuntime
 		rec.Machine.WorkspaceProbe, rec.Machine.WorktreeIfGit = input.WorkspaceProbe, input.WorktreeIfGit
 		rec.Machine.AIBRuntime = input.AIBRuntime
 		rec.Machine.CloudSkills = input.CloudSkills
@@ -207,6 +211,8 @@ func (s *Server) enroll(st *state, r *http.Request, raw []byte) (int, any, error
 	}
 	m := Machine{ControllerURL: strings.TrimSuffix(input.ControllerURL, "/"), OwnerID: e.OwnerID, ID: id, Name: input.Name, OS: input.OS, Arch: input.Arch, Version: input.Version, InstanceID: input.InstanceID, Capacity: input.Capacity, Roots: input.Roots, Harnesses: input.Harnesses, LastSeen: s.now().UTC(), Online: true}
 	st.Machines[id] = &machineRecord{Machine: m, TokenHash: digest([]byte(token))}
+	st.Machines[id].Machine.WorkspaceRuntime = input.WorkspaceRuntime
+	st.Machines[id].Machine.GitProxyRuntime = input.GitProxyRuntime
 	st.Machines[id].Machine.WorkspaceProbe, st.Machines[id].Machine.WorktreeIfGit = input.WorkspaceProbe, input.WorktreeIfGit
 	st.Machines[id].Machine.AIBRuntime = input.AIBRuntime
 	st.Machines[id].Machine.CloudSkills = input.CloudSkills
@@ -320,6 +326,8 @@ func (s *Server) heartbeat(st *state, r *http.Request, raw []byte) (int, any, er
 	m.Machine.Roots = input.Roots
 	m.Machine.NodeStorage, m.Machine.Storage = input.NodeStorage, input.Storage
 	m.Machine.Harnesses = input.Harnesses
+	m.Machine.WorkspaceRuntime = input.WorkspaceRuntime
+	m.Machine.GitProxyRuntime = input.GitProxyRuntime
 	m.Machine.WorkspaceProbe, m.Machine.AIBRuntime, m.Machine.CloudSkills = input.WorkspaceProbe, input.AIBRuntime, input.CloudSkills
 	m.Machine.WorktreeIfGit = input.WorktreeIfGit
 	m.Machine.ScriptExecution = input.ScriptExecution
@@ -473,30 +481,45 @@ func (s *Server) commands(st *state, r *http.Request, raw []byte) (int, any, err
 					continue
 				}
 			}
+			if record.Command.Type == "workspace_delete" && len(workspaceSessions(st, record.WorkspaceID)) != 0 {
+				continue
+			}
 			command := record.Command
 			if len(record.GitCredentialCipher) > 0 {
 				raw, err := s.store.unseal(record.GitCredentialCipher)
 				if err != nil {
 					return 0, nil, err
 				}
-				var credential any
+				var credential gitBootstrapCredential
 				if err := json.Unmarshal(raw, &credential); err != nil {
 					return 0, nil, err
 				}
 				command.Payload = maps.Clone(command.Payload)
-				command.Payload["gitCredential"] = credential
+				if credential.Type == "ssh_key" && m.Machine.GitProxyRuntime {
+					command.Payload["gitCredential"] = credential
+				} else {
+					command.Payload["gitBootstrapProxy"] = true
+				}
 			}
 			if len(record.GitCredentialsCipher) > 0 {
 				raw, err := s.store.unseal(record.GitCredentialsCipher)
 				if err != nil {
 					return 0, nil, err
 				}
-				var credentials any
+				var credentials map[string]gitBootstrapCredential
 				if err := json.Unmarshal(raw, &credentials); err != nil {
 					return 0, nil, err
 				}
 				command.Payload = maps.Clone(command.Payload)
-				command.Payload["gitCredentials"] = credentials
+				for host, credential := range credentials {
+					if credential.Type != "ssh_key" || !m.Machine.GitProxyRuntime {
+						delete(credentials, host)
+						command.Payload["gitBootstrapProxy"] = true
+					}
+				}
+				if len(credentials) > 0 {
+					command.Payload["gitCredentials"] = credentials
+				}
 			}
 			if len(record.RuntimeTokenCipher) > 0 {
 				secret, err := s.store.unseal(record.RuntimeTokenCipher)
@@ -541,6 +564,7 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 		return s.scriptCommandResult(r.Context(), r.PathValue("id"), run, r.PathValue("commandId"), raw)
 	}
 	var input struct {
+		WorkspaceResult   json.RawMessage        `json:"workspaceResult,omitempty"`
 		GitDiff           json.RawMessage        `json:"gitDiff,omitempty"`
 		WorkspaceProbe    json.RawMessage        `json:"workspaceProbe,omitempty"`
 		WorkspaceFiles    json.RawMessage        `json:"workspaceFiles,omitempty"`
@@ -610,6 +634,11 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 			return 0, nil, invalid("accountFailure requires a failed open or message command.")
 		}
 		result := commandResult{OK: *input.OK, Error: input.Error}
+		if workspaceCommandType(record.Command.Type) {
+			result.DataHash = digest(input.WorkspaceResult)
+		} else if len(input.WorkspaceResult) > 0 {
+			return 0, nil, invalid("workspaceResult requires a workspace command.")
+		}
 		if record.Command.Type == "workspace_files" {
 			result.DataHash = digest(input.WorkspaceFiles)
 		}
@@ -668,6 +697,12 @@ func (s *Server) result(st *state, r *http.Request, raw []byte) (int, any, error
 		}
 		if record.Retired || record.InstanceID != st.Machines[r.PathValue("id")].Machine.InstanceID {
 			record.Result = &result
+			return 200, map[string]bool{"ok": true}, nil
+		}
+		if workspaceCommandType(record.Command.Type) {
+			if err := s.applyWorkspaceResult(st, record, result, input.WorkspaceResult); err != nil {
+				return 0, nil, err
+			}
 			return 200, map[string]bool{"ok": true}, nil
 		}
 		if record.Command.Type == "machine_settings" {

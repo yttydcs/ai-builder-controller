@@ -115,6 +115,12 @@ func projectScopeCwd(st *state, machineID, projectID, cwd string) string {
 			return cwd
 		}
 	}
+	for _, record := range st.Workspaces {
+		w := record.Workspace
+		if workspaceByID(st, w.ID) != nil && w.Status == "ready" && w.ProjectID == projectID && w.MachineID == machineID && sameDirectory(cwd, w.Path, m.Machine) {
+			return w.Path
+		}
+	}
 	if isDefaultManagedPath(m.Machine, projectID, cwd) {
 		return cwd
 	}
@@ -133,6 +139,11 @@ func canReadMachine(st *state, userID, machineID string) bool {
 	}
 	if m.Machine.OwnerID == userID {
 		return true
+	}
+	for _, workspace := range st.Workspaces {
+		if workspace.Workspace.MachineID == machineID && workspace.Workspace.ProjectID != "" && workspaceAccess(st, workspace, userID, false) == nil {
+			return true
+		}
 	}
 	for _, location := range st.Locations {
 		if location.MachineID == machineID && projectRole(st, userID, location.ProjectID) != "" {
@@ -163,6 +174,13 @@ func publicMachine(st *state, userID string, machine Machine) Machine {
 		if loc.MachineID == machine.ID && projectRole(st, userID, loc.ProjectID) != "" && !seen[loc.Cwd] {
 			machine.Roots = append(machine.Roots, loc.Cwd)
 			seen[loc.Cwd] = true
+		}
+	}
+	for _, id := range sortedKeys(st.Workspaces) {
+		w := st.Workspaces[id]
+		if w.Workspace.MachineID == machine.ID && w.Workspace.Status == "ready" && !seen[w.Workspace.Path] && workspaceAccess(st, w, userID, false) == nil {
+			machine.Roots = append(machine.Roots, w.Workspace.Path)
+			seen[w.Workspace.Path] = true
 		}
 	}
 	return machine
@@ -207,6 +225,10 @@ func (s *Server) executionScope(st *state, userID, machineID, projectID, cwd str
 				}
 			}
 		}
+		if !allowed {
+			w := workspaceAtPath(st, userID, machineID, projectID, cwd, true)
+			allowed = w != nil && w.Workspace.Status == "ready"
+		}
 		if !allowed && manageable(role) && m.Machine.OwnerID == userID && !m.Machine.Revoked && isDefaultManagedPath(m.Machine, projectID, cwd) {
 			allowed = true
 		}
@@ -220,6 +242,19 @@ func (s *Server) executionScope(st *state, userID, machineID, projectID, cwd str
 	return nil
 }
 func (s *Server) sessionExecutionScope(st *state, session Session) error {
+	if session.WorkspaceID != "" {
+		if w := workspaceByID(st, session.WorkspaceID); w != nil && w.Workspace.ProjectID == session.ProjectID && w.Workspace.MachineID == session.MachineID {
+			if m := st.Machines[session.MachineID]; m != nil && sameDirectory(w.Workspace.Path, session.Cwd, m.Machine) {
+				if w.Workspace.Status != "ready" {
+					return workspaceBusy()
+				}
+				return workspaceAccess(st, w, session.OwnerID, true)
+			}
+		}
+	}
+	if session.WorkspaceKind == "branch" {
+		return problem(409, "WORKSPACE_UNAVAILABLE", "The session's branch workspace is unavailable.")
+	}
 	return s.executionScope(st, session.OwnerID, session.MachineID, session.ProjectID, session.Cwd, true)
 }
 
@@ -304,20 +339,30 @@ func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pa
 	}
 	if pattern == "POST /api/v1/sessions" {
 		var input struct {
-			MachineID string `json:"machineId"`
-			ProjectID string `json:"projectId"`
-			Cwd       string `json:"cwd"`
-			HarnessID string `json:"harnessId"`
-			ResumeID  string `json:"resumeSessionId"`
+			MachineID   string `json:"machineId"`
+			ProjectID   string `json:"projectId"`
+			Cwd         string `json:"cwd"`
+			HarnessID   string `json:"harnessId"`
+			ResumeID    string `json:"resumeSessionId"`
+			WorkspaceID string `json:"workspaceId"`
 		}
 		if err := jsonFields(raw, &input); err != nil {
 			return err
 		}
+		if input.WorkspaceID != "" {
+			w, err := s.sessionWorkspaceSelection(st, p.UserID, input.WorkspaceID, input.MachineID, input.ProjectID)
+			if err != nil {
+				return err
+			}
+			input.MachineID, input.ProjectID, input.Cwd = w.Workspace.MachineID, w.Workspace.ProjectID, w.Workspace.Path
+		}
 		if (input.ProjectID != "" || !isSiteAdmin(st, p.UserID)) && systemNativeSession(st, input.MachineID, input.ResumeID) {
 			return systemNativeSessionDenied()
 		}
-		if err := s.executionScope(st, p.UserID, input.MachineID, input.ProjectID, input.Cwd, true); err != nil {
-			return err
+		if input.WorkspaceID == "" {
+			if err := s.executionScope(st, p.UserID, input.MachineID, input.ProjectID, input.Cwd, true); err != nil {
+				return err
+			}
 		}
 		if input.ResumeID != "" {
 			return s.nativeHistoryAccess(st, p.UserID, input.MachineID, input.HarnessID, input.ProjectID, input.ResumeID, true)
@@ -419,6 +464,7 @@ func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pa
 
 func (s *Server) projectRoutes() {
 	s.gitRoutes()
+	s.workspaceRoutes()
 	s.route("GET /api/v1/projects", "admin", false, s.listProjects)
 	s.route("POST /api/v1/projects", "admin", true, s.createProject)
 	s.route("GET /api/v1/projects/{id}", "admin", false, s.getProject)
@@ -477,6 +523,7 @@ func (s *Server) createProject(st *state, r *http.Request, raw []byte) (int, any
 		DefaultAutoApprove bool              `json:"defaultAutoApprove,omitempty"`
 		DefaultWorktree    bool              `json:"defaultWorktree,omitempty"`
 		MemoryLibraryIDs   []string          `json:"memoryLibraryIds,omitempty"`
+		GitPushPolicy      string            `json:"gitPushPolicy,omitempty"`
 		GitCredentialID    string            `json:"gitCredentialId,omitempty"`
 		GitCredentialIDs   map[string]string `json:"gitCredentialIds,omitempty"`
 		Name               string            `json:"name"`
@@ -519,6 +566,10 @@ func (s *Server) createProject(st *state, r *http.Request, raw []byte) (int, any
 	p.Project.Description, p.Project.RepoManifest = input.Description, input.RepoManifest
 	p.Project.DefaultAutoApprove = input.DefaultAutoApprove
 	p.Project.DefaultWorktree = input.DefaultWorktree
+	if !validGitPushPolicy(input.GitPushPolicy) {
+		return 0, nil, invalid("Invalid gitPushPolicy.")
+	}
+	p.Project.GitPushPolicy = input.GitPushPolicy
 	p.Project.GitCredentialID = input.GitCredentialID
 	p.Project.GitCredentialIDs = gitCredentialIDs
 	p.Project.MemoryLibraryIDs = libraryIDs
