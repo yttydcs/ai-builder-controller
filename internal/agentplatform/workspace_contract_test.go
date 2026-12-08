@@ -320,13 +320,32 @@ func TestWorkspaceRuntimeForkAndRetiredCredentialRoute(t *testing.T) {
 	if child["parentWorkspaceId"] != workspace["id"] || child["originPath"] != workspace["path"] {
 		t.Fatal("runtime fork lost lineage")
 	}
-	for _, operation := range []string{"fetch", "push"} {
-		status, value := f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, f.key(),
-			map[string]string{"protocol": "https", "host": "git.example.test", "operation": operation})
-		expect(t, status, 410, value)
-		if errorCode(value) != "GIT_CREDENTIAL_RETIRED" || value["secret"] != nil {
-			t.Fatal("legacy endpoint exposed a credential")
-		}
+	status, value = f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, "",
+		map[string]string{"protocol": "https", "host": "git.example.test", "operation": "fetch"})
+	expect(t, status, 200, value)
+	if value["username"] != "scoped" || value["secret"] != "synthetic-host-credential" {
+		t.Fatalf("unexpected host-scoped credential: %#v", value)
+	}
+	status, value = f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, "",
+		map[string]string{"protocol": "https", "host": "fallback.example.test", "operation": "fetch"})
+	expect(t, status, 200, value)
+	if value["username"] != "fallback" || value["secret"] != "synthetic-fallback-credential" {
+		t.Fatalf("unexpected fallback credential: %#v", value)
+	}
+	status, value = f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, "",
+		map[string]string{"protocol": "https", "host": "unknown.example.test", "operation": "fetch"})
+	expect(t, status, 404, value)
+	status, value = f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, "",
+		map[string]string{"protocol": "https", "host": "git.example.test", "operation": "push", "branch": "main"})
+	expect(t, status, 403, value)
+	if errorCode(value) != "GIT_PUSH_DENIED" {
+		t.Fatalf("expected protected branch push denial: %#v", value)
+	}
+	status, value = f.request(http.MethodPost, "/api/v1/runtime/git-credential", token, "",
+		map[string]string{"protocol": "https", "host": "git.example.test", "operation": "push", "branch": workspace["branchName"].(string)})
+	expect(t, status, 200, value)
+	if value["secret"] != "synthetic-host-credential" {
+		t.Fatalf("expected branch push credential: %#v", value)
 	}
 	var state map[string]json.RawMessage
 	raw, err := os.ReadFile(f.path)

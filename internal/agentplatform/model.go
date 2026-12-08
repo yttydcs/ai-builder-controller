@@ -284,7 +284,6 @@ type replay struct {
 }
 
 type state struct {
-	GitPushApprovals       map[string]gitPushApproval          `json:"gitPushApprovals,omitempty"`
 	Workspaces             map[string]*workspaceRecord         `json:"workspaces,omitempty"`
 	ResidentAgents         map[string]*ResidentAgentRecord     `json:"residentAgents,omitempty"`
 	ResidentMessageChanges []residentMessageChange             `json:"residentMessageChanges,omitempty"`

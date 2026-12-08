@@ -173,10 +173,8 @@ func workspaceRebuildManifest(st *state, w *workspaceRecord) (*RepoManifest, err
 	}
 	m := &RepoManifest{}
 	for _, repo := range w.Workspace.Repos {
-		if _, _, https := gitProxyRemote(repo.RemoteURL); !https {
-			if _, ssh := bootstrapSSHHost(repo.RemoteURL); !ssh {
-				return nil, problem(409, "WORKSPACE_REBUILD_SOURCE_MISSING", "A repository has no recoverable remote. Configure the workspace's repository manifest before retrying.")
-			}
+		if _, _, ok := gitRemoteHost(repo.RemoteURL); !ok {
+			return nil, problem(409, "WORKSPACE_REBUILD_SOURCE_MISSING", "A repository has no recoverable remote. Configure the workspace's repository manifest before retrying.")
 		}
 		if repo.RelPath == "." {
 			m.PrimaryRemoteURL, m.DefaultBranch = repo.RemoteURL, repo.Branch

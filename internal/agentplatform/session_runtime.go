@@ -73,6 +73,7 @@ func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 			r.URL.Path == "/api/v1/runtime/skills" || strings.HasPrefix(r.URL.Path, "/api/v1/runtime/skills/") ||
 			strings.HasSuffix(r.URL.Path, "/read")):
 		case r.Method == "POST" && (r.URL.Path == "/api/v1/runtime/sessions/start" || r.URL.Path == "/api/v1/runtime/workspace/fork" ||
+			r.URL.Path == "/api/v1/runtime/git-credential" ||
 			strings.HasSuffix(r.URL.Path, "/watch") || strings.HasSuffix(r.URL.Path, "/wait") ||
 			strings.HasSuffix(r.URL.Path, "/cancel") || strings.HasSuffix(r.URL.Path, "/send") ||
 			strings.HasSuffix(r.URL.Path, "/answer")):
@@ -81,7 +82,7 @@ func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 		}
 	}
 	switch r.Pattern {
-	case "GET /api/v1/runtime/workspace", "POST /api/v1/runtime/workspace/fork":
+	case "GET /api/v1/runtime/workspace", "POST /api/v1/runtime/workspace/fork", "POST /api/v1/runtime/git-credential":
 		if source == nil {
 			return memoryUnauthorized()
 		}
@@ -168,13 +169,6 @@ func (s *Server) queueRuntimeOpenPayload(st *state, record *sessionRecord, resum
 		return Command{}, invalid("The Node must report controllerUrl before using the session runtime.")
 	}
 	payload["runtimeEndpoint"], payload["sessionToken"] = endpoint, secret
-	var project Project
-	if p := st.Projects[record.Session.ProjectID]; p != nil {
-		project = p.Project
-	}
-	if hosts := gitProxyHosts(sessionGitRemotes(st, project, workspace)); len(hosts) > 0 && m.Machine.GitProxyRuntime {
-		payload["gitProxyHosts"] = hosts
-	}
 	return s.queue(st, record, "open", payload)
 }
 

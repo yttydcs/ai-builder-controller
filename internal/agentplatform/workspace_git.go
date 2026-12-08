@@ -207,73 +207,58 @@ func (s *Server) resolveGitCredentialLocked(st *state, p Project, machineOwnerID
 	return map[string]any{"type": r.CredentialType, "username": r.Username, "secret": content.Secret}, nil
 }
 
-// Bootstrap may use a key in a short-lived Node SSH agent. HTTPS credentials
-// are resolved and used exclusively by the Controller Git proxy.
+func gitManifestRemotes(m *RepoManifest) []string {
+	if m == nil {
+		return nil
+	}
+	remotes := []string{}
+	if m.PrimaryRemoteURL != "" {
+		remotes = append(remotes, m.PrimaryRemoteURL)
+	}
+	for _, repo := range m.Subrepos {
+		if repo.RemoteURL != "" {
+			remotes = append(remotes, repo.RemoteURL)
+		}
+	}
+	return remotes
+}
+
+func gitRemoteHost(raw string) (host string, https bool, ok bool) {
+	if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "ssh" || u.Scheme == "git") && u.Host != "" {
+		normalized, err := normalizeGitCredentialHost(u.Host)
+		return normalized, u.Scheme == "https" || u.Scheme == "http", err == nil
+	}
+	if addr, repoPath, found := strings.Cut(raw, ":"); found && repoPath != "" && strings.HasPrefix(addr, "git@") {
+		normalized, err := normalizeGitCredentialHost(strings.TrimPrefix(addr, "git@"))
+		return normalized, false, err == nil
+	}
+	return "", false, false
+}
+
+// Deliver authorized project Git credentials directly to the trusted Node so
+// the Node connects to Git hosts using its own local network and proxy.
 func (s *Server) gitCredentialPayload(st *state, p Project, machineOwnerID string, payload map[string]any) error {
-	manifest, _ := payload["repoManifest"].(*RepoManifest)
 	s.resources.mu.Lock()
 	defer s.resources.mu.Unlock()
-	keys := map[string]any{}
-	for _, remote := range gitManifestRemotes(manifest) {
-		host, _, https := gitProxyRemote(remote)
-		ssh := false
-		if !https {
-			host, ssh = bootstrapSSHHost(remote)
-			if !ssh {
-				continue
-			}
-		} else {
-			payload["gitBootstrapProxy"] = true
-		}
-		id := p.GitCredentialIDs[host]
-		if id == "" {
-			id = p.GitCredentialID
-		}
-		if id == "" {
-			continue
-		}
-		credential := s.resources.state.Records[id]
-		if https && credential.CredentialType == "ssh_key" && p.GitCredentialIDs[host] == "" {
-			continue
-		}
-		if !manageable(projectRole(st, credential.OwnerID, p.ID)) {
-			return invalid("The bound Git credential must belong to a current project manager.")
-		}
-		if err := validateGitCredentialResource(credential); err != nil {
+	if p.GitCredentialID != "" {
+		cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, p.GitCredentialID)
+		if err != nil {
 			return err
 		}
-		if credential.OwnerID != machineOwnerID {
-			return problem(403, "CREDENTIAL_MACHINE_MISMATCH", "The execution machine and Git credential must have the same owner.")
-		}
-		if ssh {
-			if credential.CredentialType != "ssh_key" {
-				return invalid("SSH Git bootstrap requires an SSH key.")
-			}
-			key, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, id)
+		payload["gitCredential"] = cred
+	}
+	if len(p.GitCredentialIDs) > 0 {
+		byHost := make(map[string]any, len(p.GitCredentialIDs))
+		for host, credID := range p.GitCredentialIDs {
+			cred, err := s.resolveGitCredentialLocked(st, p, machineOwnerID, credID)
 			if err != nil {
 				return err
 			}
-			keys[host] = key
-		} else if credential.CredentialType == "ssh_key" {
-			return invalid("HTTPS Git bootstrap requires an HTTPS credential.")
+			byHost[host] = cred
 		}
-	}
-	if len(keys) > 0 {
-		payload["gitCredentials"] = keys
+		payload["gitCredentials"] = byHost
 	}
 	return nil
-}
-
-func bootstrapSSHHost(remote string) (string, bool) {
-	if u, err := url.Parse(remote); err == nil && u.Scheme == "ssh" && u.Host != "" {
-		host, err := normalizeGitCredentialHost(u.Host)
-		return host, err == nil
-	}
-	if addr, _, ok := strings.Cut(remote, ":"); ok && strings.HasPrefix(addr, "git@") {
-		host, err := normalizeGitCredentialHost(strings.TrimPrefix(addr, "git@"))
-		return host, err == nil
-	}
-	return "", false
 }
 
 func (s *Server) queueRepoSync(st *state, loc *ProjectLocation) (Command, error) {

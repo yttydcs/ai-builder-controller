@@ -53,7 +53,7 @@ func TestProjectHostScopedGitCredentialsStayInController(t *testing.T) {
 		t.Fatalf("unexpected normalized gitCredentialIds: %#v", created["gitCredentialIds"])
 	}
 
-	// HTTPS bootstrap commands do not contain credential material, even encrypted.
+	// Host-scoped credentials are sealed in state and delivered to the trusted Node on poll.
 	f.server.store.mu.Lock()
 	var syncCmd *commandRecord
 	for _, cmd := range f.server.store.state.Commands {
@@ -65,15 +65,15 @@ func TestProjectHostScopedGitCredentialsStayInController(t *testing.T) {
 	if syncCmd == nil {
 		t.Fatal("expected repo_sync command to be queued")
 	}
-	if len(syncCmd.GitCredentialCipher)+len(syncCmd.GitCredentialsCipher) != 0 || syncCmd.Command.Payload["gitBootstrapProxy"] != true {
-		t.Fatal("repo_sync did not select Controller-side HTTPS authentication")
+	if len(syncCmd.GitCredentialsCipher) == 0 || syncCmd.Command.Payload["gitCredentials"] != nil {
+		t.Fatal("expected repo_sync to seal host-scoped gitCredentials in command state")
 	}
 	status, polled := f.request("GET", "/api/v1/machines/"+machine+"/commands", node, "", nil)
 	expect(t, status, 200, polled)
 	cmds := polled["commands"].([]any)
 	payload := cmds[len(cmds)-1].(map[string]any)["payload"].(map[string]any)
-	if payload["gitCredential"] != nil || payload["gitCredentials"] != nil || payload["gitBootstrapProxy"] != true {
-		t.Fatal("Node poll exposed an HTTPS credential or omitted the proxy")
+	if payload["gitCredentials"] == nil || payload["gitBootstrapProxy"] != nil {
+		t.Fatal("Node poll did not receive decrypted host-scoped gitCredentials")
 	}
 
 	// 4. Validation errors on PATCH.
@@ -129,14 +129,14 @@ func TestHostScopedGitCredentialMachineBoundaryAndScriptSensitivity(t *testing.T
 		t.Fatalf("expected CREDENTIAL_MACHINE_MISMATCH, got %#v", res)
 	}
 
-	// The admin's own machine may use the bootstrap proxy.
+	// The admin's own machine receives the host-scoped credentials directly.
 	checkedAccount(admin, "POST", path+"/locations/"+adminLoc+"/sync", map[string]any{}, 202)
 	status, body := f.request("GET", "/api/v1/machines/"+adminMachine+"/commands", adminNode, "", nil)
 	expect(t, status, 200, body)
 	cmds := body["commands"].([]any)
 	payload := cmds[len(cmds)-1].(map[string]any)["payload"].(map[string]any)
-	if payload["gitCredentials"] != nil || payload["gitBootstrapProxy"] != true {
-		t.Fatal("Node did not receive a credential-free proxy command")
+	if payload["gitCredentials"] == nil || payload["gitBootstrapProxy"] != nil {
+		t.Fatal("Node did not receive host-scoped gitCredentials")
 	}
 
 	// Script sensitivity recognizes gitCredentialIds even when default gitCredentialId is empty.

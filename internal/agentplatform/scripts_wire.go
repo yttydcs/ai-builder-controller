@@ -190,9 +190,6 @@ func (s *Server) scriptPayload(ctx context.Context, st *state, machine, id strin
 			if err = s.gitCredentialPayload(st, project, m.Machine.OwnerID, payload); err != nil {
 				return nil, err
 			}
-			if !m.Machine.GitProxyRuntime && payload["gitCredentials"] != nil {
-				return nil, problem(422, "NODE_UPDATE_REQUIRED", "Update the Node before managed SSH Git bootstrap.")
-			}
 		}
 	}
 	encoded, err := json.Marshal(payload)

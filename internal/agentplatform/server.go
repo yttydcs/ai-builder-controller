@@ -48,7 +48,6 @@ type Config struct {
 }
 
 type Server struct {
-	gitUpstreamTransport http.RoundTripper
 	presenceMu           sync.Mutex
 	presence             map[string]map[string]presenceEntry
 	runtimeChanged       chan struct{}
@@ -216,8 +215,7 @@ func (s *Server) Close() error {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	protocolGateway := strings.HasPrefix(r.URL.Path, "/dav/") || strings.HasPrefix(r.URL.Path, "/mirrors/")
 	storageAPIRequest := strings.HasPrefix(r.URL.Path, storageAPI+"/")
-	storageStream := protocolGateway || strings.HasPrefix(r.URL.Path, runtimeGitProxyPrefix) || strings.HasPrefix(r.URL.Path, nodeGitProxyPrefix) ||
-		strings.HasPrefix(r.URL.Path, scriptGitProxyPrefix) || strings.HasPrefix(r.URL.Path, "/api/v1/node/storage-transfers/") ||
+	storageStream := protocolGateway || strings.HasPrefix(r.URL.Path, "/api/v1/node/storage-transfers/") ||
 		storageAPIRequest && (strings.HasSuffix(r.URL.Path, "/upload") || strings.HasSuffix(r.URL.Path, "/content"))
 	if storageStream {
 		controller := http.NewResponseController(w)

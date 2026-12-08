@@ -640,11 +640,7 @@ func (s *Server) workspaceRoutes() {
 	s.route("POST /api/v1/workspaces/{id}/merge-back", "admin", true, s.mergeWorkspace)
 	s.route("GET /api/v1/runtime/workspace", "runtime", false, s.runtimeWorkspace)
 	s.route("POST /api/v1/runtime/workspace/fork", "runtime", true, s.forkRuntimeWorkspace)
-	s.mux.HandleFunc("POST /api/v1/runtime/git-credential", s.retiredGitCredential)
-	s.mux.HandleFunc(runtimeGitProxyPrefix+"{remote...}", s.gitProxyHTTP)
-	s.mux.HandleFunc(nodeGitProxyPrefix+"{id}/{commandId}/{remote...}", s.gitProxyHTTP)
-	s.mux.HandleFunc(scriptGitProxyPrefix+"{remote...}", s.gitProxyHTTP)
-	s.route("POST /api/v1/git-push-approvals", "admin", true, s.approveGitPush)
+	s.mux.HandleFunc("POST /api/v1/runtime/git-credential", s.runtimeGitCredentialHTTP)
 }
 
 func workspaceSave(st *state, s *Server) error {

@@ -58,8 +58,8 @@ func TestM3ManagedLocationsCredentialProxyAndSyncRoles(t *testing.T) {
 		t.Fatal(loc)
 	}
 	command := f.server.store.state.Commands[len(f.server.store.state.Commands)-1]
-	if command.Command.Type != "repo_sync" || len(command.GitCredentialCipher) != 0 || command.Command.Payload["gitBootstrapProxy"] != true || command.Command.Payload["gitCredential"] != nil {
-		t.Fatal("HTTPS credentials must stay in Controller inventory")
+	if command.Command.Type != "repo_sync" || len(command.GitCredentialCipher) == 0 || command.Command.Payload["gitCredential"] != nil {
+		t.Fatal("Git credential must be sealed in command state")
 	}
 	raw, err := os.ReadFile(f.path)
 	if err != nil {
@@ -72,8 +72,9 @@ func TestM3ManagedLocationsCredentialProxyAndSyncRoles(t *testing.T) {
 	status, result = f.request("GET", "/api/v1/machines/"+machine+"/commands", node, "", nil)
 	expect(t, status, 200, result)
 	payload := result["commands"].([]any)[0].(map[string]any)["payload"].(map[string]any)
-	if payload["gitCredential"] != nil || payload["gitBootstrapProxy"] != true {
-		t.Fatal("HTTPS bootstrap command exposed a credential or omitted the proxy")
+	cred, _ := payload["gitCredential"].(map[string]any)
+	if cred == nil || cred["secret"] != "M3_PRIVATE_GIT_SECRET" || payload["gitBootstrapProxy"] != nil {
+		t.Fatal("Node poll did not receive decrypted Git credential")
 	}
 	m3Ack(t, f, machine, node, command.Command.ID, map[string]any{"ok": true})
 	loc = f.server.store.state.Locations[loc.ID]

@@ -490,36 +490,24 @@ func (s *Server) commands(st *state, r *http.Request, raw []byte) (int, any, err
 				if err != nil {
 					return 0, nil, err
 				}
-				var credential gitBootstrapCredential
+				var credential any
 				if err := json.Unmarshal(raw, &credential); err != nil {
 					return 0, nil, err
 				}
 				command.Payload = maps.Clone(command.Payload)
-				if credential.Type == "ssh_key" && m.Machine.GitProxyRuntime {
-					command.Payload["gitCredential"] = credential
-				} else {
-					command.Payload["gitBootstrapProxy"] = true
-				}
+				command.Payload["gitCredential"] = credential
 			}
 			if len(record.GitCredentialsCipher) > 0 {
 				raw, err := s.store.unseal(record.GitCredentialsCipher)
 				if err != nil {
 					return 0, nil, err
 				}
-				var credentials map[string]gitBootstrapCredential
+				var credentials any
 				if err := json.Unmarshal(raw, &credentials); err != nil {
 					return 0, nil, err
 				}
 				command.Payload = maps.Clone(command.Payload)
-				for host, credential := range credentials {
-					if credential.Type != "ssh_key" || !m.Machine.GitProxyRuntime {
-						delete(credentials, host)
-						command.Payload["gitBootstrapProxy"] = true
-					}
-				}
-				if len(credentials) > 0 {
-					command.Payload["gitCredentials"] = credentials
-				}
+				command.Payload["gitCredentials"] = credentials
 			}
 			if len(record.RuntimeTokenCipher) > 0 {
 				secret, err := s.store.unseal(record.RuntimeTokenCipher)
