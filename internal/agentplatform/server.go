@@ -89,6 +89,9 @@ type Server struct {
 	poolQuotaWG         sync.WaitGroup
 	officialSkills      *officialSkillsRuntime
 	nodeReleaseMu       sync.RWMutex
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	nodeReleaseWG       sync.WaitGroup
 }
 
 type apiError struct {
@@ -197,10 +200,14 @@ func NewServer(cfg Config) (*Server, error) {
 	s.startScriptScheduler()
 	s.startMessageWorkers()
 	s.startOfficialSkillsChecker()
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.startNodeReleaseChecker()
 	return s, nil
 }
 
 func (s *Server) Close() error {
+	s.cancel()
+	s.nodeReleaseWG.Wait()
 	s.stopOfficialSkillsChecker()
 	s.messages.close()
 	s.scripts.close()

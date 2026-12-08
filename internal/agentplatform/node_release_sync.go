@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"time"
 )
+
+const nodeReleaseSyncTimeout = 10 * time.Minute
 
 type upstreamNodeAsset struct {
 	Name        string `json:"name"`
@@ -76,32 +79,134 @@ func (s *Server) syncNodeRelease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, invalid("Provide a valid channel, HTTP(S) release source and optional safe version."))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), nodeReleaseSyncTimeout)
 	defer cancel()
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10*time.Minute + 5*time.Second))
-	client := &http.Client{Transport: http.DefaultTransport}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(nodeReleaseSyncTimeout + 5*time.Second))
+	client := &http.Client{}
 	release, sources, err := resolveNodeRelease(ctx, client, source, input.Version, input.Channel, settings.TargetVersion)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 
-	stage, err := s.stageNodeRelease()
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	defer os.RemoveAll(stage)
-	if err := fetchNodeArtifacts(ctx, client, stage, &release, sources); err != nil {
-		writeError(w, err)
-		return
-	}
-	release, err = s.publishNodeRelease(stage, release)
+	release, err = s.syncResolvedNodeRelease(ctx, client, release, sources)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"release": release})
+}
+
+func (s *Server) syncResolvedNodeRelease(ctx context.Context, client *http.Client, release nodeRelease, sources []map[string]string) (nodeRelease, error) {
+	stage, err := s.stageNodeRelease()
+	if err != nil {
+		return nodeRelease{}, err
+	}
+	defer os.RemoveAll(stage)
+	if err := fetchNodeArtifacts(ctx, client, stage, &release, sources); err != nil {
+		return nodeRelease{}, err
+	}
+	return s.publishNodeRelease(stage, release)
+}
+
+func (s *Server) startNodeReleaseChecker() {
+	s.nodeReleaseWG.Go(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.checkAndSyncNodeRelease(s.ctx); err != nil {
+					slog.Error("persist Node release check", "error", err)
+				}
+			}
+		}
+	})
+}
+
+func (s *Server) checkAndSyncNodeRelease(ctx context.Context) error {
+	s.store.mu.Lock()
+	snapshot := s.store.state.systemSettings()
+	s.store.mu.Unlock()
+	settings := snapshot.NodeUpdate
+	if ctx.Err() != nil || !settings.AutoCheck || settings.ReleaseSourceURL == "" ||
+		settings.LastCheckedAt != nil && s.now().Sub(*settings.LastCheckedAt) < time.Duration(settings.CheckIntervalMinutes)*time.Minute {
+		return nil
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, nodeReleaseSyncTimeout)
+	defer cancel()
+	release, checkErr := s.checkUpstreamNodeRelease(checkCtx, settings)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	current := s.store.state.systemSettings()
+	// Keep results and automatic target changes tied to the settings that started the check.
+	if ctx.Err() != nil || current.Version != snapshot.Version {
+		return nil
+	}
+	now := s.now().UTC()
+	update := &current.NodeUpdate
+	update.LastCheckedAt = &now
+	setTarget := update.AutoSetTarget && update.Channel != "pinned" && update.TargetVersion != release.Version
+	if checkErr == nil && setTarget {
+		// The release may have been deleted while the check was outside the state lock.
+		_, checkErr = s.cachedNodeRelease(release.Version)
+	}
+	if checkErr != nil {
+		update.LastCheckError, _ = truncateRunes(checkErr.Error(), 512)
+	} else {
+		update.LastCheckError = ""
+		update.LatestAvailableVersion = release.Version
+		if setTarget {
+			update.TargetVersion = release.Version
+			current.Version++
+			current.UpdatedAt = now
+		}
+	}
+	next := s.store.state
+	next.SystemSettings = &current
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	return s.store.save(next, encoded)
+}
+
+func (s *Server) checkUpstreamNodeRelease(ctx context.Context, settings NodeUpdateSettings) (nodeRelease, error) {
+	source, ok := releaseURL(settings.ReleaseSourceURL)
+	if !ok {
+		return nodeRelease{}, invalid("An HTTP(S) release source is required.")
+	}
+	version := ""
+	if settings.Channel == "pinned" {
+		version = settings.TargetVersion
+		if version == "" {
+			return nodeRelease{}, invalid("Select a version to sync on the pinned channel.")
+		}
+	}
+	client := &http.Client{}
+	release, sources, err := resolveNodeRelease(ctx, client, source, version, settings.Channel, version)
+	if err != nil {
+		return nodeRelease{}, err
+	}
+	cached, err := s.cachedNodeRelease(release.Version)
+	if err == nil {
+		return cached, nil
+	}
+	var api *apiError
+	if !errors.As(err, &api) || api.status != http.StatusNotFound {
+		return nodeRelease{}, err
+	}
+	return s.syncResolvedNodeRelease(ctx, client, release, sources)
+}
+
+func (s *Server) cachedNodeRelease(version string) (nodeRelease, error) {
+	s.nodeReleaseMu.RLock()
+	defer s.nodeReleaseMu.RUnlock()
+	return s.readNodeRelease(version)
 }
 
 func getNodeUpstream(ctx context.Context, client *http.Client, rawURL string) (*http.Response, error) {
@@ -113,11 +218,53 @@ func getNodeUpstream(ctx context.Context, client *http.Client, rawURL string) (*
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	token := strings.TrimSpace(os.Getenv("AI_BUILDER_GITHUB_TOKEN"))
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	}
+	setNodeUpstreamHeaders(req, token)
+	upstream := *client
+	upstream.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if client.CheckRedirect != nil {
+			if err := client.CheckRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		setNodeUpstreamHeaders(req, token)
+		return nil
+	}
+	resp, err := upstream.Do(req)
 	if err != nil {
 		return nil, problem(502, "NODE_RELEASE_SOURCE", "Could not connect to the Node release source.")
 	}
 	return resp, nil
+}
+
+func setNodeUpstreamHeaders(req *http.Request, token string) {
+	host := strings.ToLower(req.URL.Hostname())
+	req.Header.Set("User-Agent", "ai-builder-controller")
+	req.Header.Del("Accept")
+	if host == "api.github.com" {
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
+	// net/http can forward Authorization to subdomains on redirects.
+	req.Header.Del("Authorization")
+	if token != "" && (host == "api.github.com" || host == "github.com") {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+}
+
+func nodeReleaseMetadataError(resp *http.Response) error {
+	switch {
+	case resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0":
+		return problem(502, "NODE_RELEASE_SOURCE", "GitHub API rate limit exceeded (HTTP 403); configure GITHUB_TOKEN or use a mirror URL.")
+	case resp.StatusCode == http.StatusNotFound:
+		return problem(502, "NODE_RELEASE_SOURCE", "Release or repository not found at release source (HTTP 404).")
+	default:
+		return problem(502, "NODE_RELEASE_SOURCE", fmt.Sprintf("Release source returned HTTP %d.", resp.StatusCode))
+	}
 }
 
 func resolveNodeRelease(ctx context.Context, client *http.Client, source *url.URL, version, channel, target string) (nodeRelease, []map[string]string, error) {
@@ -126,15 +273,20 @@ func resolveNodeRelease(ctx context.Context, client *http.Client, source *url.UR
 		upstream.Version = target
 	}
 	base := source
+	githubAPI := strings.EqualFold(source.Hostname(), "api.github.com")
 	// A trailing slash identifies a directory. Other URLs may serve either JSON or a directory index.
-	if !strings.HasSuffix(source.Path, "/") {
+	if githubAPI || !strings.HasSuffix(source.Path, "/") {
 		metadataURL := source
-		if version != "" && source.Hostname() == "api.github.com" && strings.HasSuffix(source.Path, "/releases") {
+		if version != "" && githubAPI && strings.HasSuffix(strings.TrimSuffix(source.Path, "/"), "/releases") {
 			metadataURL = source.JoinPath("tags", version)
 		}
 		resp, err := getNodeUpstream(ctx, client, metadataURL.String())
 		if err != nil {
 			return nodeRelease{}, nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return nodeRelease{}, nil, nodeReleaseMetadataError(resp)
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 		resp.Body.Close()
@@ -142,7 +294,7 @@ func resolveNodeRelease(ctx context.Context, client *http.Client, source *url.UR
 			return nodeRelease{}, nil, problem(502, "NODE_RELEASE_SOURCE", "Could not read release metadata within 4 MiB.")
 		}
 		raw = []byte(strings.TrimSpace(string(raw)))
-		if resp.StatusCode == http.StatusOK && len(raw) > 0 && (raw[0] == '[' || raw[0] == '{') {
+		if len(raw) > 0 && (raw[0] == '[' || raw[0] == '{') {
 			base = resp.Request.URL
 			upstream, err = selectNodeRelease(raw, version, channel)
 			if err != nil {
@@ -151,7 +303,7 @@ func resolveNodeRelease(ctx context.Context, client *http.Client, source *url.UR
 			if upstream.BaseURL == "" && len(upstream.Assets) == 0 {
 				base = base.ResolveReference(&url.URL{Path: "."})
 			}
-		} else if strings.HasSuffix(source.Path, ".json") || source.Hostname() == "api.github.com" || resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden {
+		} else if strings.HasSuffix(source.Path, ".json") || githubAPI {
 			return nodeRelease{}, nil, problem(502, "NODE_RELEASE_SOURCE", "Release source did not return release JSON.")
 		}
 	}
