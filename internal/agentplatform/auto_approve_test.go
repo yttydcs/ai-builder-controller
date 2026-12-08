@@ -293,3 +293,97 @@ func TestAutoApproveResetSurvivesRestartAndResume(t *testing.T) {
 		})
 	}
 }
+
+func TestResidentAgentAutoApproveInheritanceRolloverAndInbox(t *testing.T) {
+	f := setup(t)
+	owner := newAccount(f, "resident-auto@example.test", "bootstrap", "")
+	machine, node, report := f.machine("linux", 4)
+	enableM1(f, machine, node, report)
+
+	// 1. Project with defaultAutoApprove=true -> resident session inherits autoApprove=true
+	status, projRes := owner.request("POST", "/api/v1/projects", map[string]any{
+		"name": "Resident Auto", "defaultAutoApprove": true,
+		"initialLocations": []any{map[string]any{"machineId": machine, "cwd": "/work/auto"}},
+	})
+	expect(t, status, 201, projRes)
+	projectID := projRes["id"].(string)
+
+	status, created := owner.request("POST", "/api/v1/resident-agents", map[string]any{
+		"scope": "project", "projectId": projectID, "name": "Detective", "roleKind": "specialist",
+		"machineId": machine, "cwd": "/work/auto", "openSession": true,
+	})
+	expect(t, status, 201, created)
+	agentID := created["agent"].(map[string]any)["id"].(string)
+	sess1ID := created["session"].(map[string]any)["id"].(string)
+	rec1 := f.server.store.state.Sessions[sess1ID]
+	if !rec1.Session.AutoApprove || !rec1.EverAutoApproved {
+		t.Fatalf("expected project resident session to inherit defaultAutoApprove=true, got autoApprove=%v ever=%v", rec1.Session.AutoApprove, rec1.EverAutoApproved)
+	}
+
+	// 2. Connector/automated inbox event on a defaultAutoApprove=true project preserves autoApprove=true
+	rec1.Session.Status = "idle"
+	rec1.Inbox = []InboxEnvelope{{
+		ID: "env-auto-conn", Kind: "connector", Source: "event:evsrc_1", Text: "check env",
+		AutomationScopes: automationScopePointer([]string{"scripts", "tables"}),
+	}}
+	pumped, err := f.server.pumpSessionInbox(&f.server.store.state, rec1)
+	if err != nil || !pumped {
+		t.Fatalf("pumpSessionInbox failed: pumped=%v err=%v", pumped, err)
+	}
+	if !rec1.Session.AutoApprove {
+		t.Fatal("automated inbox event on defaultAutoApprove=true project unexpectedly cleared autoApprove")
+	}
+
+	// 3. Rollover preserves explicit autoApprove=false after user toggles it off
+	status, toggled := owner.request("POST", "/api/v1/sessions/"+sess1ID+"/auto-approve", map[string]any{"autoApprove": false})
+	expect(t, status, 200, toggled)
+	status, rolledOff := owner.request("POST", "/api/v1/resident-agents/"+agentID+"/rollover", map[string]any{"expectedEpoch": 1})
+	expect(t, status, 200, rolledOff)
+	sess2ID := rolledOff["session"].(map[string]any)["id"].(string)
+	if f.server.store.state.Sessions[sess2ID].Session.AutoApprove {
+		t.Fatal("rollover did not preserve explicit autoApprove=false")
+	}
+
+	// 4. Rollover of a legacy session (AutoApprove=false, EverAutoApproved=false) upgrades to project defaultAutoApprove=true
+	rec2 := f.server.store.state.Sessions[sess2ID]
+	rec2.Session.AutoApprove, rec2.EverAutoApproved = false, false
+	status, rolledLegacy := owner.request("POST", "/api/v1/resident-agents/"+agentID+"/rollover", map[string]any{"expectedEpoch": 2})
+	expect(t, status, 200, rolledLegacy)
+	sess3ID := rolledLegacy["session"].(map[string]any)["id"].(string)
+	if !f.server.store.state.Sessions[sess3ID].Session.AutoApprove {
+		t.Fatal("rollover of legacy session did not inherit project defaultAutoApprove=true")
+	}
+
+	// 5. Project with defaultAutoApprove=false -> automated inbox event STILL forces autoApprove=false
+	status, projOffRes := owner.request("POST", "/api/v1/projects", map[string]any{
+		"name": "Resident Strict", "defaultAutoApprove": false,
+		"initialLocations": []any{map[string]any{"machineId": machine, "cwd": "/work/strict"}},
+	})
+	expect(t, status, 201, projOffRes)
+	strictProjID := projOffRes["id"].(string)
+	status, strictCreated := owner.request("POST", "/api/v1/resident-agents", map[string]any{
+		"scope": "project", "projectId": strictProjID, "name": "Strict Agent", "roleKind": "specialist",
+		"machineId": machine, "cwd": "/work/strict", "openSession": true,
+	})
+	expect(t, status, 201, strictCreated)
+	strictSessID := strictCreated["session"].(map[string]any)["id"].(string)
+	strictRec := f.server.store.state.Sessions[strictSessID]
+	if strictRec.Session.AutoApprove {
+		t.Fatal("strict project resident session should default to autoApprove=false")
+	}
+	status, _ = owner.request("POST", "/api/v1/sessions/"+strictSessID+"/auto-approve", map[string]any{"autoApprove": true})
+	expect(t, status, 200, nil)
+	strictRec = f.server.store.state.Sessions[strictSessID]
+	strictRec.Session.Status = "idle"
+	strictRec.Inbox = []InboxEnvelope{{
+		ID: "env-strict-conn", Kind: "connector", Source: "event:evsrc_2", Text: "webhook",
+		AutomationScopes: automationScopePointer([]string{"scripts"}),
+	}}
+	pumped, err = f.server.pumpSessionInbox(&f.server.store.state, strictRec)
+	if err != nil || !pumped {
+		t.Fatalf("strict pumpSessionInbox failed: pumped=%v err=%v", pumped, err)
+	}
+	if strictRec.Session.AutoApprove {
+		t.Fatal("automated inbox event on defaultAutoApprove=false project must force autoApprove=false")
+	}
+}

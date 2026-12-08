@@ -220,7 +220,7 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		if channel.Provider != "feishu" || !channelReady(channel, cfg, true) || cfg.AppID != d.ingressAppID {
 			return "", false, messageForbidden()
 		}
-		if d.TargetKind == "session" && d.ingressWSVerified && feishuStreamConfigured(channel, cfg) {
+		if (d.TargetKind == "session" || d.TargetKind == "resident_agent") && d.ingressWSVerified && feishuStreamConfigured(channel, cfg) {
 			boundUser, boundVia, err = lookupMessageBinding(ctx, db, channel.Provider, cfg.AppID, e.Sender)
 			if err != nil {
 				return "", false, err

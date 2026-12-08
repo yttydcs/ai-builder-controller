@@ -402,10 +402,11 @@ func (s *Server) ensureResidentAgent(st *state, r *http.Request, raw []byte) (in
 type residentOpenKey struct{}
 
 type residentOpenSeed struct {
-	agent  *ResidentAgentRecord
-	root   string
-	hop    int
-	scopes *[]string
+	agent       *ResidentAgentRecord
+	root        string
+	hop         int
+	scopes      *[]string
+	autoApprove *bool
 }
 
 func (s *Server) ensureResidentSession(st *state, a *ResidentAgentRecord) (*sessionRecord, error) {
@@ -480,9 +481,18 @@ func (s *Server) openResidentSessionWithSeed(st *state, a *ResidentAgentRecord, 
 	if err := s.executionScope(st, a.OwnerID, machine, a.ProjectID, cwd, true); err != nil {
 		return nil, err
 	}
+	autoApprove := false
+	if a.Scope == "project" {
+		if p := st.Projects[a.ProjectID]; p != nil {
+			autoApprove = p.Project.DefaultAutoApprove
+		}
+	}
+	if seed != nil && seed.autoApprove != nil {
+		autoApprove = *seed.autoApprove
+	}
 	input, err := json.Marshal(map[string]any{"machineId": machine, "projectId": a.ProjectID, "cwd": cwd,
 		"harnessId": harness, "modelId": a.ModelID, "title": a.Name, "configOptions": a.ConfigOptions,
-		"worktree": a.DefaultWorktree, "autoApprove": false})
+		"worktree": a.DefaultWorktree, "autoApprove": autoApprove})
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +563,12 @@ func (s *Server) rolloverResidentAgent(st *state, r *http.Request, raw []byte) (
 			return 0, nil, err
 		}
 	}
-	rec, err := s.openResidentSession(st, a)
+	seed := &residentOpenSeed{agent: a}
+	if old != nil && (old.Session.AutoApprove || old.EverAutoApproved) {
+		aa := old.Session.AutoApprove
+		seed.autoApprove = &aa
+	}
+	rec, err := s.openResidentSessionWithSeed(st, a, seed)
 	if err != nil {
 		return 0, nil, err
 	}

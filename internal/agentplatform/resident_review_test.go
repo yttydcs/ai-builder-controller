@@ -895,3 +895,62 @@ func TestNASResidentReviewLazyOpenSeedsDefaultAutomationScopes(t *testing.T) {
 		t.Fatalf("expected viewer thread reply downgraded to connector envelope, got %+v", reopenedInbox)
 	}
 }
+
+func TestNASResidentFeishuDirectMentionRecognizesBoundEditor(t *testing.T) {
+	f, owner, project, machine, _ := nasMessages(t, false)
+	scriptRequest(t, owner, "PATCH", "/api/v1/projects/"+project, map[string]any{"defaultAutoApprove": true}, 200)
+	created := scriptRequest(t, owner, "POST", "/api/v1/resident-agents", map[string]any{
+		"scope": "project", "projectId": project, "name": "Feishu Detective", "roleKind": "specialist", "machineId": machine, "openSession": true,
+	}, 201)
+	agentID := created["agent"].(map[string]any)["id"].(string)
+	activeID := created["session"].(map[string]any)["id"].(string)
+
+	ctx := context.Background()
+	db := f.server.messages.pg
+	wire := scriptRequest(t, owner, "POST", "/api/v1/channels", map[string]any{
+		"name": "Direct Feishu fixture", "provider": "feishu", "projectId": project,
+		"inboundEnabled": true, "exclusiveInbound": true,
+		"config": map[string]any{"appId": "cli_direct_detective", "appSecret": "fixture-secret", "streamMode": true},
+	}, 201)["channel"].(map[string]any)
+	channel, err := loadMessageChannel(ctx, db, wire["id"].(string), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := f.server.channelConfiguration(channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO aib_identity_bindings(id,provider,app_id,external_id,user_id,verified_via,feishu_ws_verified,verified_at,created_at)
+ VALUES('ib_direct_owner','feishu','cli_direct_detective','ou_direct_owner',$1,'bot_code',true,$2,$2)`, owner.userID, f.now()); err != nil {
+		t.Fatal(err)
+	}
+	scriptRequest(t, owner, "POST", "/api/v1/messages/routes", map[string]any{
+		"projectId": project, "name": "Direct Feishu resident route", "deliveryClass": "conversation",
+		"sources": []map[string]any{{"sourceKind": "event_source", "sourceRef": channel.SourceID}},
+		"targets": []map[string]any{{"targetKind": "resident_agent", "targetId": agentID}},
+	}, 201)
+
+	evt, _, err := f.server.receiveChannelEvent(ctx, channel, cfg, eventEmitInput{
+		EventType: "im.message.receive_v1", DedupKey: "om_direct_owner_msg", Summary: "Check UAT health",
+		Sender: "ou_direct_owner", feishuAppID: cfg.AppID, feishuStreamAuthenticated: true,
+	}, "ou_direct_owner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fixtureDeliver(t, f) {
+		t.Fatal("missing direct resident_agent Feishu delivery")
+	}
+
+	f.server.store.mu.Lock()
+	rec := f.server.store.state.Sessions[activeID]
+	inbox := slices.Clone(rec.Inbox)
+	autoApprove := rec.Session.AutoApprove
+	f.server.store.mu.Unlock()
+
+	if !autoApprove {
+		t.Fatal("expected resident session to keep autoApprove=true")
+	}
+	if len(inbox) != 1 || inbox[0].Kind != "user" || inbox[0].SenderUserID != owner.userID || inbox[0].AutomationScopes != nil || inbox[0].EventID != evt.ID {
+		t.Fatalf("expected bound owner direct mention to resident_agent promoted to user envelope without automationScopes, got %+v", inbox)
+	}
+}

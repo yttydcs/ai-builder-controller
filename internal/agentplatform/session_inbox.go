@@ -309,7 +309,13 @@ func (s *Server) pumpSessionInboxWithEvents(st *state, record *sessionRecord, ch
 	if !reset && priorScopes != nil {
 		incomingScopes = intersectModuleScopes(incomingScopes, *priorScopes)
 	}
-	if incomingScopes != nil && !human {
+	projectAutoApprove := false
+	if record.Session.ProjectID != "" && !systemSession(st, record.Session) {
+		if p := st.Projects[record.Session.ProjectID]; p != nil {
+			projectAutoApprove = p.Project.DefaultAutoApprove
+		}
+	}
+	if incomingScopes != nil && !human && !projectAutoApprove {
 		autoApprove := false
 		input.AutoApprove = &autoApprove
 	}
