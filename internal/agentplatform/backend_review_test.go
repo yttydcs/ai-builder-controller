@@ -257,6 +257,7 @@ func TestReviewDeletedWorkersArePrunedAndArchiveProvenanceSurvives(t *testing.T)
 	expect(t, status, 200, value)
 	clusterFakeWorker(t, f, cluster, "deleted-worker")
 	id := reviewClusterSession(t, f, cluster)
+	s.store.mu.Lock()
 	st := &s.store.state
 	r := st.Sessions[id]
 	r.Session.Status = "idle"
@@ -267,10 +268,14 @@ func TestReviewDeletedWorkersArePrunedAndArchiveProvenanceSurvives(t *testing.T)
 	worker.Machine.Revoked = true
 	worker.PodDeleted = true
 	pruneDeletedClusterWorkers(st, cluster)
-	if st.Machines["deleted-worker"] != nil || r.WorkerMachineID != "" || r.LastWorkerMachineID != "deleted-worker" || r.PendingPoolSwitch != nil || len(st.AccountBindings) != 0 || len(st.AccountSync) != 0 || len(st.Commands) != 0 {
+	prunedBad := st.Machines["deleted-worker"] != nil || r.WorkerMachineID != "" || r.LastWorkerMachineID != "deleted-worker" || r.PendingPoolSwitch != nil || len(st.AccountBindings) != 0 || len(st.AccountSync) != 0 || len(st.Commands) != 0
+	s.store.mu.Unlock()
+	if prunedBad {
 		t.Fatal("deleted worker left durable references")
 	}
 	clusterFakeWorker(t, f, cluster, "replacement-worker")
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
 	if !s.bindClusterWorker(&s.store.state, s.store.state.Sessions[id]) {
 		t.Fatal("replacement not assigned")
 	}
