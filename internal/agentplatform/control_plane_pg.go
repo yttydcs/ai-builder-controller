@@ -13,6 +13,8 @@ import (
 	"maps"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -171,11 +173,19 @@ type pgStateShadow struct {
 	replays           map[string]pgReplayShadow
 }
 
+var errControlPlaneLockLost = errors.New("lost PostgreSQL control-plane advisory lock")
+
 type pgControlStore struct {
-	pool     *pgxpool.Pool
-	lockConn *pgxpool.Conn
-	lockKey  int64
-	shadow   *pgStateShadow
+	pool       *pgxpool.Pool
+	schema     string
+	lockClass  int32
+	lockObj    int32
+	lockMu     sync.Mutex
+	lockConn   *pgxpool.Conn
+	lockLost   atomic.Bool
+	lockCancel context.CancelFunc
+	lockWG     sync.WaitGroup
+	shadow     *pgStateShadow
 }
 
 func newPGStateShadow() *pgStateShadow {
@@ -236,11 +246,13 @@ func (s *pgStateShadow) clone() *pgStateShadow {
 	}
 }
 
-func pgAdvisoryLockKey(schema string) int64 {
+func pgAdvisoryLockKeys(schema string) (int32, int32) {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte("ai-builder-controller-lock-v1:"))
 	_, _ = h.Write([]byte(schema))
-	return int64(h.Sum64())
+	sum := h.Sum64()
+	// Keep both halves in [0, 2^31-1] so signed int4 and pg_locks oid values match identically.
+	return int32((sum >> 32) & 0x7fffffff), int32(sum & 0x7fffffff)
 }
 
 func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error) {
@@ -248,8 +260,11 @@ func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error
 	if err != nil {
 		return nil, fmt.Errorf("parse control-plane PostgreSQL DSN: %w", err)
 	}
+	// Reserve a dedicated 16-connection pool strictly for lightweight control-plane,
+	// memory, resource, and storage metadata traffic so heavy table queries cannot
+	// starve node heartbeats or session event appends.
 	if !strings.Contains(strings.ToLower(dsn), "pool_max_conns") {
-		poolCfg.MaxConns = 32
+		poolCfg.MaxConns = 16
 	}
 	if poolCfg.MaxConns < 4 {
 		poolCfg.MaxConns = 4
@@ -276,10 +291,10 @@ func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error
 		pool.Close()
 		return nil, fmt.Errorf("resolve PostgreSQL schema: %w", err)
 	}
-	lockKey := pgAdvisoryLockKey(schema)
+	lockClass, lockObj := pgAdvisoryLockKeys(schema)
 	locked := false
 	for attempt := 0; attempt < 4; attempt++ {
-		if err := lockConn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&locked); err != nil {
+		if err := lockConn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, $2)`, lockClass, lockObj).Scan(&locked); err != nil {
 			lockConn.Release()
 			pool.Close()
 			return nil, fmt.Errorf("acquire PostgreSQL advisory lock: %w", err)
@@ -303,25 +318,115 @@ func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error
 		return nil, fmt.Errorf("control-plane PostgreSQL schema %q is already locked by another controller instance", schema)
 	}
 	if _, err := pool.Exec(ctx, controlPlaneDDL); err != nil {
-		_, _ = lockConn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, lockKey)
+		_, _ = lockConn.Exec(ctx, `SELECT pg_advisory_unlock($1, $2)`, lockClass, lockObj)
 		lockConn.Release()
 		pool.Close()
 		return nil, fmt.Errorf("apply control-plane PostgreSQL schema: %w", err)
 	}
-	return &pgControlStore{pool: pool, lockConn: lockConn, lockKey: lockKey, shadow: newPGStateShadow()}, nil
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	store := &pgControlStore{
+		pool:       pool,
+		schema:     schema,
+		lockClass:  lockClass,
+		lockObj:    lockObj,
+		lockConn:   lockConn,
+		lockCancel: watchCancel,
+		shadow:     newPGStateShadow(),
+	}
+	store.lockWG.Add(1)
+	go store.watchAdvisoryLock(watchCtx)
+	return store, nil
+}
+
+// verifyAdvisoryLockOnce keeps the pinned lockConn warm and verifies the session
+// still holds the schema advisory lock. If the connection dropped transiently,
+// it attempts to re-acquire the lock on a fresh connection; if another instance
+// took ownership, it latches lockLost to fence further control-plane writes.
+func (p *pgControlStore) verifyAdvisoryLockOnce(ctx context.Context) bool {
+	p.lockMu.Lock()
+	defer p.lockMu.Unlock()
+
+	if p.lockLost.Load() {
+		return false
+	}
+	if p.lockConn != nil {
+		var held bool
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := p.lockConn.QueryRow(
+			checkCtx,
+			`SELECT EXISTS(
+			   SELECT 1 FROM pg_locks
+			   WHERE pid = pg_backend_pid()
+			     AND locktype = 'advisory'
+			     AND classid = $1::oid
+			     AND objid = $2::oid
+			     AND objsubid = 2
+			     AND granted
+			 )`,
+			uint32(p.lockClass), uint32(p.lockObj),
+		).Scan(&held)
+		cancel()
+		if err == nil && held {
+			return true
+		}
+		slog.Warn("PostgreSQL advisory lock check failed; attempting re-acquire", "schema", p.schema, "held", held, "error", err)
+		p.lockConn.Release()
+		p.lockConn = nil
+	}
+
+	reacquireCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	conn, err := p.pool.Acquire(reacquireCtx)
+	if err != nil {
+		slog.Error("failed to re-acquire PostgreSQL advisory lock connection", "schema", p.schema, "error", err)
+		p.lockLost.Store(true)
+		return false
+	}
+	var locked bool
+	if err := conn.QueryRow(reacquireCtx, `SELECT pg_try_advisory_lock($1, $2)`, p.lockClass, p.lockObj).Scan(&locked); err != nil || !locked {
+		conn.Release()
+		slog.Error("lost PostgreSQL control-plane advisory lock; fencing further writes to prevent split-brain", "schema", p.schema, "locked", locked, "error", err)
+		p.lockLost.Store(true)
+		return false
+	}
+	p.lockConn = conn
+	slog.Warn("re-acquired PostgreSQL control-plane advisory lock after transient disconnect", "schema", p.schema)
+	return true
+}
+
+func (p *pgControlStore) watchAdvisoryLock(ctx context.Context) {
+	defer p.lockWG.Done()
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !p.verifyAdvisoryLockOnce(ctx) {
+				return
+			}
+		}
+	}
 }
 
 func (p *pgControlStore) close() {
 	if p == nil {
 		return
 	}
+	if p.lockCancel != nil {
+		p.lockCancel()
+		p.lockWG.Wait()
+	}
+	p.lockMu.Lock()
 	if p.lockConn != nil {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = p.lockConn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, p.lockKey)
+		_, _ = p.lockConn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, $2)`, p.lockClass, p.lockObj)
 		cancel()
 		p.lockConn.Release()
 		p.lockConn = nil
 	}
+	p.lockMu.Unlock()
 	if p.pool != nil {
 		p.pool.Close()
 	}
@@ -496,6 +601,9 @@ func (p *pgControlStore) bootstrapState(ctx context.Context, st state, migratedA
 }
 
 func (p *pgControlStore) commitDiff(ctx context.Context, next state) error {
+	if p.lockLost.Load() {
+		return errControlPlaneLockLost
+	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin control-plane transaction: %w", err)

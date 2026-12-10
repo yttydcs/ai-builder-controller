@@ -718,8 +718,36 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	if orphanMem != 0 || orphanRes != 0 {
 		t.Fatalf("expected startup PG GC to reclaim orphan blobs, got mem=%d res=%d", orphanMem, orphanRes)
 	}
-	// Verify scripts store shares the exact same unified PG pool when initialized.
-	if f3.server.scripts != nil && f3.server.scripts.pg != f3.server.store.pg.pool {
-		t.Fatal("expected scripts store to reuse the unified control-plane PG pool")
+	// Verify advisory lock watchdog confirms lock is actively held on lockConn.
+	if !f3.server.store.pg.verifyAdvisoryLockOnce(ctx) {
+		t.Fatal("expected verifyAdvisoryLockOnce to confirm advisory lock is held")
 	}
+	// Simulate silent lockConn drop while another session steals the advisory lock ->
+	// watchdog must detect loss and fence subsequent commitDiff writes with errControlPlaneLockLost.
+	f3.server.store.pg.lockMu.Lock()
+	if f3.server.store.pg.lockConn != nil {
+		_, _ = f3.server.store.pg.lockConn.Exec(ctx, `SELECT pg_advisory_unlock($1, $2)`, f3.server.store.pg.lockClass, f3.server.store.pg.lockObj)
+		f3.server.store.pg.lockConn.Release()
+		f3.server.store.pg.lockConn = nil
+	}
+	f3.server.store.pg.lockMu.Unlock()
+	stealer, err := f3.server.store.pg.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stolen bool
+	if err := stealer.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, $2)`, f3.server.store.pg.lockClass, f3.server.store.pg.lockObj).Scan(&stolen); err != nil || !stolen {
+		stealer.Release()
+		t.Fatalf("expected stealer to acquire advisory lock, stolen=%v err=%v", stolen, err)
+	}
+	if f3.server.store.pg.verifyAdvisoryLockOnce(ctx) {
+		stealer.Release()
+		t.Fatal("expected verifyAdvisoryLockOnce to fail when another session holds the advisory lock")
+	}
+	if err := f3.server.store.pg.commitDiff(ctx, f3.server.store.state); !errors.Is(err, errControlPlaneLockLost) {
+		stealer.Release()
+		t.Fatalf("expected commitDiff to be fenced with errControlPlaneLockLost, got %v", err)
+	}
+	_, _ = stealer.Exec(ctx, `SELECT pg_advisory_unlock($1, $2)`, f3.server.store.pg.lockClass, f3.server.store.pg.lockObj)
+	stealer.Release()
 }

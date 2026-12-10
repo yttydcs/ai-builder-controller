@@ -43,28 +43,26 @@ func openTableStore(cfg Config) (*tableStore, error) {
 	}
 	start, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	var pg *pgxpool.Pool
-	ownPool := false
-	if cfg.pgPool != nil {
-		pg = cfg.pgPool
-	} else {
-		poolCfg, err := pgxpool.ParseConfig(cfg.PostgresDSN)
-		if err != nil {
-			return nil, errors.New("invalid table PostgreSQL configuration")
-		}
-		if !strings.Contains(strings.ToLower(cfg.PostgresDSN), "pool_max_conns") {
-			poolCfg.MaxConns = max(poolCfg.MaxConns, 32)
-		}
-		defaultTablePostgresJIT(poolCfg)
-		if poolCfg.MaxConns < 2 {
-			return nil, errors.New("table PostgreSQL pool requires at least two connections for snapshots")
-		}
-		pg, err = pgxpool.NewWithConfig(start, poolCfg)
-		if err != nil {
-			return nil, errors.New("could not initialize table PostgreSQL pool")
-		}
-		ownPool = true
+	// Use a dedicated data-plane pool (shared by tables, scripts, and messages)
+	// capped at 48 connections by default. Paired with the 16-connection control-plane
+	// pool, peak usage stays at 64 (well under PostgreSQL's default 100) while
+	// isolating node heartbeats and session writes from heavy table queries.
+	poolCfg, err := pgxpool.ParseConfig(cfg.PostgresDSN)
+	if err != nil {
+		return nil, errors.New("invalid table PostgreSQL configuration")
 	}
+	if !strings.Contains(strings.ToLower(cfg.PostgresDSN), "pool_max_conns") {
+		poolCfg.MaxConns = max(poolCfg.MaxConns, 48)
+	}
+	defaultTablePostgresJIT(poolCfg)
+	if poolCfg.MaxConns < 2 {
+		return nil, errors.New("table PostgreSQL pool requires at least two connections for snapshots")
+	}
+	pg, err := pgxpool.NewWithConfig(start, poolCfg)
+	if err != nil {
+		return nil, errors.New("could not initialize table PostgreSQL pool")
+	}
+	ownPool := true
 	outboxParallel := 2
 	if rawParallel := strings.TrimSpace(os.Getenv("AI_BUILDER_TABLE_OUTBOX_CONCURRENCY")); rawParallel != "" {
 		if parsed, parseErr := strconv.Atoi(rawParallel); parseErr == nil {
