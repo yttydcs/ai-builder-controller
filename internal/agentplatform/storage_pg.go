@@ -15,7 +15,7 @@ import (
 )
 
 func (s *storageStore) loadOrMigratePG(pool *pgxpool.Pool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	var raw []byte
@@ -75,7 +75,7 @@ func (s *storageStore) loadOrMigratePG(pool *pgxpool.Pool) error {
 		   registry = EXCLUDED.registry,
 		   migrated_from_file_at = COALESCE(aib_storage_registry.migrated_from_file_at, EXCLUDED.migrated_from_file_at),
 		   updated_at = NOW()`,
-		encoded, migratedAt,
+		sanitizeJSONB(encoded), migratedAt,
 	); err != nil {
 		return fmt.Errorf("bootstrap storage registry in PostgreSQL: %w", err)
 	}
@@ -102,7 +102,7 @@ func (s *storageStore) saveRegistryPG(next storageRegistry) error {
 		 ON CONFLICT (id) DO UPDATE SET
 		   registry = EXCLUDED.registry,
 		   updated_at = NOW()`,
-		raw,
+		sanitizeJSONB(raw),
 	); err != nil {
 		return fmt.Errorf("persist storage registry to PostgreSQL: %w", err)
 	}

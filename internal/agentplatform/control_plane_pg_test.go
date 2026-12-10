@@ -19,6 +19,65 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+func TestPGTextKeyRoundTrip(t *testing.T) {
+	cases := []string{
+		"",
+		"user_123",
+		"machine_abc\x00antigravity",
+		"machine_abc\x00codex\x00extra",
+		"aib_nul_esc_v1:already-prefixed",
+		"aib_nul_esc_v1:mix\x00%00%25",
+		"plain%00%25no-nul",
+		"has\x00and%25percent%00",
+	}
+	for _, tc := range cases {
+		enc := encodePGTextKey(tc)
+		if strings.ContainsRune(enc, 0) {
+			t.Fatalf("encodePGTextKey(%q) still contains NUL: %q", tc, enc)
+		}
+		if !strings.ContainsRune(tc, 0) && !strings.HasPrefix(tc, pgTextKeyEscapePrefix) && enc != tc {
+			t.Fatalf("expected verbatim encoding for normal key %q, got %q", tc, enc)
+		}
+		dec := decodePGTextKey(enc)
+		if dec != tc {
+			t.Fatalf("round-trip mismatch for %q: encoded=%q decoded=%q", tc, enc, dec)
+		}
+	}
+}
+
+func TestSanitizeJSONB(t *testing.T) {
+	// Fast path: no \u0000 sequence at all.
+	clean := []byte(`{"text":"hello world"}`)
+	if got := sanitizeJSONB(clean); !bytes.Equal(got, clean) {
+		t.Fatalf("expected clean JSON untouched, got %s", got)
+	}
+
+	// Real NUL byte serialized by json.Marshal becomes \ufffd, while literal "\u0000" stays intact.
+	in := map[string]string{
+		"nul":          "before\x00after\x00",
+		"literal":      `keep \u0000 verbatim`,
+		"slashPlusNul": `keep \` + "\x00end",
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sanitized := sanitizeJSONB(raw)
+	var out map[string]string
+	if err := json.Unmarshal(sanitized, &out); err != nil {
+		t.Fatalf("sanitized JSON is invalid: %v (%s)", err, sanitized)
+	}
+	if out["nul"] != "before\ufffdafter\ufffd" {
+		t.Fatalf("unexpected nul replacement: %q", out["nul"])
+	}
+	if out["literal"] != `keep \u0000 verbatim` {
+		t.Fatalf("literal \\u0000 was corrupted: %q", out["literal"])
+	}
+	if out["slashPlusNul"] != `keep \`+"\ufffdend" {
+		t.Fatalf("unexpected slash+nul replacement: %q", out["slashPlusNul"])
+	}
+}
+
 func TestEnvelopeCryptoRotationAndLegacyFallback(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.json")
@@ -219,7 +278,27 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 
 	sKeep := openSess(f1, owner, "Keep Active Session")
 	sArchive := openSess(f1, owner, "Delete After Migration")
-	f1.event(machineID, nodeToken, sKeep, "evt-msg-1", "assistant_message", map[string]any{"text": "hello from file mode"})
+	f1.event(machineID, nodeToken, sKeep, "evt-msg-1", "assistant_message", map[string]any{
+		"text":    "hello from file mode\x00with nul",
+		"literal": `keep \u0000 intact`,
+	})
+	// Seed a composite NUL-delimited CatalogRecords key (matching real production state.json).
+	catKey := catalogKey(machineID, "codex")
+	f1.server.store.mu.Lock()
+	nextCat, err := cloneState(f1.server.store.state)
+	if err != nil {
+		f1.server.store.mu.Unlock()
+		t.Fatalf("clone state for catalog seed: %v", err)
+	}
+	if nextCat.CatalogRecords == nil {
+		nextCat.CatalogRecords = map[string]*catalogRecord{}
+	}
+	nextCat.CatalogRecords[catKey] = &catalogRecord{Revision: 1}
+	if err := f1.server.store.commit(nextCat, false); err != nil {
+		f1.server.store.mu.Unlock()
+		t.Fatalf("seed catalog record: %v", err)
+	}
+	f1.server.store.mu.Unlock()
 	status, body := owner.request("POST", "/api/v1/sessions/"+sArchive+"/archive", map[string]any{})
 	expect(t, status, 200, body)
 	owner.createShare(sKeep, map[string]any{
@@ -362,6 +441,15 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 	if len(eventsResp.Events) != 4 {
 		t.Fatalf("expected 4 events after PG restart, got %d", len(eventsResp.Events))
+	}
+	if got := eventsResp.Events[1].Data["text"]; got != "hello from file mode\ufffdwith nul" {
+		t.Fatalf("expected NUL-sanitized event text after PG restart, got %q", got)
+	}
+	if got := eventsResp.Events[1].Data["literal"]; got != `keep \u0000 intact` {
+		t.Fatalf("expected literal \\u0000 preserved after PG restart, got %q", got)
+	}
+	if rec := f3.server.store.state.CatalogRecords[catKey]; rec == nil || rec.Revision != 1 {
+		t.Fatalf("expected NUL-keyed catalog record %q to survive PG migration and restart, got %+v", catKey, rec)
 	}
 	if f3.server.store.state.Sessions[sArchive] != nil {
 		t.Fatal("deleted archived session reappeared after PG restart")

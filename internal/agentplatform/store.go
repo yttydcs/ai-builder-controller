@@ -66,7 +66,7 @@ func openStoreWithConfig(cfg Config) (*store, error) {
 	if cfg.Now != nil {
 		now = cfg.Now
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	if cfg.PostgresDSN != "" {

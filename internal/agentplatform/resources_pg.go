@@ -72,7 +72,7 @@ func resourceMetaHash(version int, seeded map[string][]string) ([]byte, [32]byte
 }
 
 func (s *resourceStore) loadOrMigratePG(pool *pgxpool.Pool, loadLegacyFile func() (resourceState, []byte, bool, error)) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	var version int
@@ -177,14 +177,21 @@ func (s *resourceStore) loadOrMigratePG(pool *pgxpool.Pool, loadLegacyFile func(
 	}
 	defer tx.Rollback(ctx)
 
+	var blobBatch pgx.Batch
 	for id, rawBlob := range blobsToImport {
-		if _, err := tx.Exec(ctx,
+		blobBatch.Queue(
 			`INSERT INTO aib_res_blobs (id, ciphertext, updated_at) VALUES ($1, $2, NOW())
 			 ON CONFLICT (id) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = NOW()`,
 			id, rawBlob,
-		); err != nil {
-			return fmt.Errorf("import resource blob %s to PostgreSQL: %w", id, err)
+		)
+		if blobBatch.Len() >= 100 {
+			if err := flushPGBatch(ctx, tx, &blobBatch, "import resource blobs"); err != nil {
+				return err
+			}
 		}
+	}
+	if err := flushPGBatch(ctx, tx, &blobBatch, "import resource blobs"); err != nil {
+		return err
 	}
 
 	nextShadow := newPGResourceShadow()
@@ -216,7 +223,7 @@ func syncResourcesInTx(ctx context.Context, tx pgx.Tx, next resourceState, sh *p
 	if forceMeta || mh != sh.metaHash {
 		var seededParam any
 		if len(seededRaw) > 0 {
-			seededParam = seededRaw
+			seededParam = sanitizeJSONB(seededRaw)
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO aib_res_meta (id, version, seeded_integrations, migrated_from_file_at, updated_at)

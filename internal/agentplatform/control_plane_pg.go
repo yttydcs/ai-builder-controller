@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,108 @@ import (
 
 //go:embed control_plane_schema.sql
 var controlPlaneDDL string
+
+const (
+	pgTextKeyEscapePrefix = "aib_nul_esc_v1:"
+	pgBatchFlushLimit     = 500
+)
+
+var (
+	jsonNULEscape         = []byte(`\u0000`)
+	jsonReplacementEscape = []byte(`\ufffd`)
+)
+
+// encodePGTextKey losslessly escapes Go map keys containing NUL bytes (0x00)
+// — such as composite catalog keys `machineID + "\x00" + harness` — so
+// PostgreSQL UTF-8 TEXT columns accept them while normal keys stay verbatim.
+func encodePGTextKey(key string) string {
+	if !strings.ContainsRune(key, 0) && !strings.HasPrefix(key, pgTextKeyEscapePrefix) {
+		return key
+	}
+	var b strings.Builder
+	b.Grow(len(pgTextKeyEscapePrefix) + len(key) + 4)
+	b.WriteString(pgTextKeyEscapePrefix)
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '%':
+			b.WriteString("%25")
+		case 0:
+			b.WriteString("%00")
+		default:
+			b.WriteByte(key[i])
+		}
+	}
+	return b.String()
+}
+
+func decodePGTextKey(encoded string) string {
+	if !strings.HasPrefix(encoded, pgTextKeyEscapePrefix) {
+		return encoded
+	}
+	rest := encoded[len(pgTextKeyEscapePrefix):]
+	var b strings.Builder
+	b.Grow(len(rest))
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '%' && i+2 < len(rest) {
+			if rest[i+1] == '0' && rest[i+2] == '0' {
+				b.WriteByte(0)
+				i += 2
+				continue
+			}
+			if rest[i+1] == '2' && rest[i+2] == '5' {
+				b.WriteByte('%')
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(rest[i])
+	}
+	return b.String()
+}
+
+// sanitizeJSONB replaces actual JSON \u0000 escapes with \ufffd so PostgreSQL
+// JSONB columns never reject payloads containing NUL bytes, while preserving
+// literal "\\u0000" text untouched.
+func sanitizeJSONB(raw []byte) []byte {
+	if !bytes.Contains(raw, jsonNULEscape) {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); {
+		if i+6 <= len(raw) && bytes.Equal(raw[i:i+6], jsonNULEscape) {
+			backslashes := 0
+			for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
+				backslashes++
+			}
+			if backslashes%2 == 0 {
+				out = append(out, jsonReplacementEscape...)
+				i += 6
+				continue
+			}
+		}
+		out = append(out, raw[i])
+		i++
+	}
+	return out
+}
+
+func flushPGBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, label string) error {
+	if batch.Len() == 0 {
+		return nil
+	}
+	br := tx.SendBatch(ctx, batch)
+	for i := 0; i < batch.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return fmt.Errorf("%s batch: %w", label, err)
+		}
+	}
+	if err := br.Close(); err != nil {
+		return fmt.Errorf("close %s batch: %w", label, err)
+	}
+	*batch = pgx.Batch{}
+	return nil
+}
 
 type pgSessionEventState struct {
 	count   int
@@ -353,10 +456,10 @@ func (p *pgControlStore) syncAllInTx(ctx context.Context, tx pgx.Tx, next state,
 	if forceMeta || metaHash != sh.metaHash {
 		var sysParam, remParam any
 		if len(sysRaw) > 0 {
-			sysParam = sysRaw
+			sysParam = sanitizeJSONB(sysRaw)
 		}
 		if len(remRaw) > 0 {
-			remParam = remRaw
+			remParam = sanitizeJSONB(remRaw)
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO aib_cp_meta (id, version, bootstrap_user_id, catalog_seq, system_settings, remote_state, migrated_from_file_at, updated_at)
@@ -443,13 +546,20 @@ func (p *pgControlStore) syncAllInTx(ctx context.Context, tx pgx.Tx, next state,
 }
 
 func syncEntityMap[T any](ctx context.Context, tx pgx.Tx, table, keyCol string, current map[string]T, shadow map[string][32]byte) error {
+	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE %s = $1", table, keyCol)
+	upsertSQL := fmt.Sprintf("INSERT INTO %s (%s, record, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (%s) DO UPDATE SET record = EXCLUDED.record, updated_at = NOW()", table, keyCol, keyCol)
+	var batch pgx.Batch
+
 	// Delete removed keys.
 	for id := range shadow {
 		if _, ok := current[id]; !ok {
-			if _, err := tx.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s = $1", table, keyCol), id); err != nil {
-				return fmt.Errorf("delete from %s (%s): %w", table, id, err)
-			}
+			batch.Queue(deleteSQL, encodePGTextKey(id))
 			delete(shadow, id)
+			if batch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	// Upsert added or modified keys.
@@ -460,10 +570,13 @@ func syncEntityMap[T any](ctx context.Context, tx pgx.Tx, table, keyCol string, 
 		}
 		if bytes.Equal(raw, []byte("null")) {
 			if _, ok := shadow[id]; ok {
-				if _, err := tx.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s = $1", table, keyCol), id); err != nil {
-					return fmt.Errorf("delete null from %s (%s): %w", table, id, err)
-				}
+				batch.Queue(deleteSQL, encodePGTextKey(id))
 				delete(shadow, id)
+				if batch.Len() >= pgBatchFlushLimit {
+					if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
+						return err
+					}
+				}
 			}
 			continue
 		}
@@ -471,30 +584,36 @@ func syncEntityMap[T any](ctx context.Context, tx pgx.Tx, table, keyCol string, 
 		if prev, ok := shadow[id]; ok && prev == h {
 			continue
 		}
-		if _, err := tx.Exec(ctx,
-			fmt.Sprintf("INSERT INTO %s (%s, record, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (%s) DO UPDATE SET record = EXCLUDED.record, updated_at = NOW()", table, keyCol, keyCol),
-			id, raw,
-		); err != nil {
-			return fmt.Errorf("upsert %s (%s): %w", table, id, err)
-		}
+		batch.Queue(upsertSQL, encodePGTextKey(id), sanitizeJSONB(raw))
 		shadow[id] = h
+		if batch.Len() >= pgBatchFlushLimit {
+			if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return flushPGBatch(ctx, tx, &batch, "sync "+table)
 }
 
 func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessionRecord, sh *pgStateShadow) error {
+	var metaBatch pgx.Batch
 	for id := range sh.sessionMeta {
 		if rec, ok := current[id]; !ok || rec == nil {
 			// ON DELETE CASCADE automatically removes all rows in aib_cp_session_events.
-			if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_sessions WHERE id = $1`, id); err != nil {
-				return fmt.Errorf("delete session %s: %w", id, err)
-			}
+			metaBatch.Queue(`DELETE FROM aib_cp_sessions WHERE id = $1`, id)
 			delete(sh.sessionMeta, id)
 			delete(sh.sessionEvents, id)
+			if metaBatch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &metaBatch, "delete sessions"); err != nil {
+					return err
+				}
+			}
 		}
 	}
+	if err := flushPGBatch(ctx, tx, &metaBatch, "delete sessions"); err != nil {
+		return err
+	}
 
-	var eventBatch pgx.Batch
 	for id, rec := range current {
 		if rec == nil {
 			continue
@@ -504,7 +623,7 @@ func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessio
 			return fmt.Errorf("marshal session %s meta: %w", id, err)
 		}
 		if prev, ok := sh.sessionMeta[id]; !ok || prev != metaHash {
-			if _, err := tx.Exec(ctx,
+			metaBatch.Queue(
 				`INSERT INTO aib_cp_sessions (id, owner_id, project_id, machine_id, archived_at, status, meta, updated_at)
 				 VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
 				 ON CONFLICT (id) DO UPDATE SET
@@ -515,13 +634,25 @@ func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessio
 				   status = EXCLUDED.status,
 				   meta = EXCLUDED.meta,
 				   updated_at = NOW()`,
-				id, rec.Session.OwnerID, rec.Session.ProjectID, rec.Session.MachineID, rec.Session.ArchivedAt, rec.Session.Status, metaRaw,
-			); err != nil {
-				return fmt.Errorf("upsert session %s: %w", id, err)
-			}
+				id, rec.Session.OwnerID, rec.Session.ProjectID, rec.Session.MachineID, rec.Session.ArchivedAt, rec.Session.Status, sanitizeJSONB(metaRaw),
+			)
 			sh.sessionMeta[id] = metaHash
+			if metaBatch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &metaBatch, "upsert sessions"); err != nil {
+					return err
+				}
+			}
 		}
+	}
+	if err := flushPGBatch(ctx, tx, &metaBatch, "upsert sessions"); err != nil {
+		return err
+	}
 
+	var eventBatch pgx.Batch
+	for id, rec := range current {
+		if rec == nil {
+			continue
+		}
 		prevEv := sh.sessionEvents[id]
 		evCount := len(rec.Events)
 		var lastSeq int64
@@ -538,9 +669,7 @@ func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessio
 			startIdx = prevEv.count
 		} else {
 			// Rare rewrite/truncation fallback: replace events for this session.
-			if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_events WHERE session_id = $1`, id); err != nil {
-				return fmt.Errorf("reset session events %s: %w", id, err)
-			}
+			eventBatch.Queue(`DELETE FROM aib_cp_session_events WHERE session_id = $1`, id)
 		}
 
 		for i := startIdx; i < evCount; i++ {
@@ -560,25 +689,18 @@ func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessio
 				   event_id = EXCLUDED.event_id,
 				   payload_hash = EXCLUDED.payload_hash,
 				   event_json = EXCLUDED.event_json`,
-				id, ev.Sequence, ev.EventID, hash, evRaw,
+				id, ev.Sequence, ev.EventID, hash, sanitizeJSONB(evRaw),
 			)
+			if eventBatch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &eventBatch, "insert session events"); err != nil {
+					return err
+				}
+			}
 		}
 		sh.sessionEvents[id] = pgSessionEventState{count: evCount, lastSeq: lastSeq}
 	}
 
-	if eventBatch.Len() > 0 {
-		br := tx.SendBatch(ctx, &eventBatch)
-		for i := 0; i < eventBatch.Len(); i++ {
-			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
-				return fmt.Errorf("insert session events batch: %w", err)
-			}
-		}
-		if err := br.Close(); err != nil {
-			return fmt.Errorf("close session events batch: %w", err)
-		}
-	}
-	return nil
+	return flushPGBatch(ctx, tx, &eventBatch, "insert session events")
 }
 
 func syncResidentMessageChangesInTx(ctx context.Context, tx pgx.Tx, current []residentMessageChange, sh *pgStateShadow) error {
@@ -607,23 +729,28 @@ func syncResidentMessageChangesInTx(ctx context.Context, tx pgx.Tx, current []re
 			startIdx = len(sh.residentChanges)
 		}
 	}
+	var batch pgx.Batch
 	if startIdx == 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_resident_message_changes`); err != nil {
-			return fmt.Errorf("reset resident message changes: %w", err)
-		}
+		batch.Queue(`DELETE FROM aib_cp_resident_message_changes`)
 	}
 	for i := startIdx; i < len(current); i++ {
 		raw, err := json.Marshal(current[i])
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx,
+		batch.Queue(
 			`INSERT INTO aib_cp_resident_message_changes (ord, record) VALUES ($1, $2)
 			 ON CONFLICT (ord) DO UPDATE SET record = EXCLUDED.record`,
-			int64(i), raw,
-		); err != nil {
-			return fmt.Errorf("upsert resident message change %d: %w", i, err)
+			int64(i), sanitizeJSONB(raw),
+		)
+		if batch.Len() >= pgBatchFlushLimit {
+			if err := flushPGBatch(ctx, tx, &batch, "sync resident message changes"); err != nil {
+				return err
+			}
 		}
+	}
+	if err := flushPGBatch(ctx, tx, &batch, "sync resident message changes"); err != nil {
+		return err
 	}
 	sh.residentChanges = append([]residentMessageChange(nil), current...)
 	return nil
@@ -637,12 +764,16 @@ func syncCommandsInTx(ctx context.Context, tx pgx.Tx, current []*commandRecord, 
 		}
 		present[cmd.Command.ID] = struct{}{}
 	}
+	var batch pgx.Batch
 	for id := range sh.commands {
 		if _, ok := present[id]; !ok {
-			if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_commands WHERE id = $1`, id); err != nil {
-				return fmt.Errorf("delete command %s: %w", id, err)
-			}
+			batch.Queue(`DELETE FROM aib_cp_commands WHERE id = $1`, id)
 			delete(sh.commands, id)
+			if batch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &batch, "sync commands"); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	for _, cmd := range current {
@@ -663,7 +794,7 @@ func syncCommandsInTx(ctx context.Context, tx pgx.Tx, current []*commandRecord, 
 			sh.nextCommandOrd++
 			ord = sh.nextCommandOrd
 		}
-		if _, err := tx.Exec(ctx,
+		batch.Queue(
 			`INSERT INTO aib_cp_commands (id, ord, machine_id, session_id, retired, record, updated_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, NOW())
 			 ON CONFLICT (id) DO UPDATE SET
@@ -673,22 +804,29 @@ func syncCommandsInTx(ctx context.Context, tx pgx.Tx, current []*commandRecord, 
 			   retired = EXCLUDED.retired,
 			   record = EXCLUDED.record,
 			   updated_at = NOW()`,
-			cmd.Command.ID, ord, cmd.Command.MachineID, cmd.Command.SessionID, cmd.Retired, raw,
-		); err != nil {
-			return fmt.Errorf("upsert command %s: %w", cmd.Command.ID, err)
-		}
+			cmd.Command.ID, ord, cmd.Command.MachineID, cmd.Command.SessionID, cmd.Retired, sanitizeJSONB(raw),
+		)
 		sh.commands[cmd.Command.ID] = pgCommandShadow{ord: ord, hash: h}
+		if batch.Len() >= pgBatchFlushLimit {
+			if err := flushPGBatch(ctx, tx, &batch, "sync commands"); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return flushPGBatch(ctx, tx, &batch, "sync commands")
 }
 
 func syncReplaysInTx(ctx context.Context, tx pgx.Tx, current map[string]replay, sh *pgStateShadow) error {
+	var batch pgx.Batch
 	for key := range sh.replays {
 		if _, ok := current[key]; !ok {
-			if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_replays WHERE replay_key = $1`, key); err != nil {
-				return fmt.Errorf("delete replay %s: %w", key, err)
-			}
+			batch.Queue(`DELETE FROM aib_cp_replays WHERE replay_key = $1`, encodePGTextKey(key))
 			delete(sh.replays, key)
+			if batch.Len() >= pgBatchFlushLimit {
+				if err := flushPGBatch(ctx, tx, &batch, "sync replays"); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	for key, rep := range current {
@@ -696,7 +834,7 @@ func syncReplaysInTx(ctx context.Context, tx pgx.Tx, current map[string]replay, 
 		if prev, ok := sh.replays[key]; ok && prev == sig {
 			continue
 		}
-		if _, err := tx.Exec(ctx,
+		batch.Queue(
 			`INSERT INTO aib_cp_replays (replay_key, owner_id, request_hash, status, response, created_at)
 			 VALUES ($1, $2, $3, $4, $5, NOW())
 			 ON CONFLICT (replay_key) DO UPDATE SET
@@ -704,13 +842,16 @@ func syncReplaysInTx(ctx context.Context, tx pgx.Tx, current map[string]replay, 
 			   request_hash = EXCLUDED.request_hash,
 			   status = EXCLUDED.status,
 			   response = EXCLUDED.response`,
-			key, rep.OwnerID, rep.RequestHash, rep.Status, rep.Response,
-		); err != nil {
-			return fmt.Errorf("upsert replay %s: %w", key, err)
-		}
+			encodePGTextKey(key), rep.OwnerID, rep.RequestHash, rep.Status, rep.Response,
+		)
 		sh.replays[key] = sig
+		if batch.Len() >= pgBatchFlushLimit {
+			if err := flushPGBatch(ctx, tx, &batch, "sync replays"); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return flushPGBatch(ctx, tx, &batch, "sync replays")
 }
 
 func loadEntityMap[T any](ctx context.Context, pool *pgxpool.Pool, table, keyCol string, dest map[string]T, shadow map[string][32]byte) error {
@@ -720,11 +861,12 @@ func loadEntityMap[T any](ctx context.Context, pool *pgxpool.Pool, table, keyCol
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
+		var rawID string
 		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
+		if err := rows.Scan(&rawID, &raw); err != nil {
 			return fmt.Errorf("scan %s: %w", table, err)
 		}
+		id := decodePGTextKey(rawID)
 		var val T
 		if err := json.Unmarshal(raw, &val); err != nil {
 			return fmt.Errorf("decode %s (%s): %w", table, id, err)
@@ -975,12 +1117,13 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 		return state{}, nil, fmt.Errorf("query aib_cp_replays: %w", err)
 	}
 	for rRows.Next() {
-		var key string
+		var rawKey string
 		var rep replay
-		if err := rRows.Scan(&key, &rep.OwnerID, &rep.RequestHash, &rep.Status, &rep.Response); err != nil {
+		if err := rRows.Scan(&rawKey, &rep.OwnerID, &rep.RequestHash, &rep.Status, &rep.Response); err != nil {
 			rRows.Close()
 			return state{}, nil, err
 		}
+		key := decodePGTextKey(rawKey)
 		st.Replays[key] = rep
 		sh.replays[key] = replayShadowOf(rep)
 	}
