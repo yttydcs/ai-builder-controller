@@ -311,6 +311,14 @@ func (s *Server) authorizeUserRequest(st *state, r *http.Request, raw []byte, pa
 		session := record.Session
 		owner := session.OwnerID == p.UserID
 		switch pattern {
+		case "DELETE /api/v1/sessions/{id}":
+			if systemSession(st, session) && !isSiteAdmin(st, p.UserID) {
+				return missing()
+			}
+			if !owner {
+				return problem(403, "SESSION_OWNER_REQUIRED", "Only the session owner can permanently delete this session.")
+			}
+			return nil
 		case "GET /api/v1/sessions/{id}/shares", "POST /api/v1/sessions/{id}/shares", "POST /api/v1/sessions/{id}/shares/{shareId}/revoke":
 			if !owner {
 				return missing()

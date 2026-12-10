@@ -396,6 +396,8 @@ func (s *Server) routes() {
 	s.route("POST /api/v1/sessions/{id}/close", "admin", true, s.closeSession)
 	s.route("POST /api/v1/sessions/{id}/archive", "admin", true, s.archiveSession)
 	s.route("POST /api/v1/sessions/{id}/unarchive", "admin", true, s.unarchiveSession)
+	s.route("DELETE /api/v1/sessions/{id}", "admin", true, s.deleteSession)
+	s.route("POST /api/v1/sessions/archived/purge", "admin", true, s.purgeArchivedSessions)
 	s.route("GET /api/v1/sessions/{id}/events", "admin", false, s.events)
 	s.route("POST /api/v1/machines/{id}/sessions/{sessionId}/events", "node", true, s.appendEvents)
 	s.route(catalogObservationRoute, "node", true, s.receiveCatalogObservation)
@@ -630,6 +632,9 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 				s.machineRecovered(previousMachine, s.store.state.Machines[previousMachine.ID].Machine)
 			}
 			s.storage.broker.prune(&s.store.state)
+			if pattern == "DELETE /api/v1/sessions/{id}" || pattern == "POST /api/v1/sessions/archived/purge" {
+				s.pruneSessionPresence(&s.store.state)
+			}
 			s.notifyRuntimeChanged()
 			s.notifyDevicePermissions()
 			if pattern == "POST /api/v1/machines/{id}/commands/{commandId}/result" {
@@ -832,7 +837,7 @@ func changesAuthorization(pattern string) bool {
 // revocation, command acknowledgements and terminal status can still be stored.
 func usesControlReserve(pattern string, raw []byte) bool {
 	switch pattern {
-	case "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/sessions/{id}/interrupt", "POST /api/v1/sessions/{id}/close", "POST /api/v1/sessions/{id}/archive", "POST /api/v1/sessions/{id}/unarchive", "POST /api/v1/sessions/{id}/permissions", "POST /api/v1/sessions/{id}/auto-approve", "POST /api/v1/machines/{id}/revoke", "POST /api/v1/machines/{id}/heartbeat", "POST /api/v1/machines/{id}/commands/{commandId}/result":
+	case "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/sessions/{id}/interrupt", "POST /api/v1/sessions/{id}/close", "POST /api/v1/sessions/{id}/archive", "POST /api/v1/sessions/{id}/unarchive", "DELETE /api/v1/sessions/{id}", "POST /api/v1/sessions/archived/purge", "POST /api/v1/sessions/{id}/permissions", "POST /api/v1/sessions/{id}/auto-approve", "POST /api/v1/machines/{id}/revoke", "POST /api/v1/machines/{id}/heartbeat", "POST /api/v1/machines/{id}/commands/{commandId}/result":
 		return true
 	case "POST /api/v1/machines/{id}/sessions/{sessionId}/events":
 		if len(raw) > 32768 {

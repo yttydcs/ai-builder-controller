@@ -965,6 +965,184 @@ func (s *Server) unarchiveSession(st *state, r *http.Request, raw []byte) (int, 
 	return 200, s.sessionReadView(record), nil
 }
 
+func sessionDeleteBlocker(st *state, id string, record *sessionRecord, deletingSet map[string]bool) string {
+	if record == nil {
+		return "Session not found."
+	}
+	if record.Session.ArchivedAt == nil {
+		return "Archive the session before permanently deleting it."
+	}
+	if sessionBusy(record.Session.Status) {
+		return "Stop the current reply before permanently deleting this session."
+	}
+	for _, agent := range st.ResidentAgents {
+		if agent != nil && agent.ActiveSessionID == id {
+			return "This session is still bound to an active resident agent."
+		}
+	}
+	for childID, child := range st.Sessions {
+		if child != nil && !deletingSet[childID] && child.Session.ParentSessionID == id {
+			return "Delete delegated child sessions before permanently deleting this session."
+		}
+	}
+	return ""
+}
+
+func (s *Server) purgeSessionsFromState(st *state, ids map[string]bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, id := range sortedKeys(ids) {
+		record := st.Sessions[id]
+		if record == nil {
+			continue
+		}
+		if err := s.denyDevicePermissions(st, record); err != nil {
+			return err
+		}
+		delete(st.Sessions, id)
+	}
+	keptCommands := make([]*commandRecord, 0, len(st.Commands))
+	for _, cmd := range st.Commands {
+		if cmd != nil && cmd.Command.SessionID != "" && ids[cmd.Command.SessionID] {
+			continue
+		}
+		keptCommands = append(keptCommands, cmd)
+	}
+	st.Commands = keptCommands
+	for shareID, share := range st.SessionShares {
+		if share != nil && ids[share.Share.SessionID] {
+			delete(st.SessionShares, shareID)
+		}
+	}
+	for _, project := range st.Projects {
+		if project != nil && project.Project.SuperAgentSessionID != "" && ids[project.Project.SuperAgentSessionID] {
+			project.Project.SuperAgentSessionID = ""
+		}
+	}
+	for _, remaining := range st.Sessions {
+		if remaining == nil || len(remaining.Watches) == 0 {
+			continue
+		}
+		keptWatches := make([]SessionWatch, 0, len(remaining.Watches))
+		for _, w := range remaining.Watches {
+			if ids[w.WatcherSessionID] {
+				continue
+			}
+			keptWatches = append(keptWatches, w)
+		}
+		remaining.Watches = keptWatches
+	}
+	return nil
+}
+
+func (s *Server) pruneSessionPresence(st *state) {
+	s.presenceMu.Lock()
+	defer s.presenceMu.Unlock()
+	for id := range s.presence {
+		if st.Sessions[id] == nil {
+			delete(s.presence, id)
+		}
+	}
+}
+
+func (s *Server) deleteSession(st *state, r *http.Request, raw []byte) (int, any, error) {
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		var input struct{}
+		if err := decodeBody(raw, &input); err != nil {
+			return 0, nil, err
+		}
+	}
+	id := r.PathValue("id")
+	record := st.Sessions[id]
+	if record == nil {
+		return 0, nil, missing()
+	}
+	deletingSet := map[string]bool{id: true}
+	if reason := sessionDeleteBlocker(st, id, record, deletingSet); reason != "" {
+		return 0, nil, conflict(reason)
+	}
+	if err := s.purgeSessionsFromState(st, deletingSet); err != nil {
+		return 0, nil, err
+	}
+	return 200, map[string]any{"deleted": true, "id": id}, nil
+}
+
+func (s *Server) purgeArchivedSessions(st *state, r *http.Request, raw []byte) (int, any, error) {
+	var input struct {
+		ProjectID string `json:"projectId,omitempty"`
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := decodeBody(raw, &input); err != nil {
+			return 0, nil, err
+		}
+	}
+	if input.ProjectID != "" && !safeID(input.ProjectID) {
+		return 0, nil, invalid("projectId must be a valid identifier.")
+	}
+	userID := actor(r).UserID
+	admin := isSiteAdmin(st, userID)
+
+	totalArchived := 0
+	candidates := map[string]bool{}
+	for id, record := range st.Sessions {
+		if record == nil || record.Session.OwnerID != userID || record.Session.ArchivedAt == nil {
+			continue
+		}
+		if input.ProjectID != "" && record.Session.ProjectID != input.ProjectID {
+			continue
+		}
+		if systemSession(st, record.Session) && !admin {
+			continue
+		}
+		totalArchived++
+		if sessionBusy(record.Session.Status) {
+			continue
+		}
+		boundToResident := false
+		for _, agent := range st.ResidentAgents {
+			if agent != nil && agent.ActiveSessionID == id {
+				boundToResident = true
+				break
+			}
+		}
+		if boundToResident {
+			continue
+		}
+		candidates[id] = true
+	}
+
+	// Iteratively exclude any parent session that still has a non-deleted child session.
+	for {
+		removed := false
+		for id := range candidates {
+			for childID, child := range st.Sessions {
+				if child != nil && !candidates[childID] && child.Session.ParentSessionID == id {
+					delete(candidates, id)
+					removed = true
+					break
+				}
+			}
+		}
+		if !removed {
+			break
+		}
+	}
+
+	if err := s.purgeSessionsFromState(st, candidates); err != nil {
+		return 0, nil, err
+	}
+	deletedIDs := sortedKeys(candidates)
+	if deletedIDs == nil {
+		deletedIDs = []string{}
+	}
+	return 200, map[string]any{
+		"deletedIds":   deletedIDs,
+		"deletedCount": len(deletedIDs),
+		"skippedCount": totalArchived - len(deletedIDs),
+	}, nil
+}
+
 func (s *Server) queue(st *state, session *sessionRecord, kind string, payload map[string]any) (Command, error) {
 	if len(st.Commands) >= 101000 || ((kind == "open" || kind == "message") && len(st.Commands) >= 100000) {
 		return Command{}, errStateLimit
