@@ -43,26 +43,33 @@ func openTableStore(cfg Config) (*tableStore, error) {
 	}
 	start, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	poolCfg, err := pgxpool.ParseConfig(cfg.PostgresDSN)
-	if err != nil {
-		return nil, errors.New("invalid table PostgreSQL configuration")
-	}
-	if !strings.Contains(strings.ToLower(cfg.PostgresDSN), "pool_max_conns") {
-		poolCfg.MaxConns = max(poolCfg.MaxConns, 80)
-	}
-	defaultTablePostgresJIT(poolCfg)
-	if poolCfg.MaxConns < 2 {
-		return nil, errors.New("table PostgreSQL pool requires at least two connections for snapshots")
+	var pg *pgxpool.Pool
+	ownPool := false
+	if cfg.pgPool != nil {
+		pg = cfg.pgPool
+	} else {
+		poolCfg, err := pgxpool.ParseConfig(cfg.PostgresDSN)
+		if err != nil {
+			return nil, errors.New("invalid table PostgreSQL configuration")
+		}
+		if !strings.Contains(strings.ToLower(cfg.PostgresDSN), "pool_max_conns") {
+			poolCfg.MaxConns = max(poolCfg.MaxConns, 32)
+		}
+		defaultTablePostgresJIT(poolCfg)
+		if poolCfg.MaxConns < 2 {
+			return nil, errors.New("table PostgreSQL pool requires at least two connections for snapshots")
+		}
+		pg, err = pgxpool.NewWithConfig(start, poolCfg)
+		if err != nil {
+			return nil, errors.New("could not initialize table PostgreSQL pool")
+		}
+		ownPool = true
 	}
 	outboxParallel := 2
 	if rawParallel := strings.TrimSpace(os.Getenv("AI_BUILDER_TABLE_OUTBOX_CONCURRENCY")); rawParallel != "" {
 		if parsed, parseErr := strconv.Atoi(rawParallel); parseErr == nil {
 			outboxParallel = max(1, min(3, parsed))
 		}
-	}
-	pg, err := pgxpool.NewWithConfig(start, poolCfg)
-	if err != nil {
-		return nil, errors.New("could not initialize table PostgreSQL pool")
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	patchCtx, stopPatches := context.WithCancel(context.Background())
@@ -73,7 +80,7 @@ func openTableStore(cfg Config) (*tableStore, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 128
 	transport.MaxIdleConnsPerHost = 128
-	d := &tableStore{pg: pg, es: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	d := &tableStore{pg: pg, ownPool: ownPool, es: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		esURL: strings.TrimRight(u.String(), "/"), esUser: cfg.ElasticsearchUser, esPassword: cfg.ElasticsearchPassword,
 		outboxBulkParallel: outboxParallel,
 		// Keep row-level receipts during a rolling upgrade with old workers.

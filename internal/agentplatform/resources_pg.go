@@ -303,6 +303,82 @@ func (s *resourceStore) readBlobPG(id string) ([]byte, error) {
 	return raw, err
 }
 
+func (s *resourceStore) readBlobsPG(ids []string) (map[string][]byte, error) {
+	result := make(map[string][]byte, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const chunkSize = 1000
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		rows, err := s.pg.Query(ctx, `SELECT id, ciphertext FROM aib_res_blobs WHERE id = ANY($1)`, ids[start:end])
+		if err != nil {
+			return nil, fmt.Errorf("batch read resource blobs from PostgreSQL: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			var raw []byte
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[id] = raw
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return result, nil
+}
+
+func (s *resourceStore) gcOrphanBlobsPG() error {
+	if s.pg == nil {
+		return nil
+	}
+	referenced := make([]string, 0, len(s.state.Records)+len(s.state.ConfigVariables))
+	seen := map[string]struct{}{}
+	addRef := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		referenced = append(referenced, id)
+	}
+	for _, rec := range s.state.Records {
+		addRef(rec.BlobID)
+	}
+	for _, set := range s.state.ConfigVariables {
+		addRef(set.SecretBlobID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var deleted int64
+	if len(referenced) == 0 {
+		tag, err := s.pg.Exec(ctx, `DELETE FROM aib_res_blobs`)
+		if err != nil {
+			return fmt.Errorf("gc orphan resource blobs in PostgreSQL: %w", err)
+		}
+		deleted = tag.RowsAffected()
+	} else {
+		tag, err := s.pg.Exec(ctx, `DELETE FROM aib_res_blobs WHERE NOT (id = ANY($1))`, referenced)
+		if err != nil {
+			return fmt.Errorf("gc orphan resource blobs in PostgreSQL: %w", err)
+		}
+		deleted = tag.RowsAffected()
+	}
+	if deleted > 0 {
+		slog.Info("reclaimed orphan resource blobs from PostgreSQL", "deleted", deleted)
+	}
+	return nil
+}
+
 func (s *resourceStore) removeBlobPG(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -176,6 +176,8 @@ func openScriptStore(cfg Config, tables *tableStore) (*scriptStore, error) {
 	d := &scriptStore{wake: make(chan struct{}, 1), active: map[string]int{}, waiting: map[string]int{}}
 	if tables != nil {
 		d.pg = tables.pg
+	} else if cfg.pgPool != nil {
+		d.pg = cfg.pgPool
 	} else {
 		pool, err := pgxpool.ParseConfig(cfg.PostgresDSN)
 		if err != nil {

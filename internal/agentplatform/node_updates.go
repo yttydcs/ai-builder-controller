@@ -7,11 +7,12 @@ import (
 )
 
 type nodeBuildReport struct {
-	NodeChannel    string `json:"nodeChannel,omitempty"`
-	NodeCommit     string `json:"nodeCommit,omitempty"`
-	BuildTime      string `json:"buildTime,omitempty"`
-	SelfUpdateMode string `json:"selfUpdateMode,omitempty"`
-	SelfUpdate     bool   `json:"selfUpdate,omitempty"`
+	NodeChannel      string `json:"nodeChannel,omitempty"`
+	NodeCommit       string `json:"nodeCommit,omitempty"`
+	BuildTime        string `json:"buildTime,omitempty"`
+	SelfUpdateMode   string `json:"selfUpdateMode,omitempty"`
+	SelfUpdate       bool   `json:"selfUpdate,omitempty"`
+	SignedSelfUpdate bool   `json:"signedSelfUpdate,omitempty"`
 }
 
 func (b nodeBuildReport) valid() bool {
@@ -23,12 +24,12 @@ func (b nodeBuildReport) valid() bool {
 
 func (b nodeBuildReport) matches(m Machine) bool {
 	return b.NodeChannel == m.NodeChannel && b.NodeCommit == m.NodeCommit && b.BuildTime == m.BuildTime &&
-		b.SelfUpdateMode == m.SelfUpdateMode && b.SelfUpdate == m.SelfUpdate
+		b.SelfUpdateMode == m.SelfUpdateMode && b.SelfUpdate == m.SelfUpdate && b.SignedSelfUpdate == m.SignedSelfUpdate
 }
 
 func (b nodeBuildReport) apply(m *Machine) {
 	m.NodeChannel, m.NodeCommit, m.BuildTime = b.NodeChannel, b.NodeCommit, b.BuildTime
-	m.SelfUpdateMode, m.SelfUpdate = b.SelfUpdateMode, b.SelfUpdate
+	m.SelfUpdateMode, m.SelfUpdate, m.SignedSelfUpdate = b.SelfUpdateMode, b.SelfUpdate, b.SignedSelfUpdate
 	if m.UpdateStatus == "" {
 		m.UpdateStatus = "idle"
 	}
@@ -97,7 +98,7 @@ func (s *Server) appendNodeUpdate(st *state, m *machineRecord, in nodeUpdateRequ
 		"version": in.Version, "os": m.Machine.OS, "arch": m.Machine.Arch, "sha256": artifact.SHA256,
 		"size": artifact.Size, "requireIdle": st.systemSettings().NodeUpdate.RequireIdle, "force": in.Force,
 	}
-	if artifact.Signature != "" {
+	if artifact.Signature != "" && m.Machine.SignedSelfUpdate {
 		payload["signature"] = artifact.Signature
 	}
 	command := Command{ID: id, MachineID: m.Machine.ID, Type: "self_update", CreatedAt: s.now().UTC(), Payload: payload}

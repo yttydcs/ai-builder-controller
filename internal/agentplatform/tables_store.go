@@ -30,6 +30,7 @@ type tableStore struct {
 	messageRowsChanged        func(context.Context, pgx.Tx, TableSummary, tableActor, []preparedTablePatch) error
 	outboxMu                  sync.Mutex
 	pg                        *pgxpool.Pool
+	ownPool                   bool
 	es                        *http.Client
 	esURL, esUser, esPassword string
 	searchFlight              tableSearchFlights
@@ -413,7 +414,9 @@ func (d *tableStore) close() {
 	d.patchWorkers.Wait()
 	d.collab.close()
 	d.es.CloseIdleConnections()
-	d.pg.Close()
+	if d.ownPool && d.pg != nil {
+		d.pg.Close()
+	}
 }
 
 func (d *tableStore) enterHeavySearch(ctx context.Context) (func(), error) {

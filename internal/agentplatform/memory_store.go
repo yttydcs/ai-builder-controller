@@ -261,6 +261,10 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 		if err := store.recoverFiles(manifestSynced); err != nil {
 			return nil, err
 		}
+	} else {
+		if err := store.gcOrphanBlobsPG(); err != nil {
+			slog.Warn("memory PG orphan blob GC failed on startup", "error", err)
+		}
 	}
 	store.reindexAll()
 	store.rebuildTokenIndex()
@@ -444,8 +448,34 @@ func memoryScopeKey(scope, projectID, ownerID string, libraryIDs ...string) stri
 }
 
 // loadContent decrypts every current item body so the inverted index and the
-// L1 search results stay consistent across restarts.
+// L1 search results stay consistent across restarts. In PostgreSQL mode all
+// current item blobs are fetched in a single batched query (avoiding N+1 SQL).
 func (s *memoryStore) loadContent() error {
+	if s.pg != nil {
+		blobIDs := make([]string, 0, len(s.state.Items))
+		for _, item := range s.state.Items {
+			if item.BlobID != "" {
+				blobIDs = append(blobIDs, item.BlobID)
+			}
+		}
+		rawByID, err := s.readBlobsPG(blobIDs)
+		if err != nil {
+			return fmt.Errorf("read persisted memory content: %w", err)
+		}
+		n := s.cipher.NonceSize()
+		for id, item := range s.state.Items {
+			raw, ok := rawByID[item.BlobID]
+			if !ok || int64(len(raw)) != s.encryptedSize(item.Size) || len(raw) < n {
+				return errors.New("read persisted memory content: memory content is missing or incomplete")
+			}
+			content, err := s.cipher.Open(nil, raw[:n], raw[n:], []byte(item.BlobID))
+			if err != nil || len(content) != item.Size || digest(content) != item.Hash {
+				return errors.New("read persisted memory content: memory content authentication failed; restore the original owner secret and matching memory backup")
+			}
+			s.content[id] = string(content)
+		}
+		return nil
+	}
 	for id, item := range s.state.Items {
 		content, err := s.readBlob(item.BlobID, item.Size, item.Hash)
 		if err != nil {

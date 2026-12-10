@@ -210,6 +210,17 @@ func NewServer(cfg Config) (*Server, error) {
 		_ = errors.Join(memories.close(), resources.lock.Close(), st.close())
 		return nil, err
 	}
+	if err := s.rewrapLegacyCiphertextsOnStartup(); err != nil {
+		s.stopOfficialSkillsChecker()
+		_ = s.storage.close()
+		s.messages.close()
+		s.scripts.close()
+		s.tables.close()
+		s.poolQuotaCancel()
+		s.remote.close()
+		_ = errors.Join(memories.close(), resources.lock.Close(), st.close())
+		return nil, err
+	}
 	s.tables.startWorker()
 	s.routes()
 	s.initClusters()

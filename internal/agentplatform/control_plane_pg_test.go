@@ -162,6 +162,203 @@ func TestEnvelopeCryptoRotationAndLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestLegacyCiphertextAutoRewrapSurvivesTokenRotation(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	tokenV1 := ownerToken
+	tokenV2 := "legacy-rewrap-admin-token-v2-0002"
+	now := time.Now().UTC()
+
+	// 1. Boot a server with tokenV1 and create real encrypted memory + credential records.
+	srv1, err := NewServer(Config{
+		StateFile:                   statePath,
+		AdminToken:                  tokenV1,
+		AllowedOrigins:              []string{"http://localhost:5173"},
+		AllowInsecureHTTP:           true,
+		OfficialSkillsCheckInterval: 0,
+		Now:                         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer v1: %v", err)
+	}
+	t.Cleanup(func() {
+		if srv1 != nil {
+			_ = srv1.Close()
+		}
+	})
+	f1 := &fixture{t: t, clock: now, path: statePath, server: srv1}
+	owner := newAccount(f1, "rewrap-owner@example.test", "bootstrap", "")
+	memStatus, memBody := owner.request("POST", "/api/v1/memory/items", map[string]any{
+		"scope":   "global",
+		"title":   "Pre-Envelope Memory",
+		"summary": "Encrypted with legacy SHA-256 key before upgrade",
+		"content": "# Legacy Body\n\nMust survive AdminToken rotation after PreviousAdminToken is dropped.",
+	})
+	expect(t, memStatus, 201, memBody)
+	memID := memBody["item"].(map[string]any)["id"].(string)
+	memBlobID := srv1.memories.state.Items[memID].BlobID
+
+	credStatus, credBody := owner.request("POST", "/api/v1/credentials", map[string]any{
+		"name":   "Pre-Envelope Credential",
+		"type":   "password",
+		"secret": "legacy-secret-must-survive",
+	})
+	expect(t, credStatus, 201, credBody)
+	credID := credBody["credential"].(map[string]any)["id"].(string)
+	resBlobID := srv1.resources.state.Records[credID].BlobID
+	if err := srv1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv1 = nil
+
+	// 2. Overwrite both on-disk blobs with pre-envelope legacy SHA-256(domain + tokenV1) ciphertexts
+	// to simulate untouched pre-upgrade data.
+	resealLegacyBlob := func(domainPrefix, blobPath, blobID string, plain []byte) {
+		t.Helper()
+		aead, err := legacyDomainAEAD(domainPrefix, tokenV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := make([]byte, aead.NonceSize())
+		if _, err := rand.Read(nonce); err != nil {
+			t.Fatal(err)
+		}
+		sealed := aead.Seal(nonce, nonce, plain, []byte(blobID))
+		if err := os.WriteFile(blobPath, sealed, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resealLegacyBlob(
+		"ai-builder-memories-v1:",
+		filepath.Join(statePath+".memories", "blobs", memBlobID+".bin"),
+		memBlobID,
+		[]byte("# Legacy Body\n\nMust survive AdminToken rotation after PreviousAdminToken is dropped."),
+	)
+	resealLegacyBlob(
+		"ai-builder-personal-resources-v1:",
+		filepath.Join(statePath+".resources", "blobs", resBlobID+".bin"),
+		resBlobID,
+		[]byte(`{"secret":"legacy-secret-must-survive"}`),
+	)
+
+	// 3. Rotate AdminToken v1 -> v2 with PreviousAdminToken=tokenV1 (one restart).
+	// Startup auto-rewrap must upgrade both untouched legacy blobs to Master DEK.
+	srv2, err := NewServer(Config{
+		StateFile:                   statePath,
+		AdminToken:                  tokenV2,
+		PreviousAdminToken:          tokenV1,
+		AllowedOrigins:              []string{"http://localhost:5173"},
+		AllowInsecureHTTP:           true,
+		OfficialSkillsCheckInterval: 0,
+		Now:                         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer v2 rotated: %v", err)
+	}
+	if err := srv2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Drop PreviousAdminToken completely and restart with ONLY tokenV2.
+	// Untouched legacy memory & resource blobs must still decrypt cleanly!
+	srv3, err := NewServer(Config{
+		StateFile:                   statePath,
+		AdminToken:                  tokenV2,
+		AllowedOrigins:              []string{"http://localhost:5173"},
+		AllowInsecureHTTP:           true,
+		OfficialSkillsCheckInterval: 0,
+		Now:                         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer v2-only after dropping PreviousAdminToken: %v", err)
+	}
+	defer srv3.Close()
+	f3 := &fixture{t: t, clock: now, path: statePath, server: srv3}
+	owner3 := &accountClient{f: f3, userID: owner.userID, cookie: owner.cookie, csrf: owner.csrf}
+
+	mStatus, mBody := owner3.request("GET", "/api/v1/memory/items/"+memID, nil)
+	expect(t, mStatus, 200, mBody)
+	if !strings.Contains(mBody["item"].(map[string]any)["content"].(string), "Must survive AdminToken rotation") {
+		t.Fatalf("unexpected memory content after dropping PreviousAdminToken: %+v", mBody)
+	}
+	gotCred, err := srv3.resources.readBlob(srv3.resources.state.Records[credID])
+	if err != nil || !strings.Contains(string(gotCred), "legacy-secret-must-survive") {
+		t.Fatalf("untouched legacy resource blob failed after dropping PreviousAdminToken: got=%q err=%v", gotCred, err)
+	}
+}
+
+func TestSignedSelfUpdateCapabilityGating(t *testing.T) {
+	f := setup(t)
+	legacyMachine, _, _ := f.machine("linux", 2)
+	capableMachine, _, _ := f.machine("linux", 2)
+
+	f.server.store.mu.Lock()
+	st := &f.server.store.state
+	st.Machines[legacyMachine].Machine.SelfUpdate = true
+	st.Machines[legacyMachine].Machine.SelfUpdateMode = "binary"
+	st.Machines[legacyMachine].Machine.SignedSelfUpdate = false
+
+	st.Machines[capableMachine].Machine.SelfUpdate = true
+	st.Machines[capableMachine].Machine.SelfUpdateMode = "binary"
+	st.Machines[capableMachine].Machine.SignedSelfUpdate = true
+
+	st.SystemSettings = &SystemSettings{
+		Version: 1,
+		NodeUpdate: NodeUpdateSettings{
+			Channel:     "dev",
+			RequireIdle: true,
+		},
+	}
+	sigHex := strings.Repeat("ab", 64)
+	relDir := filepath.Join(f.server.nodeReleaseRoot(), "v2.0.0")
+	if err := os.MkdirAll(relDir, 0700); err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatal(err)
+	}
+	binBytes := []byte("signed-node-binary-fixture")
+	if err := os.WriteFile(filepath.Join(relDir, "linux-amd64"), binBytes, 0600); err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatal(err)
+	}
+	manifestBytes, err := json.Marshal(nodeRelease{
+		Version: "v2.0.0",
+		Channel: "stable",
+		Source:  "manual",
+		Artifacts: map[string]nodeArtifact{
+			"linux/amd64": {
+				Filename:  "linux-amd64",
+				Size:      int64(len(binBytes)),
+				SHA256:    digest(binBytes),
+				Signature: sigHex,
+			},
+		},
+	})
+	if err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "manifest.json"), manifestBytes, 0600); err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatal(err)
+	}
+	legacyCmd, err := f.server.queueNodeUpdate(st, st.Machines[legacyMachine], nodeUpdateRequest{Version: "v2.0.0"})
+	if err != nil {
+		f.server.store.mu.Unlock()
+		t.Fatalf("queueNodeUpdate legacy: %v", err)
+	}
+	capableCmd, err := f.server.queueNodeUpdate(st, st.Machines[capableMachine], nodeUpdateRequest{Version: "v2.0.0"})
+	f.server.store.mu.Unlock()
+	if err != nil {
+		t.Fatalf("queueNodeUpdate capable: %v", err)
+	}
+	if _, hasSig := legacyCmd.Payload["signature"]; hasSig {
+		t.Fatalf("legacy node without signedSelfUpdate must NOT receive signature key: %+v", legacyCmd.Payload)
+	}
+	if got := capableCmd.Payload["signature"]; got != sigHex {
+		t.Fatalf("capable node with signedSelfUpdate must receive signature=%q, got %+v", sigHex, got)
+	}
+}
+
 func pgControlTestDSN(t *testing.T) string {
 	t.Helper()
 	configPath := os.Getenv("AIB_TABLE_TEST_CONFIG")
@@ -326,6 +523,15 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	expect(t, credStatus, 201, credBody)
 	credID := credBody["credential"].(map[string]any)["id"].(string)
 
+	// Seed a legacy virtual storage directory tree (vdirs/*.json) to verify PG migration.
+	vdirTree := &virtualTree{Nodes: map[string]virtualNode{
+		virtualRoot: {Info: RawEntryInfo{Name: "/", IsDir: true}, Children: map[string]string{"docs": "dir_docs"}},
+		"dir_docs":  {Info: RawEntryInfo{Name: "docs", IsDir: true}},
+	}}
+	if err := f1.server.storage.saveVirtualTree("impl_vdir_test", vdirTree); err != nil {
+		t.Fatalf("seed legacy virtual tree: %v", err)
+	}
+
 	if err := f1.server.Close(); err != nil {
 		t.Fatalf("close file-mode server: %v", err)
 	}
@@ -402,6 +608,18 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	if remainingDeleted != 0 {
 		t.Fatalf("expected cascade delete of session events, found %d", remainingDeleted)
 	}
+	// Verify PG advisory lock prevents a second concurrent Controller from opening the same schema.
+	dupStatePath := filepath.Join(t.TempDir(), "dup-state.json")
+	if _, err := openStoreWithConfig(Config{StateFile: dupStatePath, AdminToken: tokenV1, PostgresDSN: pgDSN}); err == nil {
+		t.Fatal("expected second Controller against the same PG schema to fail advisory lock")
+	}
+	// Inject orphan blobs in PG so startup GC during Phase D must reclaim them.
+	if _, err := f2.server.store.pg.pool.Exec(ctx, `INSERT INTO aib_mem_blobs (id, ciphertext) VALUES ('orphan_mem_blob', $1)`, []byte("junk")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f2.server.store.pg.pool.Exec(ctx, `INSERT INTO aib_res_blobs (id, ciphertext) VALUES ('orphan_res_blob', $1)`, []byte("junk")); err != nil {
+		t.Fatal(err)
+	}
 	if err := f2.server.Close(); err != nil {
 		t.Fatalf("close PG server: %v", err)
 	}
@@ -417,6 +635,7 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	_ = os.Remove(filepath.Join(statePath+".resources", "manifest.json"))
 	_ = os.RemoveAll(filepath.Join(statePath+".resources", "blobs"))
 	_ = os.Remove(filepath.Join(statePath+".storage", "registry.json"))
+	_ = os.RemoveAll(filepath.Join(statePath+".storage", "vdirs"))
 
 	f3 := newFixtureWithCfg(Config{
 		StateFile:          statePath,
@@ -479,5 +698,28 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 	if f3.server.storage.pg == nil {
 		t.Fatal("expected storageStore to remain PostgreSQL-backed after restart")
+	}
+	// Verify virtual directory tree survived purely in PG (aib_storage_vdirs) after local vdirs/ removal.
+	loadedTree, err := f3.server.storage.virtualTree("impl_vdir_test")
+	if err != nil {
+		t.Fatalf("load virtual tree from PG: %v", err)
+	}
+	if loadedTree.Nodes[virtualRoot].Children["docs"] != "dir_docs" {
+		t.Fatalf("migrated virtual directory tree missing expected child: %+v", loadedTree.Nodes)
+	}
+	// Verify PG startup GC reclaimed injected orphan blobs.
+	var orphanMem, orphanRes int
+	if err := f3.server.store.pg.pool.QueryRow(ctx, `SELECT COUNT(*) FROM aib_mem_blobs WHERE id = 'orphan_mem_blob'`).Scan(&orphanMem); err != nil {
+		t.Fatal(err)
+	}
+	if err := f3.server.store.pg.pool.QueryRow(ctx, `SELECT COUNT(*) FROM aib_res_blobs WHERE id = 'orphan_res_blob'`).Scan(&orphanRes); err != nil {
+		t.Fatal(err)
+	}
+	if orphanMem != 0 || orphanRes != 0 {
+		t.Fatalf("expected startup PG GC to reclaim orphan blobs, got mem=%d res=%d", orphanMem, orphanRes)
+	}
+	// Verify scripts store shares the exact same unified PG pool when initialized.
+	if f3.server.scripts != nil && f3.server.scripts.pg != f3.server.store.pg.pool {
+		t.Fatal("expected scripts store to reuse the unified control-plane PG pool")
 	}
 }

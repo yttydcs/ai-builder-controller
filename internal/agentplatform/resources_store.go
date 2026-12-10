@@ -104,6 +104,9 @@ func openResourceStore(cfg Config) (*resourceStore, error) {
 		if err := store.loadOrMigratePG(cfg.pgPool, loadLegacyFile); err != nil {
 			return nil, err
 		}
+		if err := store.gcOrphanBlobsPG(); err != nil {
+			slog.Warn("resource PG orphan blob GC failed on startup", "error", err)
+		}
 	} else {
 		_, _, hasFile, err := loadLegacyFile()
 		if err != nil {

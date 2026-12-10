@@ -271,3 +271,11 @@ CREATE TABLE IF NOT EXISTS aib_res_blobs (
     ciphertext BYTEA NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Unified Storage Virtual Directory Trees (migrated from vdirs/*.json)
+CREATE TABLE IF NOT EXISTS aib_storage_vdirs (
+    id                    TEXT PRIMARY KEY,
+    tree                  JSONB NOT NULL,
+    migrated_from_file_at TIMESTAMPTZ,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

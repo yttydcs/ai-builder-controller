@@ -72,6 +72,7 @@ type Machine struct {
 	BuildTime           string `json:"buildTime,omitempty"`
 	SelfUpdateMode      string `json:"selfUpdateMode,omitempty"`
 	SelfUpdate          bool   `json:"selfUpdate"`
+	SignedSelfUpdate    bool   `json:"signedSelfUpdate,omitempty"`
 	UpdateStatus        string `json:"updateStatus"`
 	UpdateTargetVersion string `json:"updateTargetVersion,omitempty"`
 	UpdateError         string `json:"updateError,omitempty"`

@@ -74,6 +74,42 @@ func (e *EnvelopeAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]by
 	return nil, err
 }
 
+// RewrapIfLegacy inspects a nonce-prefixed ciphertext. If it already opens
+// under the primary Master DEK, it returns (nil, false, nil) with no re-seal.
+// If it only opens under a legacy fallback key, it re-encrypts the plaintext
+// under the primary Master DEK with a fresh random nonce.
+func (e *EnvelopeAEAD) RewrapIfLegacy(sealed, additionalData []byte) ([]byte, bool, error) {
+	n := e.primary.NonceSize()
+	if len(sealed) < n+e.primary.Overhead() {
+		return nil, false, errors.New("truncated ciphertext")
+	}
+	if _, err := e.primary.Open(nil, sealed[:n], sealed[n:], additionalData); err == nil {
+		return nil, false, nil
+	}
+	for _, fb := range e.fallbacks {
+		plain, err := fb.Open(nil, sealed[:n], sealed[n:], additionalData)
+		if err != nil {
+			continue
+		}
+		nonce := make([]byte, n)
+		if _, err := rand.Read(nonce); err != nil {
+			return nil, false, err
+		}
+		return e.primary.Seal(nonce, nonce, plain, additionalData), true, nil
+	}
+	return nil, false, errors.New("ciphertext cannot be opened by primary or fallback keys")
+}
+
+// RewrapLegacyCiphertext rewraps nonce-prefixed ciphertexts via EnvelopeAEAD
+// when supported, or returns (nil, false, nil) for non-envelope AEADs.
+func RewrapLegacyCiphertext(aead cipher.AEAD, sealed, additionalData []byte) ([]byte, bool, error) {
+	env, ok := aead.(*EnvelopeAEAD)
+	if !ok || len(sealed) == 0 {
+		return nil, false, nil
+	}
+	return env.RewrapIfLegacy(sealed, additionalData)
+}
+
 func deriveKEKAEAD(token string, salt []byte) (cipher.AEAD, error) {
 	key, err := hkdf.Key(sha256.New, []byte(token), salt, kekHKDFInfo, masterKeyBytes)
 	if err != nil {

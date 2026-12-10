@@ -30,14 +30,26 @@ func (s *storageStore) virtualTree(id string) (*virtualTree, error) {
 		return t, nil
 	}
 	t := &virtualTree{Nodes: map[string]virtualNode{virtualRoot: {Info: RawEntryInfo{Name: "/", IsDir: true}}}}
-	raw, err := os.ReadFile(filepath.Join(s.directory, "vdirs", id+".json"))
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(raw, t); err != nil || !t.Nodes[virtualRoot].Info.IsDir {
-			return nil, errors.New("invalid virtual storage tree metadata")
+	if s.pg != nil {
+		raw, found, err := s.loadVirtualTreePG(id)
+		if err != nil {
+			return nil, err
 		}
-	case !errors.Is(err, os.ErrNotExist):
-		return nil, err
+		if found {
+			if err := json.Unmarshal(raw, t); err != nil || !t.Nodes[virtualRoot].Info.IsDir {
+				return nil, errors.New("invalid virtual storage tree metadata")
+			}
+		}
+	} else {
+		raw, err := os.ReadFile(filepath.Join(s.directory, "vdirs", id+".json"))
+		switch {
+		case err == nil:
+			if err := json.Unmarshal(raw, t); err != nil || !t.Nodes[virtualRoot].Info.IsDir {
+				return nil, errors.New("invalid virtual storage tree metadata")
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, err
+		}
 	}
 	s.trees[id] = t
 	return t, nil
@@ -84,9 +96,15 @@ func (s *storageStore) saveVirtualTree(id string, t *virtualTree) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(s.directory, "vdirs")
-	if err := resourceAtomicWrite(dir, filepath.Join(dir, id+".json"), raw); err != nil {
-		return err
+	if s.pg != nil {
+		if err := s.saveVirtualTreePG(id, raw); err != nil {
+			return err
+		}
+	} else {
+		dir := filepath.Join(s.directory, "vdirs")
+		if err := resourceAtomicWrite(dir, filepath.Join(dir, id+".json"), raw); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	s.trees[id] = t
