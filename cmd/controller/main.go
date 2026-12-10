@@ -105,11 +105,15 @@ func run() error {
 			failures <- server.ListenAndServe()
 		}
 	}()
+	var fatalErr error
 	select {
 	case err := <-failures:
 		if !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("serve HTTP: %w", err)
 		}
+	case err := <-platform.Fatal():
+		slog.Error("controller fatal condition; initiating fail-fast graceful shutdown", "error", err)
+		fatalErr = err
 	case <-ctx.Done():
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -117,7 +121,7 @@ func run() error {
 	if err := server.Shutdown(shutdown); err != nil {
 		return fmt.Errorf("shutdown HTTP: %w", err)
 	}
-	return nil
+	return fatalErr
 }
 
 func validateTLSFiles(certFile, keyFile string) error {

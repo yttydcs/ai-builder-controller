@@ -72,6 +72,9 @@ func cloneState(original state) (state, error) {
 			} else {
 				nextRec.EventHashes = nil
 			}
+			nextRec.eventsLazy = origRec.eventsLazy
+			nextRec.lazyEventCount = origRec.lazyEventCount
+			nextRec.lazyLastResultSeq = origRec.lazyLastResultSeq
 		}
 	}
 	return next, nil

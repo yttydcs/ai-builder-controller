@@ -551,7 +551,7 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 
 	// Verify normalized PG tables: events live in aib_cp_session_events, NOT embedded in aib_cp_sessions.meta.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	var eventCount int
 	if err := f2.server.store.pg.pool.QueryRow(ctx,
@@ -613,6 +613,29 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	if _, err := openStoreWithConfig(Config{StateFile: dupStatePath, AdminToken: tokenV1, PostgresDSN: pgDSN}); err == nil {
 		t.Fatal("expected second Controller against the same PG schema to fail advisory lock")
 	}
+	// Create a cold archived session with 3 events (init status + user + assistant) to verify lazy-loading on Phase D restart.
+	sCold := openSess(f2, owner2, "Cold Archived Session")
+	f2.event(machineID, nodeToken, sCold, "cold-evt-1", "user_message", map[string]any{"text": "cold question"})
+	f2.event(machineID, nodeToken, sCold, "cold-evt-2", "assistant_message", map[string]any{"text": "cold answer"})
+	status, body = owner2.withKey("POST", "/api/v1/sessions/"+sCold+"/archive", map[string]any{}, f2.key())
+	expect(t, status, 200, body)
+
+	// Inject an expired non-tombstone replay (must be pruned on restart) and an expired 410 tombstone (must survive).
+	sealedReplay, err := f2.server.store.seal([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired200Key := owner.userID + ":" + f2.key()
+	expired410Key := owner.userID + ":" + f2.key()
+	if _, err := f2.server.store.pg.pool.Exec(ctx,
+		`INSERT INTO aib_cp_replays (replay_key, owner_id, request_hash, status, response, created_at)
+		 VALUES ($1, $3, $4, 200, $6, NOW() - INTERVAL '10 days'),
+		        ($2, $3, $5, 410, $6, NOW() - INTERVAL '10 days')`,
+		expired200Key, expired410Key, owner.userID, digest([]byte("expired-200")), digest([]byte("expired-410")), sealedReplay,
+	); err != nil {
+		t.Fatal(err)
+	}
+
 	// Inject orphan blobs in PG so startup GC during Phase D must reclaim them.
 	if _, err := f2.server.store.pg.pool.Exec(ctx, `INSERT INTO aib_mem_blobs (id, ciphertext) VALUES ('orphan_mem_blob', $1)`, []byte("junk")); err != nil {
 		t.Fatal(err)
@@ -718,12 +741,56 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	if orphanMem != 0 || orphanRes != 0 {
 		t.Fatalf("expected startup PG GC to reclaim orphan blobs, got mem=%d res=%d", orphanMem, orphanRes)
 	}
+	// Verify startup pruned the 10-day-old 200 replay while preserving the 410 tombstone.
+	if _, ok := f3.server.store.state.Replays[expired200Key]; ok {
+		t.Fatal("expected expired non-410 replay to be pruned on PG startup")
+	}
+	if _, ok := f3.server.store.state.Replays[expired410Key]; !ok {
+		t.Fatal("expected 410 tombstone replay to be preserved across PG startup")
+	}
+
+	// Verify cold/hot separation: archived sCold stayed lazy at startup (0 events in RAM)
+	// while listSessions reports accurate LastResultSequence without hydrating it.
+	coldRec := f3.server.store.state.Sessions[sCold]
+	if coldRec == nil || !coldRec.eventsLazy || len(coldRec.Events) != 0 || coldRec.lazyEventCount != 3 || coldRec.lazyLastResultSeq != 3 {
+		t.Fatalf("expected sCold to load lazily with count=3/lastResultSeq=3, got %+v", coldRec)
+	}
+	listStatus, listBody := owner3.request("GET", "/api/v1/sessions", nil)
+	expect(t, listStatus, 200, listBody)
+	if !f3.server.store.state.Sessions[sCold].eventsLazy {
+		t.Fatal("GET /api/v1/sessions should NOT hydrate lazy archived session events")
+	}
+	// An unrelated PG commit must NOT delete sCold's rows in aib_cp_session_events.
+	if err := f3.server.store.pg.commitDiff(ctx, f3.server.store.state); err != nil {
+		t.Fatalf("commitDiff with lazy archived session failed: %v", err)
+	}
+	// Reading events on sCold must transparently hydrate all 3 events from PostgreSQL.
+	coldReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+sCold+"/events", nil)
+	coldReq.AddCookie(owner.cookie)
+	coldRR := httptest.NewRecorder()
+	f3.server.ServeHTTP(coldRR, coldReq)
+	if coldRR.Code != 200 {
+		t.Fatalf("expected 200 hydrating lazy archived events, got %d: %s", coldRR.Code, coldRR.Body.String())
+	}
+	var coldEventsResp struct {
+		Events []Event `json:"events"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(coldRR.Body.Bytes())).Decode(&coldEventsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(coldEventsResp.Events) != 3 || coldEventsResp.Events[2].Sequence != 3 {
+		t.Fatalf("expected 3 hydrated events for sCold, got %+v", coldEventsResp.Events)
+	}
+	if f3.server.store.state.Sessions[sCold].eventsLazy {
+		t.Fatal("expected sCold.eventsLazy to clear after on-demand hydration")
+	}
+
 	// Verify advisory lock watchdog confirms lock is actively held on lockConn.
 	if !f3.server.store.pg.verifyAdvisoryLockOnce(ctx) {
 		t.Fatal("expected verifyAdvisoryLockOnce to confirm advisory lock is held")
 	}
 	// Simulate silent lockConn drop while another session steals the advisory lock ->
-	// watchdog must detect loss and fence subsequent commitDiff writes with errControlPlaneLockLost.
+	// watchdog must detect loss, fail fast via Fatal(), flip /healthz to 503, and fence commitDiff.
 	f3.server.store.pg.lockMu.Lock()
 	if f3.server.store.pg.lockConn != nil {
 		_, _ = f3.server.store.pg.lockConn.Exec(ctx, `SELECT pg_advisory_unlock($1, $2)`, f3.server.store.pg.lockClass, f3.server.store.pg.lockObj)
@@ -742,7 +809,24 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 	if f3.server.store.pg.verifyAdvisoryLockOnce(ctx) {
 		stealer.Release()
-		t.Fatal("expected verifyAdvisoryLockOnce to fail when another session holds the advisory lock")
+		t.Fatal("expected verifyAdvisoryLockOnce to fail when advisory lock is lost")
+	}
+	select {
+	case fatalErr := <-f3.server.Fatal():
+		if !errors.Is(fatalErr, errControlPlaneLockLost) {
+			stealer.Release()
+			t.Fatalf("expected Fatal() error errControlPlaneLockLost, got %v", fatalErr)
+		}
+	case <-time.After(2 * time.Second):
+		stealer.Release()
+		t.Fatal("expected Fatal() channel to receive lock-lost error immediately")
+	}
+	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	healthRR := httptest.NewRecorder()
+	f3.server.ServeHTTP(healthRR, healthReq)
+	if healthRR.Code != http.StatusServiceUnavailable {
+		stealer.Release()
+		t.Fatalf("expected /healthz to return 503 after lock loss, got %d: %s", healthRR.Code, healthRR.Body.String())
 	}
 	if err := f3.server.store.pg.commitDiff(ctx, f3.server.store.state); !errors.Is(err, errControlPlaneLockLost) {
 		stealer.Release()

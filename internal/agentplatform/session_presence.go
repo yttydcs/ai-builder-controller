@@ -174,7 +174,7 @@ func (s *Server) sessionPresence(w http.ResponseWriter, r *http.Request) {
 		access = share.access(record.Session.ID)
 	}
 	viewer := authenticatedViewer(st, userID, role)
-	viewer.FocusSequence = min(input.FocusSequence, int64(len(visibleSessionEvents(record, access))))
+	viewer.FocusSequence = min(input.FocusSequence, visibleSessionEventCount(record, access))
 	_, viewers := s.updatePresence(record.Session.ID, viewer, "project:"+input.TabID, input.Leave)
 	if access != nil && access.ContentMode == "snapshot" {
 		viewers = slices.Clone(viewers)

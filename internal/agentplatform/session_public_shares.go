@@ -94,7 +94,7 @@ func (s *Server) openPublicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := s.signShareView(updated.Share.ID, updated.Share.SessionID, input.viewKey())
-	viewer.FocusSequence = min(input.FocusSequence, int64(len(visibleSessionEvents(session, record.access(session.Session.ID)))))
+	viewer.FocusSequence = min(input.FocusSequence, visibleSessionEventCount(session, record.access(session.Session.ID)))
 	me, viewers := s.updatePresence(session.Session.ID, viewer, input.presenceTab(), false)
 	response := s.publicSharePage(st, &updated, 0, viewers)
 	info := updated.Share
@@ -154,7 +154,7 @@ func (s *Server) pollPublicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session := st.Sessions[record.Share.SessionID]
-	viewer.FocusSequence = min(input.FocusSequence, int64(len(visibleSessionEvents(session, record.access(session.Session.ID)))))
+	viewer.FocusSequence = min(input.FocusSequence, visibleSessionEventCount(session, record.access(session.Session.ID)))
 	_, viewers := s.updatePresence(session.Session.ID, viewer, input.presenceTab(), input.Leave)
 	writeJSON(w, 200, s.publicSharePage(st, record, input.AfterSequence, viewers))
 }
@@ -178,6 +178,7 @@ var publicSessionPrivateFields = [...]string{"cwd", "machineId", "worktreeBranch
 
 func (s *Server) publicSharePage(st *state, record *sessionShareRecord, after int64, viewers []PresenceViewer) map[string]any {
 	session := st.Sessions[record.Share.SessionID]
+	_ = s.ensureSessionEventsLoaded(session)
 	access := record.access(session.Session.ID)
 	events := visibleSessionEvents(session, access)
 	view := projectSessionView(session.Session, access, events)

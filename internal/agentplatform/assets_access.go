@@ -52,6 +52,9 @@ func (s *Server) authorizeAssets(st *state, r *http.Request) (assetAccess, error
 		if !allowsModule(sessionAutomationScopes(session), "files") {
 			return assetAccess{}, runtimeModuleDenied()
 		}
+		if err := s.ensureSessionEventsLoaded(session); err != nil {
+			return assetAccess{}, err
+		}
 		return assetAccess{userID: session.Session.OwnerID, session: session, credentialKey: session.RuntimeTokenHash + ":"}, nil
 	}
 	p, err := s.authenticate(st, r)

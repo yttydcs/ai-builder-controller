@@ -171,7 +171,7 @@ func (s *Server) appendSessionCancellation(rec *sessionRecord) {
 	}
 	now := s.now().UTC()
 	s.appendSessionOutbox(rec, SessionMessageOutbox{
-		Key:  fmt.Sprintf("session:%s:cancel:%d:%d", rec.Session.ID, len(rec.Events), now.UnixNano()),
+		Key:  fmt.Sprintf("session:%s:cancel:%d:%d", rec.Session.ID, rec.eventCount(), now.UnixNano()),
 		Kind: "session_cancel", CreatedAt: now,
 	})
 	s.markSessionOutboxDirty()

@@ -375,6 +375,9 @@ func (s *Server) message(st *state, r *http.Request, raw []byte) (int, any, erro
 	if record == nil {
 		return 0, nil, missing()
 	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return 0, nil, err
+	}
 	var sender PresenceViewer
 	if actor(r).UserID != record.Session.OwnerID {
 		if input.AutoApprove != nil {
@@ -435,6 +438,9 @@ func (s *Server) dispatchMessage(st *state, r *http.Request, input MessageInput,
 	record := st.Sessions[r.PathValue("id")]
 	if record == nil {
 		return 0, nil, missing()
+	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return 0, nil, err
 	}
 	if record.WaitingClusterWorker && record.PendingClusterMessage != nil {
 		return 0, nil, conflict("A message is already waiting for a cluster worker.")
@@ -960,6 +966,9 @@ func (s *Server) unarchiveSession(st *state, r *http.Request, raw []byte) (int, 
 		return 0, nil, err
 	}
 	record := st.Sessions[r.PathValue("id")]
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return 0, nil, err
+	}
 	record.Session.ArchivedAt = nil
 	record.Session.UpdatedAt = s.now().UTC()
 	return 200, s.sessionReadView(record), nil

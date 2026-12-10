@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-builder/controller/internal/pgutil"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -116,28 +117,7 @@ func openTableStore(cfg Config) (*tableStore, error) {
 // Set the default on the parsed connection, not by appending to a URL or
 // keyword DSN. PostgreSQL also accepts startup GUCs in options (e.g. PGOPTIONS).
 func defaultTablePostgresJIT(cfg *pgxpool.Config) {
-	params := cfg.ConnConfig.RuntimeParams
-	for k, v := range params {
-		if strings.EqualFold(k, "jit") {
-			return
-		}
-		if k == "options" {
-			// Startup option escapes are backslashes. Be conservative about
-			// explicit JIT settings, including -cjit=... and --jit=....
-			for _, arg := range strings.Fields(strings.ReplaceAll(v, "\\", "")) {
-				arg = strings.TrimPrefix(strings.TrimPrefix(arg, "-c"), "--")
-				name, _, ok := strings.Cut(arg, "=")
-				if ok && strings.EqualFold(name, "jit") {
-					return
-				}
-			}
-		}
-	}
-	if params == nil {
-		params = make(map[string]string)
-		cfg.ConnConfig.RuntimeParams = params
-	}
-	params["jit"] = "off"
+	pgutil.DefaultDisableJIT(cfg)
 }
 
 func (d *tableStore) startWorker() {

@@ -97,6 +97,7 @@ type Server struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	nodeReleaseWG       sync.WaitGroup
+	streamHub           *realtimeStreamHub
 }
 
 type apiError struct {
@@ -155,6 +156,8 @@ func NewServer(cfg Config) (*Server, error) {
 		now = time.Now
 	}
 	s := &Server{store: st, adminHash: digest([]byte(cfg.AdminToken)), origins: origins, now: now, mux: http.NewServeMux(), auth: auth, resources: resources, memories: memories}
+	s.streamHub = newRealtimeStreamHub(s)
+	st.onCommit = s.streamHub.onStateCommitted
 	s.poolQuotaContext, s.poolQuotaCancel = context.WithCancel(context.Background())
 	if err := s.initRemote(); err != nil {
 		_ = errors.Join(memories.lock.Close(), resources.lock.Close(), st.close())
@@ -232,8 +235,16 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func (s *Server) Fatal() <-chan error {
+	if s != nil && s.store != nil && s.store.pg != nil {
+		return s.store.pg.fatalCh
+	}
+	return nil
+}
+
 func (s *Server) Close() error {
 	s.cancel()
+	s.streamHub.close()
 	s.nodeReleaseWG.Wait()
 	s.stopOfficialSkillsChecker()
 	s.messages.close()
@@ -381,6 +392,17 @@ func (s *Server) routes() {
 	s.remoteRoutes()
 	s.storageRoutes()
 	health := func(w http.ResponseWriter, r *http.Request) {
+		if s.store.isPG() && s.store.pg.lockLost.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":       "unhealthy",
+				"reason":       "control_plane_lock_lost",
+				"product":      "ai-builder-agent-platform",
+				"version":      "1",
+				"buildVersion": BuildVersion,
+				"channel":      BuildChannel,
+			})
+			return
+		}
 		payload := map[string]any{
 			"status":       "ok",
 			"product":      "ai-builder-agent-platform",
@@ -412,6 +434,7 @@ func (s *Server) routes() {
 	s.route("POST /api/v1/machines/{id}/revoke", "admin", true, s.revoke)
 	s.route("GET /api/v1/machines/{id}/commands", "node", false, s.commands)
 	s.route("POST /api/v1/machines/{id}/commands/{commandId}/result", "node", true, s.result)
+	s.mux.HandleFunc("GET /api/v1/stream", s.handleRealtimeStreamWS)
 	s.route("GET /api/v1/sessions", "admin", false, s.listSessions)
 	s.route("POST /api/v1/sessions", "admin", true, s.openSession)
 	s.route("GET /api/v1/sessions/{id}", "admin", false, s.getSession)

@@ -391,7 +391,7 @@ func (s *Server) createSessionShare(st *state, r *http.Request, raw []byte) (int
 	}
 	record := &sessionShareRecord{}
 	if share.ContentMode == "snapshot" {
-		latest := int64(len(session.Events))
+		latest := int64(session.eventCount())
 		share.UpToSequence = latest
 		if input.UpToSequence != nil {
 			if *input.UpToSequence < 0 || *input.UpToSequence > latest {
@@ -403,7 +403,7 @@ func (s *Server) createSessionShare(st *state, r *http.Request, raw []byte) (int
 			record.ChildCutoffs = map[string]int64{}
 			for id, child := range st.Sessions {
 				if id != share.SessionID && sessionInShareTree(st, child.Session, share) {
-					record.ChildCutoffs[id] = int64(len(child.Events))
+					record.ChildCutoffs[id] = int64(child.eventCount())
 				}
 			}
 		}
@@ -479,4 +479,12 @@ func visibleSessionEvents(record *sessionRecord, access *SharedSessionAccess) []
 		return record.Events[:min(int64(len(record.Events)), access.UpToSequence)]
 	}
 	return record.Events
+}
+
+func visibleSessionEventCount(record *sessionRecord, access *SharedSessionAccess) int64 {
+	total := int64(record.eventCount())
+	if access != nil && access.ContentMode == "snapshot" {
+		return min(total, access.UpToSequence)
+	}
+	return total
 }

@@ -538,6 +538,9 @@ func (s *Server) receiveCatalogObservation(st *state, r *http.Request, raw []byt
 	if session == nil || !sessionRunsOn(session, r.PathValue("id")) {
 		return reply(true)
 	}
+	if err := s.ensureSessionEventsLoaded(session); err != nil {
+		return reply(true)
+	}
 	var event IncomingEvent
 	if len(raw) > 128<<10 || strictDecode(raw, &event) != nil || event.Type != "catalog_observed" || !safeID(event.EventID) {
 		return reply(true)

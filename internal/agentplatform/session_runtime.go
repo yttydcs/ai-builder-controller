@@ -153,7 +153,7 @@ func (s *Server) queueRuntimeOpenPayload(st *state, record *sessionRecord, resum
 	if !m.Machine.AIBRuntime {
 		return s.queue(st, record, "open", payload)
 	}
-	if resumeID != "" && len(record.Events) > 0 {
+	if resumeID != "" && record.eventCount() > 0 {
 		payload["suppressReplay"] = true
 	}
 	secret, err := newID("asess_")
@@ -515,6 +515,9 @@ func (s *Server) runtimeRead(st *state, r *http.Request, _ []byte) (int, any, er
 	record := st.Sessions[r.PathValue("id")]
 	share, err := s.sessionRequestShare(st, r, record.Session)
 	if err != nil {
+		return 0, nil, err
+	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
 		return 0, nil, err
 	}
 	sessionView := s.sessionViewFor(st, record, share, nil)

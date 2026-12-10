@@ -114,6 +114,10 @@ func (s *Server) sessionAttachmentHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		writeError(w, err)
+		return
+	}
 	record = sharedSessionRecord(record, share)
 	if !sessionContainsAttachment(record, id) {
 		writeError(w, missing())
@@ -158,6 +162,10 @@ func (s *Server) publicShareAttachmentHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	record := st.Sessions[share.Share.SessionID]
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		writeError(w, err)
+		return
+	}
 	id := r.PathValue("assetId")
 	if !safeID(id) || !eventsContainAttachment(visibleSessionEvents(record, share.access(record.Session.ID)), id) {
 		writeError(w, missing())

@@ -20,6 +20,12 @@ type resultSequenceCache struct {
 // Read handlers hold store.mu. Histories are append-only for a Server lifetime;
 // cache only the inspected prefix so polling does not rescan old result-free tails.
 func (s *Server) sessionReadView(record *sessionRecord) sessionReadView {
+	if record.eventsLazy {
+		view := sessionReadView{Session: record.Session, Hibernated: record.Hibernated, LastResultSequence: record.lazyLastResultSeq}
+		view.QueuedInboxCount = len(record.Inbox)
+		view.CircuitBroken = record.CircuitBroken
+		return view
+	}
 	if s.results == nil {
 		s.results = make(map[string]resultSequenceCache)
 	}
@@ -45,6 +51,7 @@ func (s *Server) sessionReadView(record *sessionRecord) sessionReadView {
 func (s *Server) sessionViewFor(st *state, record *sessionRecord, share *sessionShareRecord, index sessionShareIndex) sessionReadView {
 	var view sessionReadView
 	if share != nil && share.Share.ContentMode == "snapshot" {
+		_ = s.ensureSessionEventsLoaded(record)
 		access := share.access(record.Session.ID)
 		events := visibleSessionEvents(record, access)
 		view.Session = projectSessionView(record.Session, access, events)
@@ -95,10 +102,16 @@ func projectSessionView(session Session, access *SharedSessionAccess, events []E
 
 func (s *Server) sessionRecordFor(st *state, userID string, record *sessionRecord) *sessionRecord {
 	if record.Session.OwnerID == userID {
+		if err := s.ensureSessionEventsLoaded(record); err != nil {
+			return nil
+		}
 		return record
 	}
 	share, _ := s.projectShareAccess(st, userID, record.Session, "")
 	if share == nil {
+		return nil
+	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
 		return nil
 	}
 	return sharedSessionRecord(record, share)

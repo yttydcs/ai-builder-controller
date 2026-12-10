@@ -1,14 +1,12 @@
 package agentplatform
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"maps"
 	"os"
@@ -17,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ai-builder/controller/internal/pgutil"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,105 +24,19 @@ import (
 var controlPlaneDDL string
 
 const (
-	pgTextKeyEscapePrefix = "aib_nul_esc_v1:"
-	pgBatchFlushLimit     = 500
+	pgTextKeyEscapePrefix = pgutil.TextKeyEscapePrefix
+	pgBatchFlushLimit     = pgutil.BatchFlushLimit
+	pgReplayRetention     = 7 * 24 * time.Hour
 )
 
-var (
-	jsonNULEscape         = []byte(`\u0000`)
-	jsonReplacementEscape = []byte(`\ufffd`)
-)
-
-// encodePGTextKey losslessly escapes Go map keys containing NUL bytes (0x00)
-// — such as composite catalog keys `machineID + "\x00" + harness` — so
-// PostgreSQL UTF-8 TEXT columns accept them while normal keys stay verbatim.
-func encodePGTextKey(key string) string {
-	if !strings.ContainsRune(key, 0) && !strings.HasPrefix(key, pgTextKeyEscapePrefix) {
-		return key
-	}
-	var b strings.Builder
-	b.Grow(len(pgTextKeyEscapePrefix) + len(key) + 4)
-	b.WriteString(pgTextKeyEscapePrefix)
-	for i := 0; i < len(key); i++ {
-		switch key[i] {
-		case '%':
-			b.WriteString("%25")
-		case 0:
-			b.WriteString("%00")
-		default:
-			b.WriteByte(key[i])
-		}
-	}
-	return b.String()
+func encodePGTextKey(key string) string  { return pgutil.EncodeTextKey(key) }
+func decodePGTextKey(enc string) string  { return pgutil.DecodeTextKey(enc) }
+func sanitizeJSONB(raw []byte) []byte    { return pgutil.SanitizeJSONB(raw) }
+func pgAdvisoryLockKeys(s string) (int32, int32) {
+	return pgutil.AdvisoryLockKeys(s)
 }
-
-func decodePGTextKey(encoded string) string {
-	if !strings.HasPrefix(encoded, pgTextKeyEscapePrefix) {
-		return encoded
-	}
-	rest := encoded[len(pgTextKeyEscapePrefix):]
-	var b strings.Builder
-	b.Grow(len(rest))
-	for i := 0; i < len(rest); i++ {
-		if rest[i] == '%' && i+2 < len(rest) {
-			if rest[i+1] == '0' && rest[i+2] == '0' {
-				b.WriteByte(0)
-				i += 2
-				continue
-			}
-			if rest[i+1] == '2' && rest[i+2] == '5' {
-				b.WriteByte('%')
-				i += 2
-				continue
-			}
-		}
-		b.WriteByte(rest[i])
-	}
-	return b.String()
-}
-
-// sanitizeJSONB replaces actual JSON \u0000 escapes with \ufffd so PostgreSQL
-// JSONB columns never reject payloads containing NUL bytes, while preserving
-// literal "\\u0000" text untouched.
-func sanitizeJSONB(raw []byte) []byte {
-	if !bytes.Contains(raw, jsonNULEscape) {
-		return raw
-	}
-	out := make([]byte, 0, len(raw))
-	for i := 0; i < len(raw); {
-		if i+6 <= len(raw) && bytes.Equal(raw[i:i+6], jsonNULEscape) {
-			backslashes := 0
-			for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
-				backslashes++
-			}
-			if backslashes%2 == 0 {
-				out = append(out, jsonReplacementEscape...)
-				i += 6
-				continue
-			}
-		}
-		out = append(out, raw[i])
-		i++
-	}
-	return out
-}
-
 func flushPGBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, label string) error {
-	if batch.Len() == 0 {
-		return nil
-	}
-	br := tx.SendBatch(ctx, batch)
-	for i := 0; i < batch.Len(); i++ {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
-			return fmt.Errorf("%s batch: %w", label, err)
-		}
-	}
-	if err := br.Close(); err != nil {
-		return fmt.Errorf("close %s batch: %w", label, err)
-	}
-	*batch = pgx.Batch{}
-	return nil
+	return pgutil.FlushBatch(ctx, tx, batch, label)
 }
 
 type pgSessionEventState struct {
@@ -183,9 +96,20 @@ type pgControlStore struct {
 	lockMu     sync.Mutex
 	lockConn   *pgxpool.Conn
 	lockLost   atomic.Bool
+	fatalOnce  sync.Once
+	fatalCh    chan error
 	lockCancel context.CancelFunc
 	lockWG     sync.WaitGroup
 	shadow     *pgStateShadow
+}
+
+func (p *pgControlStore) markLockLost(err error) {
+	p.lockLost.Store(true)
+	p.fatalOnce.Do(func() {
+		if p.fatalCh != nil {
+			p.fatalCh <- err
+		}
+	})
 }
 
 func newPGStateShadow() *pgStateShadow {
@@ -244,15 +168,6 @@ func (s *pgStateShadow) clone() *pgStateShadow {
 		nextCommandOrd:    s.nextCommandOrd,
 		replays:           maps.Clone(s.replays),
 	}
-}
-
-func pgAdvisoryLockKeys(schema string) (int32, int32) {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("ai-builder-controller-lock-v1:"))
-	_, _ = h.Write([]byte(schema))
-	sum := h.Sum64()
-	// Keep both halves in [0, 2^31-1] so signed int4 and pg_locks oid values match identically.
-	return int32((sum >> 32) & 0x7fffffff), int32(sum & 0x7fffffff)
 }
 
 func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error) {
@@ -330,6 +245,7 @@ func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error
 		lockClass:  lockClass,
 		lockObj:    lockObj,
 		lockConn:   lockConn,
+		fatalCh:    make(chan error, 1),
 		lockCancel: watchCancel,
 		shadow:     newPGStateShadow(),
 	}
@@ -339,59 +255,50 @@ func openPGControlStore(ctx context.Context, dsn string) (*pgControlStore, error
 }
 
 // verifyAdvisoryLockOnce keeps the pinned lockConn warm and verifies the session
-// still holds the schema advisory lock. If the connection dropped transiently,
-// it attempts to re-acquire the lock on a fresh connection; if another instance
-// took ownership, it latches lockLost to fence further control-plane writes.
+// still holds the schema advisory lock. If the lock is no longer held or the
+// pinned session drops (releasing all PostgreSQL session advisory locks), it
+// fails fast instead of re-acquiring online with a potentially stale shadow:
+// it latches lockLost to fence control-plane writes and signals fatalCh so the
+// process exits cleanly for a fresh restart.
 func (p *pgControlStore) verifyAdvisoryLockOnce(ctx context.Context) bool {
 	p.lockMu.Lock()
 	defer p.lockMu.Unlock()
 
-	if p.lockLost.Load() {
+	if p.lockLost.Load() || ctx.Err() != nil {
 		return false
 	}
-	if p.lockConn != nil {
-		var held bool
-		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := p.lockConn.QueryRow(
-			checkCtx,
-			`SELECT EXISTS(
-			   SELECT 1 FROM pg_locks
-			   WHERE pid = pg_backend_pid()
-			     AND locktype = 'advisory'
-			     AND classid = $1::oid
-			     AND objid = $2::oid
-			     AND objsubid = 2
-			     AND granted
-			 )`,
-			uint32(p.lockClass), uint32(p.lockObj),
-		).Scan(&held)
-		cancel()
-		if err == nil && held {
-			return true
-		}
-		slog.Warn("PostgreSQL advisory lock check failed; attempting re-acquire", "schema", p.schema, "held", held, "error", err)
-		p.lockConn.Release()
-		p.lockConn = nil
-	}
-
-	reacquireCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	conn, err := p.pool.Acquire(reacquireCtx)
-	if err != nil {
-		slog.Error("failed to re-acquire PostgreSQL advisory lock connection", "schema", p.schema, "error", err)
-		p.lockLost.Store(true)
+	if p.lockConn == nil {
+		p.markLockLost(fmt.Errorf("%w: schema=%s (lock connection missing)", errControlPlaneLockLost, p.schema))
 		return false
 	}
-	var locked bool
-	if err := conn.QueryRow(reacquireCtx, `SELECT pg_try_advisory_lock($1, $2)`, p.lockClass, p.lockObj).Scan(&locked); err != nil || !locked {
-		conn.Release()
-		slog.Error("lost PostgreSQL control-plane advisory lock; fencing further writes to prevent split-brain", "schema", p.schema, "locked", locked, "error", err)
-		p.lockLost.Store(true)
+	var held bool
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := p.lockConn.QueryRow(
+		checkCtx,
+		`SELECT EXISTS(
+		   SELECT 1 FROM pg_locks
+		   WHERE pid = pg_backend_pid()
+		     AND locktype = 'advisory'
+		     AND classid = $1::oid
+		     AND objid = $2::oid
+		     AND objsubid = 2
+		     AND granted
+		 )`,
+		uint32(p.lockClass), uint32(p.lockObj),
+	).Scan(&held)
+	cancel()
+	if err == nil && held {
+		return true
+	}
+	// Normal graceful shutdown cancelled ctx mid-check; do not report lock loss.
+	if ctx.Err() != nil {
 		return false
 	}
-	p.lockConn = conn
-	slog.Warn("re-acquired PostgreSQL control-plane advisory lock after transient disconnect", "schema", p.schema)
-	return true
+	slog.Error("lost PostgreSQL control-plane advisory lock; fencing writes and triggering fail-fast shutdown", "schema", p.schema, "held", held, "error", err)
+	p.lockConn.Release()
+	p.lockConn = nil
+	p.markLockLost(fmt.Errorf("%w: schema=%s (held=%v, err=%v)", errControlPlaneLockLost, p.schema, held, err))
+	return false
 }
 
 func (p *pgControlStore) watchAdvisoryLock(ctx context.Context) {
@@ -473,7 +380,13 @@ func metaSnapshotOf(st state) (cpMetaSnapshot, []byte, []byte, [32]byte, error) 
 func encodeSessionMeta(rec *sessionRecord) ([]byte, [32]byte, error) {
 	cp := *rec
 	cp.Events = nil
-	if len(rec.EventHashes) > len(rec.Events) {
+	if rec.eventsLazy {
+		if len(rec.EventHashes) > 0 {
+			cp.EventHashes = rec.EventHashes
+		} else {
+			cp.EventHashes = nil
+		}
+	} else if len(rec.EventHashes) > len(rec.Events) {
 		eventIDs := make(map[string]struct{}, len(rec.Events))
 		for _, ev := range rec.Events {
 			eventIDs[ev.EventID] = struct{}{}
@@ -719,53 +632,7 @@ func (p *pgControlStore) syncAllInTx(ctx context.Context, tx pgx.Tx, next state,
 }
 
 func syncEntityMap[T any](ctx context.Context, tx pgx.Tx, table, keyCol string, current map[string]T, shadow map[string][32]byte) error {
-	deleteSQL := fmt.Sprintf("DELETE FROM %s WHERE %s = $1", table, keyCol)
-	upsertSQL := fmt.Sprintf("INSERT INTO %s (%s, record, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (%s) DO UPDATE SET record = EXCLUDED.record, updated_at = NOW()", table, keyCol, keyCol)
-	var batch pgx.Batch
-
-	// Delete removed keys.
-	for id := range shadow {
-		if _, ok := current[id]; !ok {
-			batch.Queue(deleteSQL, encodePGTextKey(id))
-			delete(shadow, id)
-			if batch.Len() >= pgBatchFlushLimit {
-				if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	// Upsert added or modified keys.
-	for id, val := range current {
-		raw, err := json.Marshal(val)
-		if err != nil {
-			return fmt.Errorf("marshal %s (%s): %w", table, id, err)
-		}
-		if bytes.Equal(raw, []byte("null")) {
-			if _, ok := shadow[id]; ok {
-				batch.Queue(deleteSQL, encodePGTextKey(id))
-				delete(shadow, id)
-				if batch.Len() >= pgBatchFlushLimit {
-					if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
-						return err
-					}
-				}
-			}
-			continue
-		}
-		h := sha256.Sum256(raw)
-		if prev, ok := shadow[id]; ok && prev == h {
-			continue
-		}
-		batch.Queue(upsertSQL, encodePGTextKey(id), sanitizeJSONB(raw))
-		shadow[id] = h
-		if batch.Len() >= pgBatchFlushLimit {
-			if err := flushPGBatch(ctx, tx, &batch, "sync "+table); err != nil {
-				return err
-			}
-		}
-	}
-	return flushPGBatch(ctx, tx, &batch, "sync "+table)
+	return pgutil.SyncEntityMap(ctx, tx, table, keyCol, current, shadow)
 }
 
 func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessionRecord, sh *pgStateShadow) error {
@@ -823,7 +690,7 @@ func syncSessionsInTx(ctx context.Context, tx pgx.Tx, current map[string]*sessio
 
 	var eventBatch pgx.Batch
 	for id, rec := range current {
-		if rec == nil {
+		if rec == nil || rec.eventsLazy {
 			continue
 		}
 		prevEv := sh.sessionEvents[id]
@@ -1028,31 +895,68 @@ func syncReplaysInTx(ctx context.Context, tx pgx.Tx, current map[string]replay, 
 }
 
 func loadEntityMap[T any](ctx context.Context, pool *pgxpool.Pool, table, keyCol string, dest map[string]T, shadow map[string][32]byte) error {
-	rows, err := pool.Query(ctx, fmt.Sprintf("SELECT %s, record FROM %s", keyCol, table))
+	return pgutil.LoadEntityMap(ctx, pool, table, keyCol, dest, shadow)
+}
+
+func (p *pgControlStore) loadSessionEvents(ctx context.Context, sessionID string) ([]Event, map[string]string, error) {
+	rows, err := p.pool.Query(
+		ctx,
+		`SELECT payload_hash, event_json FROM aib_cp_session_events WHERE session_id = $1 ORDER BY sequence`,
+		sessionID,
+	)
 	if err != nil {
-		return fmt.Errorf("query %s: %w", table, err)
+		return nil, nil, fmt.Errorf("query session events %s: %w", sessionID, err)
 	}
 	defer rows.Close()
+	events := make([]Event, 0)
+	hashes := make(map[string]string)
 	for rows.Next() {
-		var rawID string
+		var payloadHash string
 		var raw []byte
-		if err := rows.Scan(&rawID, &raw); err != nil {
-			return fmt.Errorf("scan %s: %w", table, err)
+		if err := rows.Scan(&payloadHash, &raw); err != nil {
+			return nil, nil, err
 		}
-		id := decodePGTextKey(rawID)
-		var val T
-		if err := json.Unmarshal(raw, &val); err != nil {
-			return fmt.Errorf("decode %s (%s): %w", table, id, err)
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return nil, nil, fmt.Errorf("decode event for session %s: %w", sessionID, err)
 		}
-		dest[id] = val
-		// Re-marshal through Go struct so shadow matches syncEntityMap canonical bytes.
-		canon, err := json.Marshal(val)
-		if err != nil {
-			return err
+		events = append(events, ev)
+		if payloadHash != "" {
+			hashes[ev.EventID] = payloadHash
 		}
-		shadow[id] = sha256.Sum256(canon)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return events, hashes, nil
+}
+
+// ensureSessionEventsLoaded hydrates an archived session's cold events from
+// PostgreSQL on demand. Must be called with s.store.mu held.
+func (s *Server) ensureSessionEventsLoaded(record *sessionRecord) error {
+	if record == nil || !record.eventsLazy {
+		return nil
+	}
+	if !s.store.isPG() {
+		record.eventsLazy = false
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	events, hashes, err := s.store.pg.loadSessionEvents(ctx, record.Session.ID)
+	if err != nil {
+		return fmt.Errorf("load archived session events: %w", err)
+	}
+	record.Events = events
+	if record.EventHashes == nil {
+		record.EventHashes = make(map[string]string, len(hashes))
+	}
+	for id, h := range hashes {
+		record.EventHashes[id] = h
+	}
+	record.eventsLazy = false
+	record.lazyEventCount = len(events)
+	return nil
 }
 
 func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, error) {
@@ -1180,9 +1084,18 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 	}
 	sRows.Close()
 
-	eRows, err := p.pool.Query(ctx, `SELECT session_id, payload_hash, event_json FROM aib_cp_session_events ORDER BY session_id, sequence`)
+	// Cold/hot separation: eagerly load events only for active (non-archived) sessions.
+	// Archived sessions stay cold in aib_cp_session_events and hydrate on demand.
+	eRows, err := p.pool.Query(
+		ctx,
+		`SELECT e.session_id, e.payload_hash, e.event_json
+		 FROM aib_cp_session_events e
+		 JOIN aib_cp_sessions s ON s.id = e.session_id
+		 WHERE s.archived_at IS NULL
+		 ORDER BY e.session_id, e.sequence`,
+	)
 	if err != nil {
-		return state{}, nil, fmt.Errorf("query aib_cp_session_events: %w", err)
+		return state{}, nil, fmt.Errorf("query active aib_cp_session_events: %w", err)
 	}
 	for eRows.Next() {
 		var sid, payloadHash string
@@ -1211,17 +1124,65 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 	}
 	eRows.Close()
 
+	// Aggregate metadata for archived sessions so listSessions stays O(1) without hydrating cold events.
+	type archivedEventStats struct {
+		count         int
+		lastSeq       int64
+		lastResultSeq int64
+	}
+	archivedStats := map[string]archivedEventStats{}
+	aRows, err := p.pool.Query(
+		ctx,
+		`SELECT e.session_id,
+		        COUNT(*)::int,
+		        COALESCE(MAX(e.sequence), 0),
+		        COALESCE(MAX(e.sequence) FILTER (
+		          WHERE e.event_json->>'type' IN ('assistant_delta','assistant_message','tool_result','error')
+		        ), 0)
+		 FROM aib_cp_session_events e
+		 JOIN aib_cp_sessions s ON s.id = e.session_id
+		 WHERE s.archived_at IS NOT NULL
+		 GROUP BY e.session_id`,
+	)
+	if err != nil {
+		return state{}, nil, fmt.Errorf("query archived session event summary: %w", err)
+	}
+	for aRows.Next() {
+		var sid string
+		var stats archivedEventStats
+		if err := aRows.Scan(&sid, &stats.count, &stats.lastSeq, &stats.lastResultSeq); err != nil {
+			aRows.Close()
+			return state{}, nil, err
+		}
+		archivedStats[sid] = stats
+	}
+	if err := aRows.Err(); err != nil {
+		aRows.Close()
+		return state{}, nil, err
+	}
+	aRows.Close()
+
 	for id, rec := range st.Sessions {
+		if rec.Session.ArchivedAt != nil {
+			stats := archivedStats[id]
+			if stats.count > 0 {
+				rec.eventsLazy = true
+				rec.lazyEventCount = stats.count
+				rec.lazyLastResultSeq = stats.lastResultSeq
+			}
+			sh.sessionEvents[id] = pgSessionEventState{count: stats.count, lastSeq: stats.lastSeq}
+		} else {
+			var lastSeq int64
+			if len(rec.Events) > 0 {
+				lastSeq = rec.Events[len(rec.Events)-1].Sequence
+			}
+			sh.sessionEvents[id] = pgSessionEventState{count: len(rec.Events), lastSeq: lastSeq}
+		}
 		_, metaHash, err := encodeSessionMeta(rec)
 		if err != nil {
 			return state{}, nil, err
 		}
 		sh.sessionMeta[id] = metaHash
-		var lastSeq int64
-		if len(rec.Events) > 0 {
-			lastSeq = rec.Events[len(rec.Events)-1].Sequence
-		}
-		sh.sessionEvents[id] = pgSessionEventState{count: len(rec.Events), lastSeq: lastSeq}
 	}
 
 	// Load resident message changes.
@@ -1283,6 +1244,15 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 		return state{}, nil, err
 	}
 	cRows.Close()
+
+	// Prune expired non-tombstone idempotency replays before loading into RAM
+	// (410 tombstones are preserved permanently for deleted remote sessions).
+	replayCutoff := time.Now().UTC().Add(-pgReplayRetention)
+	if tag, err := p.pool.Exec(ctx, `DELETE FROM aib_cp_replays WHERE status <> 410 AND created_at < $1`, replayCutoff); err != nil {
+		return state{}, nil, fmt.Errorf("prune expired aib_cp_replays: %w", err)
+	} else if tag.RowsAffected() > 0 {
+		slog.Info("pruned expired control-plane idempotency replays", "count", tag.RowsAffected())
+	}
 
 	// Load replays.
 	rRows, err := p.pool.Query(ctx, `SELECT replay_key, owner_id, request_hash, status, response FROM aib_cp_replays`)

@@ -22,13 +22,14 @@ import (
 const maxStateBytes = 64 << 20
 
 type store struct {
-	mu      sync.Mutex
-	path    string
-	lock    *os.File
-	state   state
-	cipher  cipher.AEAD
-	keyring *masterKeyring
-	pg      *pgControlStore
+	mu       sync.Mutex
+	path     string
+	lock     *os.File
+	state    state
+	cipher   cipher.AEAD
+	keyring  *masterKeyring
+	pg       *pgControlStore
+	onCommit func(previous, next state)
 }
 
 func openStore(path, adminToken string) (*store, error) {
@@ -282,7 +283,14 @@ func validateState(s state) error {
 				return errors.New("invalid persisted native configuration state")
 			}
 		}
-		if r == nil || r.Session.ID != id || !safeID(id) || s.Machines[r.Session.MachineID] == nil || !validStatus(r.Session.Status) || !safeID(r.Session.HarnessID) || !safeID(r.InstanceID) || !label(r.Session.Title, 256) || !label(r.Session.Cwd, 4096) || r.Session.CreatedAt.IsZero() || r.Session.UpdatedAt.IsZero() || r.Events == nil || r.EventHashes == nil || r.PendingPermissions == nil || len(r.EventHashes) < len(r.Events) || len(r.EventHashes)-len(r.Events) > maxCatalogEventsPerSession {
+		if r == nil || r.Session.ID != id || !safeID(id) || s.Machines[r.Session.MachineID] == nil || !validStatus(r.Session.Status) || !safeID(r.Session.HarnessID) || !safeID(r.InstanceID) || !label(r.Session.Title, 256) || !label(r.Session.Cwd, 4096) || r.Session.CreatedAt.IsZero() || r.Session.UpdatedAt.IsZero() || r.Events == nil || r.EventHashes == nil || r.PendingPermissions == nil {
+			return errors.New("invalid session record")
+		}
+		if r.eventsLazy {
+			if len(r.Events) != 0 || r.lazyEventCount < 0 || len(r.EventHashes) > maxCatalogEventsPerSession {
+				return errors.New("invalid lazy session record")
+			}
+		} else if len(r.EventHashes) < len(r.Events) || len(r.EventHashes)-len(r.Events) > maxCatalogEventsPerSession {
 			return errors.New("invalid session record")
 		}
 		if r.CatalogOpenID != "" && !safeID(r.CatalogOpenID) || r.CatalogGen > catalogGeneration(&s, r.Session.MachineID, r.Session.HarnessID) {
@@ -449,6 +457,9 @@ func (s *store) savePG(next state) error {
 	}
 	previous := s.state
 	s.state = next
+	if s.onCommit != nil {
+		s.onCommit(previous, next)
+	}
 	return s.cleanupRemovedSessionArchives(previous, next)
 }
 
@@ -501,6 +512,9 @@ func (s *store) saveFile(next state, data []byte) error {
 	// subsequent directory durability barrier reports an I/O failure.
 	previous := s.state
 	s.state = next
+	if s.onCommit != nil {
+		s.onCommit(previous, next)
+	}
 	if err := s.cleanupRemovedSessionArchives(previous, next); err != nil {
 		return err
 	}

@@ -228,6 +228,23 @@ type sessionRecord struct {
 	MessageOutbox             []SessionMessageOutbox           `json:"messageOutbox,omitempty"`
 	Events                    []Event                          `json:"events"`
 	EventHashes               map[string]string                `json:"eventHashes"`
+
+	// Transient cold-storage metadata (PG mode only, never serialized to JSON).
+	// When eventsLazy is true, archived session events remain in PostgreSQL
+	// aib_cp_session_events and are hydrated on demand via ensureSessionEventsLoaded.
+	eventsLazy        bool
+	lazyEventCount    int
+	lazyLastResultSeq int64
+}
+
+func (r *sessionRecord) eventCount() int {
+	if r == nil {
+		return 0
+	}
+	if r.eventsLazy {
+		return r.lazyEventCount
+	}
+	return len(r.Events)
 }
 
 type PermissionOptionMeta struct {

@@ -19,6 +19,10 @@ func (s *Server) emitSessionResourceActivity(record *sessionRecord, activity ses
 	if record == nil {
 		return
 	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		slog.Warn("could not hydrate session for resource activity", "kind", activity.kind, "sessionId", record.Session.ID, "error", err)
+		return
+	}
 	meta := activity.meta
 	if meta == nil {
 		meta = map[string]any{}

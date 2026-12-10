@@ -64,6 +64,9 @@ func (s *Server) events(st *state, r *http.Request, raw []byte) (int, any, error
 	if err != nil {
 		return 0, nil, err
 	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return 0, nil, err
+	}
 	visible := record.Events
 	if share != nil {
 		visible = visibleSessionEvents(record, share.access(record.Session.ID))
@@ -106,6 +109,9 @@ func (s *Server) appendEvents(st *state, r *http.Request, raw []byte) (int, any,
 	}
 	if !sessionRunsOn(record, r.PathValue("id")) {
 		return 0, nil, problem(403, "SESSION_FORBIDDEN", "This session belongs to another machine.")
+	}
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return 0, nil, err
 	}
 	for _, event := range input.Events {
 		incoming := event.IncomingEvent
@@ -431,6 +437,9 @@ func hasPendingNativePermission(record *sessionRecord) bool {
 }
 
 func (s *Server) systemEvent(record *sessionRecord, kind, text string, data map[string]any) error {
+	if err := s.ensureSessionEventsLoaded(record); err != nil {
+		return err
+	}
 	id, err := newID("controller_")
 	if err != nil {
 		return err
