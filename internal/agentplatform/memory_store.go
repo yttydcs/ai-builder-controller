@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // memoryStore owns the private shared-memory domain. It mirrors the personal
@@ -24,6 +26,8 @@ type memoryStore struct {
 	mu        sync.Mutex
 	directory string
 	lock      *os.File
+	pg        *pgxpool.Pool
+	pgShadow  *pgMemoryShadow
 	cipher    cipher.AEAD
 	limits    MemoryLimits
 	state     memoryState
@@ -106,6 +110,7 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 	store := &memoryStore{
 		directory:    directory,
 		lock:         lock,
+		pg:           cfg.pgPool,
 		cipher:       aead,
 		limits:       defaultMemoryLimits(),
 		state:        emptyMemoryState(),
@@ -116,41 +121,35 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 		syncDir:      syncDir,
 	}
 	manifest := filepath.Join(directory, "manifest.json")
-	info, err := os.Lstat(manifest)
 	migrated := false
 	manifestSynced := false
-	if errors.Is(err, os.ErrNotExist) {
-		synced, saveErr := store.save(store.state, store.content, true)
-		if saveErr != nil {
-			return nil, saveErr
+	loadLegacyFile := func() (memoryState, []byte, bool, error) {
+		info, err := os.Lstat(manifest)
+		if errors.Is(err, os.ErrNotExist) {
+			return store.state, nil, false, nil
 		}
-		manifestSynced = synced
-	} else {
 		if err != nil {
-			return nil, err
+			return memoryState{}, nil, false, err
 		}
 		if !info.Mode().IsRegular() || info.Size() > maxMemoryManifest || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-			return nil, errors.New("memory manifest must be a private regular file at most 32MiB")
+			return memoryState{}, nil, false, errors.New("memory manifest must be a private regular file at most 32MiB")
 		}
 		raw, err := os.ReadFile(manifest)
 		if err != nil {
-			return nil, err
+			return memoryState{}, nil, false, err
 		}
 		var header struct {
 			Version int `json:"version"`
 		}
 		if err := json.Unmarshal(raw, &header); err != nil {
-			return nil, fmt.Errorf("invalid memory manifest; existing data was preserved: %w", err)
+			return memoryState{}, nil, false, fmt.Errorf("invalid memory manifest; existing data was preserved: %w", err)
 		}
 		switch header.Version {
 		case memoryManifestVersion:
 			if err := strictDecode(raw, &store.state); err != nil {
-				return nil, fmt.Errorf("invalid memory manifest; existing data was preserved: %w", err)
+				return memoryState{}, nil, false, fmt.Errorf("invalid memory manifest; existing data was preserved: %w", err)
 			}
 		case 1:
-			// Explicit v1 -> v2 migration: preserve every item and token, drop legacy
-			// unencrypted replay receipts, and write an AES-GCM encrypted backup
-			// (with sensitive legacy replays stripped) before replacing manifest.json.
 			var v1 struct {
 				Version int                          `json:"version"`
 				Items   map[string]memoryItemRecord  `json:"items"`
@@ -158,10 +157,10 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 				Replays map[string]json.RawMessage   `json:"replays"`
 			}
 			if err := strictDecode(raw, &v1); err != nil {
-				return nil, fmt.Errorf("invalid v1 memory manifest; existing data was preserved: %w", err)
+				return memoryState{}, nil, false, fmt.Errorf("invalid v1 memory manifest; existing data was preserved: %w", err)
 			}
 			if v1.Items == nil || v1.Tokens == nil {
-				return nil, errors.New("incomplete v1 memory manifest; existing data was preserved")
+				return memoryState{}, nil, false, errors.New("incomplete v1 memory manifest; existing data was preserved")
 			}
 			sanitizedBackup, err := json.Marshal(struct {
 				Version int                          `json:"version"`
@@ -175,32 +174,33 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 				Replays: map[string]memoryReplay{},
 			})
 			if err != nil {
-				return nil, fmt.Errorf("encode sanitized v1 backup: %w", err)
+				return memoryState{}, nil, false, fmt.Errorf("encode sanitized v1 backup: %w", err)
 			}
 			backupName := fmt.Sprintf("manifest.v1-%s.bak.enc", digest(raw)[:16])
 			backupPath := filepath.Join(directory, backupName)
 			if _, statErr := os.Lstat(backupPath); errors.Is(statErr, os.ErrNotExist) {
 				nonce := make([]byte, store.cipher.NonceSize())
 				if _, err := rand.Read(nonce); err != nil {
-					return nil, fmt.Errorf("encrypt v1 backup nonce: %w", err)
+					return memoryState{}, nil, false, fmt.Errorf("encrypt v1 backup nonce: %w", err)
 				}
 				sealedBackup := store.cipher.Seal(nonce, nonce, sanitizedBackup, []byte(backupName))
 				if err := memoryAtomicWrite(directory, backupPath, sealedBackup); err != nil {
-					return nil, fmt.Errorf("backup v1 memory manifest before migration: %w", err)
+					return memoryState{}, nil, false, fmt.Errorf("backup v1 memory manifest before migration: %w", err)
 				}
 				if err := store.syncDirectory(directory); err != nil {
-					return nil, fmt.Errorf("sync v1 memory manifest backup before migration: %w", err)
+					return memoryState{}, nil, false, fmt.Errorf("sync v1 memory manifest backup before migration: %w", err)
 				}
 			}
 			store.state = memoryState{
-				Version: memoryManifestVersion,
-				Items:   v1.Items,
-				Tokens:  v1.Tokens,
-				Replays: map[string]memoryReplay{},
+				Version:   memoryManifestVersion,
+				Libraries: map[string]MemoryLibrary{},
+				Items:     v1.Items,
+				Tokens:    v1.Tokens,
+				Replays:   map[string]memoryReplay{},
 			}
 			migrated = true
 		default:
-			return nil, fmt.Errorf("unsupported memory manifest version %d; existing data was preserved", header.Version)
+			return memoryState{}, nil, false, fmt.Errorf("unsupported memory manifest version %d; existing data was preserved", header.Version)
 		}
 		if store.state.Libraries == nil {
 			store.state.Libraries = map[string]MemoryLibrary{}
@@ -216,13 +216,31 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 			store.state.Tokens[id] = record
 		}
 		if err := store.validate(); err != nil {
+			return memoryState{}, nil, false, err
+		}
+		return store.state, raw, true, nil
+	}
+
+	if cfg.pgPool != nil {
+		if err := store.loadOrMigratePG(cfg.pgPool, loadLegacyFile); err != nil {
 			return nil, err
+		}
+		manifestSynced = true
+	} else {
+		_, _, hasFile, err := loadLegacyFile()
+		if err != nil {
+			return nil, err
+		}
+		if !hasFile {
+			synced, saveErr := store.save(store.state, store.content, true)
+			if saveErr != nil {
+				return nil, saveErr
+			}
+			manifestSynced = synced
 		}
 	}
 	pruned := store.pruneReplays(now())
 	if migrated || pruned {
-		// Startup migration and replay pruning must use the hard 32MiB ceiling so
-		// manifests legitimately occupying the 28..32MiB control reserve still boot.
 		synced, saveErr := store.save(store.state, store.content, true)
 		if saveErr != nil {
 			return nil, saveErr
@@ -232,18 +250,17 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 	if err := store.loadContent(); err != nil {
 		return nil, err
 	}
-	if !manifestSynced {
-		// Establish a durability barrier on the manifest directory before deleting
-		// any unreferenced blobs; a process restart alone does not guarantee that a
-		// previous manifest rename was synced to disk.
-		if err := store.syncDirectory(directory); err != nil {
-			slog.Error("memory manifest directory sync failed on startup; skipping unreferenced blob GC until a durable sync succeeds", "error", err)
-		} else {
-			manifestSynced = true
+	if cfg.pgPool == nil {
+		if !manifestSynced {
+			if err := store.syncDirectory(directory); err != nil {
+				slog.Error("memory manifest directory sync failed on startup; skipping unreferenced blob GC until a durable sync succeeds", "error", err)
+			} else {
+				manifestSynced = true
+			}
 		}
-	}
-	if err := store.recoverFiles(manifestSynced); err != nil {
-		return nil, err
+		if err := store.recoverFiles(manifestSynced); err != nil {
+			return nil, err
+		}
 	}
 	store.reindexAll()
 	store.rebuildTokenIndex()
@@ -489,6 +506,12 @@ func (s *memoryStore) writeBlob(content []byte) (string, error) {
 		return "", err
 	}
 	data := s.cipher.Seal(nonce, nonce, content, []byte(id))
+	if s.pg != nil {
+		if err := s.writeBlobPG(id, data); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
 	blobDir := filepath.Join(s.directory, "blobs")
 	if err := memoryAtomicWrite(blobDir, s.blobPath(id), data); err != nil {
 		return "", err
@@ -503,14 +526,26 @@ func (s *memoryStore) writeBlob(content []byte) (string, error) {
 }
 
 func (s *memoryStore) readBlob(id string, size int, hash string) ([]byte, error) {
-	path := s.blobPath(id)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != s.encryptedSize(size) {
-		return nil, errors.New("memory content is missing or incomplete")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	var raw []byte
+	var err error
+	if s.pg != nil {
+		raw, err = s.readBlobPG(id)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) != s.encryptedSize(size) {
+			return nil, errors.New("memory content is missing or incomplete")
+		}
+	} else {
+		path := s.blobPath(id)
+		info, statErr := os.Lstat(path)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() != s.encryptedSize(size) {
+			return nil, errors.New("memory content is missing or incomplete")
+		}
+		raw, err = os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	n := s.cipher.NonceSize()
 	if len(raw) < n {
@@ -525,6 +560,10 @@ func (s *memoryStore) readBlob(id string, size int, hash string) ([]byte, error)
 
 func (s *memoryStore) removeBlob(id string) {
 	if id == "" {
+		return
+	}
+	if s.pg != nil {
+		s.removeBlobPG(id)
 		return
 	}
 	if err := os.Remove(s.blobPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -591,6 +630,9 @@ func memoryAtomicWrite(directory, target string, data []byte) error {
 // post-rename directory sync fails, save returns (false, nil) so callers keep
 // retired blobs on disk until a future sync or restart recovery runs.
 func (s *memoryStore) save(next memoryState, content map[string]string, control bool) (bool, error) {
+	if s.pg != nil {
+		return s.savePG(next, content)
+	}
 	manifestLimit := memoryOrdinaryManifestMax
 	if control {
 		manifestLimit = maxMemoryManifest

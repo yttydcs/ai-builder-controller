@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Config struct {
@@ -33,6 +35,7 @@ type Config struct {
 	AdminToken                   string
 	PreviousAdminToken           string
 	keyring                      *masterKeyring
+	pgPool                       *pgxpool.Pool
 	AllowedOrigins               []string
 	PublicOrigin                 string
 	AllowInsecureHTTP            bool
@@ -133,6 +136,9 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	cfg.keyring = st.keyring
+	if st.pg != nil {
+		cfg.pgPool = st.pg.pool
+	}
 	resources, err := openResourceStore(cfg)
 	if err != nil {
 		st.close()

@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/net/webdav"
 )
 
@@ -45,6 +46,7 @@ type storageStore struct {
 	replicaFailure  func(string)
 	directory       string
 	lock            *os.File
+	pg              *pgxpool.Pool
 	cipher          cipher.AEAD
 	drivers         map[string]StorageDriver
 	broker          *storageBroker
@@ -113,12 +115,18 @@ func loadStorageStore(cfg Config, dir string, lock *os.File, now func() time.Tim
 	if err != nil {
 		return nil, err
 	}
-	s := &storageStore{directory: dir, lock: lock, cipher: aead, now: now, drivers: storageDrivers(), broker: newStorageBroker(),
+	s := &storageStore{directory: dir, lock: lock, pg: cfg.pgPool, cipher: aead, now: now, drivers: storageDrivers(), broker: newStorageBroker(),
 		http:           &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
 		googleTokenURL: "https://oauth2.googleapis.com/token", googleAPIURL: "https://www.googleapis.com/drive/v3", googleUploadURL: "https://www.googleapis.com/upload/drive/v3",
 		wake: make(chan struct{}, 1), instances: map[string]StorageInstance{}, observations: map[string]storageDeviceObservation{},
 		decisions: map[string]uint64{}, implLocks: map[string]*sync.Mutex{}, trees: map[string]*virtualTree{}, mirrorHashes: map[mirrorHashKey]string{}, repairs: map[string]bool{}}
 	s.registry = storageRegistry{Devices: map[string]storedStorageDevice{}, Policies: map[string]StoragePolicy{}, Implementations: map[string]StorageImplementation{}, Volumes: map[string]StorageVolume{}, Mirrors: map[string]StorageMirror{}}
+	if cfg.pgPool != nil {
+		if err := s.loadOrMigratePG(cfg.pgPool); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "registry.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -150,8 +158,11 @@ func (s *storageStore) close() error {
 	return s.lock.Close()
 }
 
-// saveRegistry runs under mu. In-memory state follows the atomic rename.
+// saveRegistry runs under mu. In-memory state follows the atomic commit.
 func (s *storageStore) saveRegistry(next storageRegistry) error {
+	if s.pg != nil {
+		return s.saveRegistryPG(next)
+	}
 	raw, err := json.Marshal(next)
 	if err != nil {
 		return err

@@ -132,7 +132,7 @@ func pgControlTestDSN(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	adminPool, err := pgxpool.New(ctx, values.DSN)
 	if err != nil {
@@ -140,6 +140,9 @@ func pgControlTestDSN(t *testing.T) string {
 	}
 	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA "%s"`, schemaID)); err != nil {
 		adminPool.Close()
+		if os.Getenv("AIB_TABLE_TEST_CONFIG") == "" {
+			t.Skipf("private local PostgreSQL fixture unreachable: %v", err)
+		}
 		t.Fatalf("create isolated test schema: %v", err)
 	}
 	t.Cleanup(func() {
@@ -226,6 +229,24 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 		"permanent":      true,
 		"unlimitedViews": true,
 	})
+	// Also populate Knowledge Base (memoryStore) and Personal Resources (resourceStore) in file mode.
+	memStatus, memBody := owner.request("POST", "/api/v1/memory/items", map[string]any{
+		"scope":   "global",
+		"title":   "PG Unified Memory Note",
+		"summary": "Migrated from local memory blobs to PostgreSQL",
+		"content": "# Hello PG Memory\n\nEncrypted markdown body persisted in aib_mem_blobs.",
+	})
+	expect(t, memStatus, 201, memBody)
+	memID := memBody["item"].(map[string]any)["id"].(string)
+
+	credStatus, credBody := owner.request("POST", "/api/v1/credentials", map[string]any{
+		"name":   "PG Migrated Credential",
+		"kind":   "token",
+		"secret": "example-migrated-secret-value",
+	})
+	expect(t, credStatus, 201, credBody)
+	credID := credBody["entry"].(map[string]any)["id"].(string)
+
 	if err := f1.server.Close(); err != nil {
 		t.Fatalf("close file-mode server: %v", err)
 	}
@@ -307,10 +328,17 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 	activeServer = nil
 
-	// Phase D: Remove state.json completely, rotate AdminToken, and restart purely from PostgreSQL!
+	// Phase D: Remove local legacy state/memory/resource/storage files completely, rotate AdminToken,
+	// and restart purely from PostgreSQL!
 	if err := os.Remove(statePath); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(statePath+".memories", "manifest.json"))
+	_ = os.RemoveAll(filepath.Join(statePath+".memories", "blobs"))
+	_ = os.Remove(filepath.Join(statePath+".resources", "manifest.json"))
+	_ = os.RemoveAll(filepath.Join(statePath+".resources", "blobs"))
+	_ = os.Remove(filepath.Join(statePath+".storage", "registry.json"))
+
 	f3 := newFixtureWithCfg(Config{
 		StateFile:          statePath,
 		AdminToken:         tokenV2,
@@ -337,5 +365,31 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	}
 	if f3.server.store.state.Sessions[sArchive] != nil {
 		t.Fatal("deleted archived session reappeared after PG restart")
+	}
+
+	// Verify Knowledge Base item & decrypted Markdown body survived purely from PG after AdminToken rotation.
+	owner3 := &accountClient{f: f3, userID: owner.userID, cookie: owner.cookie, csrf: owner.csrf}
+	mStatus, mBody := owner3.request("GET", "/api/v1/memory/items/"+memID, nil)
+	expect(t, mStatus, 200, mBody)
+	if !strings.Contains(mBody["item"].(map[string]any)["content"].(string), "aib_mem_blobs") {
+		t.Fatalf("unexpected memory content after PG restart: %+v", mBody)
+	}
+
+	// Verify Personal Resource credential survived purely from PG after AdminToken rotation.
+	cStatus, cBody := owner3.request("GET", "/api/v1/credentials", nil)
+	expect(t, cStatus, 200, cBody)
+	entries, _ := cBody["entries"].([]any)
+	foundCred := false
+	for _, item := range entries {
+		if m, ok := item.(map[string]any); ok && m["id"] == credID {
+			foundCred = true
+			break
+		}
+	}
+	if !foundCred {
+		t.Fatalf("migrated credential %s missing after PG restart: %+v", credID, cBody)
+	}
+	if f3.server.storage.pg == nil {
+		t.Fatal("expected storageStore to remain PostgreSQL-backed after restart")
 	}
 }

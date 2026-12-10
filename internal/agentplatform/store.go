@@ -90,7 +90,7 @@ func openStoreWithConfig(cfg Config) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := kr.domainAEAD("ai-builder-idempotency-v1:")
+	aead, err := kr.DomainAEAD("ai-builder-idempotency-v1:")
 	if err != nil {
 		return nil, err
 	}

@@ -12,12 +12,16 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type resourceStore struct {
 	mu        sync.Mutex
 	directory string
 	lock      *os.File
+	pg        *pgxpool.Pool
+	pgShadow  *pgResourceShadow
 	cipher    cipher.AEAD
 	state     resourceState
 	limits    resourceLimits
@@ -66,33 +70,53 @@ func openResourceStore(cfg Config) (*resourceStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := &resourceStore{directory: directory, lock: lock, cipher: aead, limits: limits, readSlots: make(chan struct{}, 2), state: resourceState{AccountPools: map[string]AccountPool{}, AccountHealth: map[string]AccountHealthState{}, Version: 1, Records: map[string]personalResource{}, Replays: map[string]resourceReplay{}}}
+	store := &resourceStore{directory: directory, lock: lock, pg: cfg.pgPool, cipher: aead, limits: limits, readSlots: make(chan struct{}, 2), state: resourceState{AccountPools: map[string]AccountPool{}, AccountHealth: map[string]AccountHealthState{}, Version: 1, Records: map[string]personalResource{}, Replays: map[string]resourceReplay{}}}
 	manifest := filepath.Join(directory, "manifest.json")
-	info, err := os.Lstat(manifest)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := store.save(store.state); err != nil {
-			return nil, err
+	loadLegacyFile := func() (resourceState, []byte, bool, error) {
+		info, err := os.Lstat(manifest)
+		if errors.Is(err, os.ErrNotExist) {
+			return store.state, nil, false, nil
 		}
-	} else {
 		if err != nil {
-			return nil, err
+			return resourceState{}, nil, false, err
 		}
 		if !info.Mode().IsRegular() || info.Size() > maxResourceManifest || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-			return nil, errors.New("resource manifest must be a private regular file at most 16MiB")
+			return resourceState{}, nil, false, errors.New("resource manifest must be a private regular file at most 16MiB")
 		}
 		raw, err := os.ReadFile(manifest)
 		if err != nil {
-			return nil, err
+			return resourceState{}, nil, false, err
 		}
 		if err := strictDecode(raw, &store.state); err != nil {
-			return nil, fmt.Errorf("invalid resource manifest; existing data was preserved: %w", err)
+			return resourceState{}, nil, false, fmt.Errorf("invalid resource manifest; existing data was preserved: %w", err)
 		}
-		if err := store.validate(); err != nil {
+		// Validate against legacy on-disk blobs prior to PG import.
+		savedPG := store.pg
+		store.pg = nil
+		valErr := store.validate()
+		store.pg = savedPG
+		if valErr != nil {
+			return resourceState{}, nil, false, valErr
+		}
+		return store.state, raw, true, nil
+	}
+	if cfg.pgPool != nil {
+		if err := store.loadOrMigratePG(cfg.pgPool, loadLegacyFile); err != nil {
 			return nil, err
 		}
-	}
-	if err := store.recoverFiles(); err != nil {
-		return nil, err
+	} else {
+		_, _, hasFile, err := loadLegacyFile()
+		if err != nil {
+			return nil, err
+		}
+		if !hasFile {
+			if err := store.save(store.state); err != nil {
+				return nil, err
+			}
+		}
+		if err := store.recoverFiles(); err != nil {
+			return nil, err
+		}
 	}
 	success = true
 	return store, nil
@@ -148,6 +172,14 @@ func (s *resourceStore) validate() error {
 	if s.state.Version != 1 || s.state.Records == nil || s.state.Replays == nil || len(s.state.Records) > maximumResources || len(s.state.Replays) > maximumResourceReplays {
 		return errors.New("unsupported or incomplete resource manifest; existing data was preserved")
 	}
+	var pgBlobSizes map[string]int64
+	if s.pg != nil {
+		var err error
+		pgBlobSizes, err = s.blobSizesPG()
+		if err != nil {
+			return fmt.Errorf("inspect PostgreSQL resource blobs: %w", err)
+		}
+	}
 	integrations := map[string]bool{}
 	for id, record := range s.state.Records {
 		if record.ID != id || !safeID(id) || !safeID(record.OwnerID) || record.StorageBinding == nil && (!safeID(record.BlobID) || !validHash(record.Hash)) || record.Size < 0 || record.Version < 1 || record.CreatedAt.IsZero() || record.UpdatedAt.IsZero() || record.UpdatedAt.Before(record.CreatedAt) || record.SessionID != "" && !safeID(record.SessionID) {
@@ -187,9 +219,16 @@ func (s *resourceStore) validate() error {
 			}
 			integrations[key] = true
 		}
-		info, err := os.Lstat(s.blobPath(record.BlobID))
-		if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size+int64(s.cipher.NonceSize()+s.cipher.Overhead()) {
-			return errors.New("a referenced resource blob is missing or incomplete; restore a consistent resource backup")
+		expectedSize := record.Size + int64(s.cipher.NonceSize()+s.cipher.Overhead())
+		if s.pg != nil {
+			if sz, ok := pgBlobSizes[record.BlobID]; !ok || sz != expectedSize {
+				return errors.New("a referenced resource blob is missing or incomplete; restore a consistent resource backup")
+			}
+		} else {
+			info, err := os.Lstat(s.blobPath(record.BlobID))
+			if err != nil || !info.Mode().IsRegular() || info.Size() != expectedSize {
+				return errors.New("a referenced resource blob is missing or incomplete; restore a consistent resource backup")
+			}
 		}
 	}
 	for _, record := range s.state.Records {
@@ -260,6 +299,9 @@ func (s *resourceStore) writeBlob(id string, content []byte) error {
 		return err
 	}
 	data := s.cipher.Seal(nonce, nonce, content, []byte(id))
+	if s.pg != nil {
+		return s.writeBlobPG(id, data)
+	}
 	if err := resourceAtomicWrite(filepath.Join(s.directory, "blobs"), s.blobPath(id), data); err != nil {
 		return err
 	}
@@ -275,13 +317,26 @@ func (s *resourceStore) writeBlob(id string, content []byte) error {
 }
 
 func (s *resourceStore) readBlob(record personalResource) ([]byte, error) {
-	info, err := os.Lstat(s.blobPath(record.BlobID))
-	if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size+int64(s.cipher.NonceSize()+s.cipher.Overhead()) {
-		return nil, errors.New("resource content is missing or incomplete")
-	}
-	raw, err := os.ReadFile(s.blobPath(record.BlobID))
-	if err != nil {
-		return nil, err
+	expectedSize := record.Size + int64(s.cipher.NonceSize()+s.cipher.Overhead())
+	var raw []byte
+	var err error
+	if s.pg != nil {
+		raw, err = s.readBlobPG(record.BlobID)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) != expectedSize {
+			return nil, errors.New("resource content is missing or incomplete")
+		}
+	} else {
+		info, statErr := os.Lstat(s.blobPath(record.BlobID))
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() != expectedSize {
+			return nil, errors.New("resource content is missing or incomplete")
+		}
+		raw, err = os.ReadFile(s.blobPath(record.BlobID))
+		if err != nil {
+			return nil, err
+		}
 	}
 	n := s.cipher.NonceSize()
 	if len(raw) < n {
@@ -320,6 +375,9 @@ func resourceAtomicWrite(directory, target string, data []byte) error {
 }
 
 func (s *resourceStore) save(next resourceState) error {
+	if s.pg != nil {
+		return s.savePG(next)
+	}
 	raw, err := json.Marshal(next)
 	if err != nil {
 		return err
@@ -358,6 +416,10 @@ func (s *resourceStore) removeUnreferenced(id string) {
 		if record.BlobID == id {
 			return
 		}
+	}
+	if s.pg != nil {
+		s.removeBlobPG(id)
+		return
 	}
 	if err := os.Remove(s.blobPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		slog.Warn("resource blob cleanup pending; restart will retry", "error", err)
