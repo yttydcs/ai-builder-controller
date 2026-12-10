@@ -241,11 +241,11 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 
 	credStatus, credBody := owner.request("POST", "/api/v1/credentials", map[string]any{
 		"name":   "PG Migrated Credential",
-		"kind":   "token",
+		"type":   "password",
 		"secret": "example-migrated-secret-value",
 	})
 	expect(t, credStatus, 201, credBody)
-	credID := credBody["entry"].(map[string]any)["id"].(string)
+	credID := credBody["credential"].(map[string]any)["id"].(string)
 
 	if err := f1.server.Close(); err != nil {
 		t.Fatalf("close file-mode server: %v", err)
@@ -378,7 +378,7 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	// Verify Personal Resource credential survived purely from PG after AdminToken rotation.
 	cStatus, cBody := owner3.request("GET", "/api/v1/credentials", nil)
 	expect(t, cStatus, 200, cBody)
-	entries, _ := cBody["entries"].([]any)
+	entries, _ := cBody["credentials"].([]any)
 	foundCred := false
 	for _, item := range entries {
 		if m, ok := item.(map[string]any); ok && m["id"] == credID {
