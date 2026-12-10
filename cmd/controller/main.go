@@ -60,7 +60,7 @@ func run() error {
 			resourceBytes[name] = value
 		}
 	}
-	config := agentplatform.Config{StateFile: os.Getenv("AI_BUILDER_STATE_FILE"), AdminToken: os.Getenv("AI_BUILDER_ADMIN_TOKEN"), AllowedOrigins: origins, PublicOrigin: os.Getenv("AI_BUILDER_PUBLIC_ORIGIN"), AllowInsecureHTTP: allowInsecure, ResourceDirectory: os.Getenv("AI_BUILDER_RESOURCE_DIR"), MemoryDirectory: os.Getenv("AI_BUILDER_MEMORY_DIR"), MaxAssetBytes: resourceBytes["AI_BUILDER_MAX_ASSET_BYTES"], MaxConfigurationBytes: resourceBytes["AI_BUILDER_MAX_CONFIGURATION_BYTES"], MaxAccountResourceBytes: resourceBytes["AI_BUILDER_MAX_ACCOUNT_RESOURCE_BYTES"]}
+	config := agentplatform.Config{StateFile: os.Getenv("AI_BUILDER_STATE_FILE"), AdminToken: os.Getenv("AI_BUILDER_ADMIN_TOKEN"), PreviousAdminToken: os.Getenv("AI_BUILDER_PREVIOUS_ADMIN_TOKEN"), AllowedOrigins: origins, PublicOrigin: os.Getenv("AI_BUILDER_PUBLIC_ORIGIN"), AllowInsecureHTTP: allowInsecure, ResourceDirectory: os.Getenv("AI_BUILDER_RESOURCE_DIR"), MemoryDirectory: os.Getenv("AI_BUILDER_MEMORY_DIR"), MaxAssetBytes: resourceBytes["AI_BUILDER_MAX_ASSET_BYTES"], MaxConfigurationBytes: resourceBytes["AI_BUILDER_MAX_CONFIGURATION_BYTES"], MaxAccountResourceBytes: resourceBytes["AI_BUILDER_MAX_ACCOUNT_RESOURCE_BYTES"]}
 	config.StorageDirectory = os.Getenv("AI_BUILDER_STORAGE_DIR")
 	officialRepo := strings.TrimSpace(os.Getenv("AI_BUILDER_OFFICIAL_SKILLS_REPO"))
 	if officialRepo == "" {

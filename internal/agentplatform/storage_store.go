@@ -2,10 +2,8 @@ package agentplatform
 
 import (
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,12 +109,7 @@ func loadStorageStore(cfg Config, dir string, lock *os.File, now func() time.Tim
 	if err := lockFile(lock); err != nil {
 		return nil, err
 	}
-	key := sha256.Sum256([]byte("ai-builder-storage-v1:" + cfg.AdminToken))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := resolveDomainAEAD(cfg, "ai-builder-storage-v1:")
 	if err != nil {
 		return nil, err
 	}

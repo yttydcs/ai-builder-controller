@@ -2,7 +2,7 @@ package agentplatform
 
 import (
 	"bytes"
-	"crypto/aes"
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,19 +16,27 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 const maxStateBytes = 64 << 20
 
 type store struct {
-	mu     sync.Mutex
-	path   string
-	lock   *os.File
-	state  state
-	cipher cipher.AEAD
+	mu      sync.Mutex
+	path    string
+	lock    *os.File
+	state   state
+	cipher  cipher.AEAD
+	keyring *masterKeyring
+	pg      *pgControlStore
 }
 
 func openStore(path, adminToken string) (*store, error) {
+	return openStoreWithConfig(Config{StateFile: path, AdminToken: adminToken})
+}
+
+func openStoreWithConfig(cfg Config) (*store, error) {
+	path := cfg.StateFile
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("AI_BUILDER_STATE_FILE must be an absolute path")
 	}
@@ -43,83 +51,132 @@ func openStore(path, adminToken string) (*store, error) {
 		lock.Close()
 		return nil, fmt.Errorf("state already owned by another controller: %w", err)
 	}
+	var pg *pgControlStore
 	success := false
 	defer func() {
 		if !success {
+			if pg != nil {
+				pg.close()
+			}
 			lock.Close()
 		}
 	}()
-	key := sha256.Sum256([]byte("ai-builder-idempotency-v1:" + adminToken))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
+
+	now := time.Now
+	if cfg.Now != nil {
+		now = cfg.Now
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	s := &store{path: path, lock: lock, state: emptyState(), cipher: aead}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		success = true
-		return s, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("inspect state: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxStateBytes {
-		return nil, errors.New("state must be a regular file at most 64 MiB; existing data was not changed")
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("state file permissions must be 0600; existing data was not changed")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read state: %w", err)
-	}
-	var loaded state
-	if err := json.Unmarshal(data, &loaded); err != nil {
-		return nil, fmt.Errorf("invalid state; existing data was not changed: %w", err)
-	}
-	if err := validateState(loaded); err != nil {
-		return nil, fmt.Errorf("invalid state; existing data was not changed: %w", err)
-	}
-	if loaded.Version < 3 {
-		next := loaded
-		if loaded.Version == 1 {
-			next, err = migrateLegacy(loaded)
-			if err != nil {
-				return nil, fmt.Errorf("migrate legacy state: %w", err)
-			}
-		}
-		next.Version = 3
-		if err := validateState(next); err != nil {
-			return nil, fmt.Errorf("invalid migrated state: %w", err)
-		}
-		if err := backupStateVersion(path, data, loaded.Version); err != nil {
-			return nil, err
-		}
-		encoded, err := json.Marshal(next)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if cfg.PostgresDSN != "" {
+		pg, err = openPGControlStore(ctx, cfg.PostgresDSN)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.save(next, encoded); err != nil {
-			return nil, fmt.Errorf("persist migrated state: %w", err)
+	}
+
+	var pgPool = (*pgControlStore)(nil)
+	if pg != nil {
+		pgPool = pg
+	}
+	var pool = func() *pgControlStore { return pgPool }()
+	var kr *masterKeyring
+	if pool != nil {
+		kr, err = openMasterKeyring(ctx, pool.pool, path, cfg.AdminToken, cfg.PreviousAdminToken, now())
+	} else {
+		kr, err = openMasterKeyring(ctx, nil, path, cfg.AdminToken, cfg.PreviousAdminToken, now())
+	}
+	if err != nil {
+		return nil, err
+	}
+	aead, err := kr.domainAEAD("ai-builder-idempotency-v1:")
+	if err != nil {
+		return nil, err
+	}
+
+	s := &store{path: path, lock: lock, state: emptyState(), cipher: aead, keyring: kr, pg: pg}
+
+	loadLegacyFile := func() (state, []byte, bool, error) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return emptyState(), nil, false, nil
 		}
-		loaded = next
-	}
-	if loaded.SessionShares == nil {
-		loaded.SessionShares = map[string]*sessionShareRecord{}
-	}
-	for _, inv := range loaded.Invitations {
-		if !inv.Invitation.UnlimitedUses && inv.Invitation.MaxUses == 0 {
-			inv.Invitation.MaxUses = 1
-			if inv.Invitation.UsedAt != nil && inv.Invitation.UsedCount == 0 {
-				inv.Invitation.UsedCount = 1
+		if err != nil {
+			return state{}, nil, false, fmt.Errorf("inspect state: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxStateBytes {
+			return state{}, nil, false, errors.New("state must be a regular file at most 64 MiB; existing data was not changed")
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+			return state{}, nil, false, errors.New("state file permissions must be 0600; existing data was not changed")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return state{}, nil, false, fmt.Errorf("read state: %w", err)
+		}
+		var loaded state
+		if err := json.Unmarshal(data, &loaded); err != nil {
+			return state{}, nil, false, fmt.Errorf("invalid state; existing data was not changed: %w", err)
+		}
+		if err := validateState(loaded); err != nil {
+			return state{}, nil, false, fmt.Errorf("invalid state; existing data was not changed: %w", err)
+		}
+		if loaded.Version < 3 {
+			next := loaded
+			if loaded.Version == 1 {
+				next, err = migrateLegacy(loaded)
+				if err != nil {
+					return state{}, nil, false, fmt.Errorf("migrate legacy state: %w", err)
+				}
+			}
+			next.Version = 3
+			if err := validateState(next); err != nil {
+				return state{}, nil, false, fmt.Errorf("invalid migrated state: %w", err)
+			}
+			if err := backupStateVersion(path, data, loaded.Version); err != nil {
+				return state{}, nil, false, err
+			}
+			if pg == nil {
+				encoded, err := json.Marshal(next)
+				if err != nil {
+					return state{}, nil, false, err
+				}
+				if err := s.saveFile(next, encoded); err != nil {
+					return state{}, nil, false, fmt.Errorf("persist migrated state: %w", err)
+				}
+			}
+			loaded = next
+		}
+		if loaded.SessionShares == nil {
+			loaded.SessionShares = map[string]*sessionShareRecord{}
+		}
+		for _, inv := range loaded.Invitations {
+			if !inv.Invitation.UnlimitedUses && inv.Invitation.MaxUses == 0 {
+				inv.Invitation.MaxUses = 1
+				if inv.Invitation.UsedAt != nil && inv.Invitation.UsedCount == 0 {
+					inv.Invitation.UsedCount = 1
+				}
 			}
 		}
+		return loaded, data, true, nil
 	}
-	s.state = loaded
+
+	if pg != nil {
+		loaded, err := pg.loadOrMigrate(ctx, path, loadLegacyFile)
+		if err != nil {
+			return nil, err
+		}
+		s.state = loaded
+	} else {
+		loaded, _, found, err := loadLegacyFile()
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			s.state = loaded
+		}
+	}
 	success = true
 	return s, nil
 }
@@ -288,7 +345,17 @@ func validateState(s state) error {
 			arch, _ := payload["arch"].(string)
 			_, idle := payload["requireIdle"].(bool)
 			_, force := payload["force"].(bool)
-			if c.Command.SessionID != "" || len(payload) != 7 || !validNodeReleaseVersion(version) || !validHash(checksum) ||
+			sig, hasSig := payload["signature"]
+			sigValid := !hasSig
+			if hasSig {
+				sigStr, ok := sig.(string)
+				sigValid = ok && validEd25519Signature(sigStr)
+			}
+			expectedLen := 7
+			if hasSig {
+				expectedLen = 8
+			}
+			if c.Command.SessionID != "" || len(payload) != expectedLen || !sigValid || !validNodeReleaseVersion(version) || !validHash(checksum) ||
 				nodeBinaryNames[osName+"/"+arch] == "" || size <= 0 || size > maxNodeBinaryBytes || size != float64(int64(size)) || !idle || !force {
 				return errors.New("invalid self-update command")
 			}
@@ -338,21 +405,71 @@ func validateState(s state) error {
 	return nil
 }
 
-func (s *store) close() error { return s.lock.Close() }
+func (s *store) close() error {
+	if s.pg != nil {
+		s.pg.close()
+	}
+	return s.lock.Close()
+}
 
-func cloneState(original state) (state, error) {
-	data, err := json.Marshal(original)
+func (s *store) isPG() bool {
+	return s != nil && s.pg != nil
+}
+
+func (s *store) commit(next state, reserveControl bool) error {
+	if s.pg != nil {
+		return s.savePG(next)
+	}
+	limit := 60 << 20
+	if reserveControl {
+		limit = maxStateBytes
+	}
+	encoded, err := json.Marshal(next)
 	if err != nil {
-		return state{}, err
+		return err
 	}
-	var next state
-	if err := json.Unmarshal(data, &next); err != nil {
-		return state{}, err
+	if len(encoded) > limit {
+		return errStateLimit
 	}
-	return next, nil
+	return s.saveFile(next, encoded)
 }
 
 func (s *store) save(next state, data []byte) error {
+	if s.pg != nil {
+		return s.savePG(next)
+	}
+	return s.saveFile(next, data)
+}
+
+func (s *store) savePG(next state) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.pg.commitDiff(ctx, next); err != nil {
+		return err
+	}
+	previous := s.state
+	s.state = next
+	return s.cleanupRemovedSessionArchives(previous, next)
+}
+
+func (s *store) cleanupRemovedSessionArchives(previous, next state) error {
+	for id, record := range previous.Sessions {
+		if next.Sessions[id] == nil || record.Session.ProjectID != "" && previous.Projects[record.Session.ProjectID] != nil && next.Projects[record.Session.ProjectID] == nil {
+			root := s.path + ".sessions"
+			if info, err := os.Lstat(root); err == nil {
+				if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+					return errors.New("archive cleanup refused linked/non-directory root after state commit")
+				}
+				if err := os.RemoveAll(filepath.Join(root, id)); err != nil {
+					return fmt.Errorf("state committed; archive cleanup failed: %w", err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *store) saveFile(next state, data []byte) error {
 	if len(data) > maxStateBytes {
 		return errStateLimit
 	}
@@ -384,18 +501,8 @@ func (s *store) save(next state, data []byte) error {
 	// subsequent directory durability barrier reports an I/O failure.
 	previous := s.state
 	s.state = next
-	for id, record := range previous.Sessions {
-		if next.Sessions[id] == nil || record.Session.ProjectID != "" && previous.Projects[record.Session.ProjectID] != nil && next.Projects[record.Session.ProjectID] == nil {
-			root := s.path + ".sessions"
-			if info, err := os.Lstat(root); err == nil {
-				if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-					return errors.New("archive cleanup refused linked/non-directory root after state commit")
-				}
-				if err := os.RemoveAll(filepath.Join(root, id)); err != nil {
-					return fmt.Errorf("state committed; archive cleanup failed: %w", err)
-				}
-			}
-		}
+	if err := s.cleanupRemovedSessionArchives(previous, next); err != nil {
+		return err
 	}
 	if runtime.GOOS != "windows" {
 		dir, err := os.Open(filepath.Dir(s.path))

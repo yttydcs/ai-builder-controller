@@ -848,11 +848,7 @@ func (s *Server) cleanupDeletedAccountBindings(id string) error {
 	if !changed {
 		return nil
 	}
-	encoded, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	return s.store.save(next, encoded)
+	return s.store.commit(next, true)
 }
 
 // Enforce machine ownership before the generic route's idempotency replay, too.

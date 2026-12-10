@@ -132,14 +132,7 @@ func (s *Server) workspaceQueryHTTP(w http.ResponseWriter, r *http.Request, kind
 			payload["query"], payload["limit"] = input.Query, input.Limit
 		}
 		next.Commands = append(next.Commands, &commandRecord{Command: Command{ID: id, MachineID: m.Machine.ID, Type: kind, Payload: payload, CreatedAt: s.now().UTC()}, InstanceID: m.Machine.InstanceID})
-		encoded, err := json.Marshal(next)
-		if err != nil {
-			return err
-		}
-		if len(encoded) > 60<<20 {
-			return errStateLimit
-		}
-		if err := s.store.save(next, encoded); err != nil {
+		if err := s.store.commit(next, false); err != nil {
 			return err
 		}
 		if s.probeWaiters == nil {
@@ -171,11 +164,7 @@ func (s *Server) workspaceQueryHTTP(w http.ResponseWriter, r *http.Request, kind
 							break
 						}
 					}
-					var raw []byte
-					raw, err = json.Marshal(next)
-					if err == nil {
-						err = s.store.save(next, raw)
-					}
+					err = s.store.commit(next, true)
 				}
 				if err != nil {
 					slog.Error("retire timed-out workspace probe", "error", err)

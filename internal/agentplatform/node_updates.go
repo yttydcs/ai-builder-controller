@@ -93,10 +93,14 @@ func (s *Server) appendNodeUpdate(st *state, m *machineRecord, in nodeUpdateRequ
 	if err != nil {
 		return Command{}, err
 	}
-	command := Command{ID: id, MachineID: m.Machine.ID, Type: "self_update", CreatedAt: s.now().UTC(), Payload: map[string]any{
+	payload := map[string]any{
 		"version": in.Version, "os": m.Machine.OS, "arch": m.Machine.Arch, "sha256": artifact.SHA256,
 		"size": artifact.Size, "requireIdle": st.systemSettings().NodeUpdate.RequireIdle, "force": in.Force,
-	}}
+	}
+	if artifact.Signature != "" {
+		payload["signature"] = artifact.Signature
+	}
+	command := Command{ID: id, MachineID: m.Machine.ID, Type: "self_update", CreatedAt: s.now().UTC(), Payload: payload}
 	st.Commands = append(st.Commands, &commandRecord{Command: command, InstanceID: m.Machine.InstanceID})
 	m.Machine.UpdateStatus, m.Machine.UpdateTargetVersion, m.Machine.UpdateError = "pending", in.Version, ""
 	return command, nil

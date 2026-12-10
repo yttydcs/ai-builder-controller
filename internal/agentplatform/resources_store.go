@@ -1,10 +1,8 @@
 package agentplatform
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,12 +62,7 @@ func openResourceStore(cfg Config) (*resourceStore, error) {
 			lock.Close()
 		}
 	}()
-	key := sha256.Sum256([]byte("ai-builder-personal-resources-v1:" + cfg.AdminToken))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := resolveDomainAEAD(cfg, "ai-builder-personal-resources-v1:")
 	if err != nil {
 		return nil, err
 	}

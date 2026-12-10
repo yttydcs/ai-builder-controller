@@ -1,10 +1,8 @@
 package agentplatform
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,12 +95,7 @@ func openMemoryStoreWithSync(cfg Config, syncDir func(path string) error) (*memo
 			lock.Close()
 		}
 	}()
-	key := sha256.Sum256([]byte("ai-builder-memories-v1:" + cfg.AdminToken))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := resolveDomainAEAD(cfg, "ai-builder-memories-v1:")
 	if err != nil {
 		return nil, err
 	}

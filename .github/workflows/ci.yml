@@ -82,7 +82,7 @@ jobs:
       - name: Run data-plane integration tests with race detector
         run: |
           go test -race -v ./internal/agentplatform \
-            -run '^(TestTable|TestTables|TestNASTable|TestNASReviewTable|TestNASMessages|TestNASScript|TestNASResourceActivity)' \
+            -run '^(TestTable|TestTables|TestNASTable|TestNASReviewTable|TestNASMessages|TestNASScript|TestNASResourceActivity|TestControlPlanePG|TestEnvelopeCrypto)' \
             -count=1 -timeout=10m
 
   build-binaries:

@@ -27,14 +27,7 @@ func (s *Server) notifyRuntimeChanged() {
 	}
 }
 func (s *Server) saveRuntimeState(next state) error {
-	encoded, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	if len(encoded) > 60<<20 {
-		return errStateLimit
-	}
-	if err := s.store.save(next, encoded); err != nil {
+	if err := s.store.commit(next, false); err != nil {
 		return err
 	}
 	s.notifyRuntimeChanged()

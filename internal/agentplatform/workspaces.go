@@ -1,7 +1,6 @@
 package agentplatform
 
 import (
-	"encoding/json"
 	"net/http"
 	"regexp"
 	"strings"
@@ -644,12 +643,5 @@ func (s *Server) workspaceRoutes() {
 }
 
 func workspaceSave(st *state, s *Server) error {
-	data, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	if len(data) > 60<<20 {
-		return errStateLimit
-	}
-	return s.store.save(*st, data)
+	return s.store.commit(*st, false)
 }

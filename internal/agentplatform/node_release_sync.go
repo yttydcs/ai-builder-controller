@@ -168,11 +168,7 @@ func (s *Server) checkAndSyncNodeRelease(ctx context.Context) error {
 	}
 	next := s.store.state
 	next.SystemSettings = &current
-	encoded, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	return s.store.save(next, encoded)
+	return s.store.commit(next, true)
 }
 
 func (s *Server) checkUpstreamNodeRelease(ctx context.Context, settings NodeUpdateSettings) (nodeRelease, error) {

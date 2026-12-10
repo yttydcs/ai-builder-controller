@@ -1,7 +1,6 @@
 package agentplatform
 
 import (
-	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
@@ -308,14 +307,7 @@ func (s *Server) unbindMemoryLibrary(id string) error {
 		s.authGeneration.Add(1)
 		return nil
 	}
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxStateBytes {
-		return errStateLimit
-	}
-	if err := s.store.save(next, raw); err != nil {
+	if err := s.store.commit(next, true); err != nil {
 		return err
 	}
 	s.authGeneration.Add(1)

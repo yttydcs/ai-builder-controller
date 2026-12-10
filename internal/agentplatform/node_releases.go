@@ -24,9 +24,18 @@ var nodeBinaryNames = map[string]string{
 }
 
 type nodeArtifact struct {
-	Filename string `json:"filename"`
-	Size     int64  `json:"size"`
-	SHA256   string `json:"sha256"`
+	Filename  string `json:"filename"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature,omitempty"`
+}
+
+func validEd25519Signature(value string) bool {
+	if len(value) != 128 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 type nodeRelease struct {
@@ -100,7 +109,8 @@ func (s *Server) readNodeRelease(version string) (nodeRelease, error) {
 	}
 	for platform, artifact := range release.Artifacts {
 		if nodeBinaryNames[platform] == "" || artifact.Filename != nodeBinaryNames[platform] ||
-			artifact.Size <= 0 || artifact.Size > maxNodeBinaryBytes || !validHash(artifact.SHA256) {
+			artifact.Size <= 0 || artifact.Size > maxNodeBinaryBytes || !validHash(artifact.SHA256) ||
+			(artifact.Signature != "" && !validEd25519Signature(artifact.Signature)) {
 			return release, errors.New("invalid node release artifact metadata")
 		}
 	}
@@ -263,6 +273,13 @@ func (s *Server) uploadNodeRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	artifact.Filename = filename
+	if sig := strings.ToLower(strings.TrimSpace(r.FormValue("signature"))); sig != "" {
+		if !validEd25519Signature(sig) {
+			writeError(w, invalid("signature must be a 128-character hex Ed25519 signature."))
+			return
+		}
+		artifact.Signature = sig
+	}
 	release, err := s.publishNodeRelease(stage, nodeRelease{Version: version, Channel: nodeReleaseChannel(version), Source: "upload", Artifacts: map[string]nodeArtifact{platform: artifact}})
 	if err != nil {
 		writeError(w, err)
@@ -349,6 +366,9 @@ func (s *Server) downloadNodeRelease(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Checksum-SHA256", artifact.SHA256)
+	if artifact.Signature != "" {
+		w.Header().Set("X-Signature-Ed25519", artifact.Signature)
+	}
 	http.ServeContent(w, r, artifact.Filename, time.Time{}, file)
 }
 
@@ -362,11 +382,7 @@ func (s *Server) noteNodeDownload(id, version, platform string) error {
 		return err
 	}
 	next.Machines[id].Machine.UpdateStatus = "downloading"
-	data, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	if err := s.store.save(next, data); err != nil {
+	if err := s.store.commit(next, true); err != nil {
 		slog.Error("persist Node download status", "error", err)
 		return err
 	}

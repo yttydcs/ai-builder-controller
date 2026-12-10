@@ -168,14 +168,7 @@ func (s *Server) remoteCommitLocked(change func(*state) error) error {
 	if err = validateRemoteState(next); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	if len(raw) > 60<<20 {
-		return errStateLimit
-	}
-	return s.store.save(next, raw)
+	return s.store.commit(next, false)
 }
 func (s *Server) remoteHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := s.remoteTransport(r); err != nil {

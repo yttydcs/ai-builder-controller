@@ -320,14 +320,7 @@ func (s *Server) authBudget(r *http.Request, email string) (func(), error) {
 	}
 }
 func (s *Server) persistIdentity(next state) error {
-	data, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	if len(data) > maxStateBytes {
-		return errStateLimit
-	}
-	return s.store.save(next, data)
+	return s.store.commit(next, true)
 }
 func (s *Server) setAccountCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) error {
 	secure, err := s.cookieSecure(r)

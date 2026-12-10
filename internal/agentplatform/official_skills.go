@@ -219,11 +219,7 @@ func (s *Server) initOfficialSkills(cfg Config) error {
 }
 
 func (s *Server) saveControlStateLocked() error {
-	encoded, err := json.Marshal(s.store.state)
-	if err != nil {
-		return err
-	}
-	return s.store.save(s.store.state, encoded)
+	return s.store.commit(s.store.state, true)
 }
 
 func (s *Server) officialSkillsEnabled() bool {

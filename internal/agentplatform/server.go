@@ -31,6 +31,8 @@ type Config struct {
 	AllowPrivateMessageEndpoints bool
 	StateFile                    string
 	AdminToken                   string
+	PreviousAdminToken           string
+	keyring                      *masterKeyring
 	AllowedOrigins               []string
 	PublicOrigin                 string
 	AllowInsecureHTTP            bool
@@ -126,10 +128,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := openStore(cfg.StateFile, cfg.AdminToken)
+	st, err := openStoreWithConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	cfg.keyring = st.keyring
 	resources, err := openResourceStore(cfg)
 	if err != nil {
 		st.close()
@@ -192,6 +195,13 @@ func NewServer(cfg Config) (*Server, error) {
 		s.tables.messageRowsChanged = s.emitTableMessageChange
 	}
 	if err := s.initOfficialSkills(cfg); err != nil {
+		_ = s.storage.close()
+		s.messages.close()
+		s.scripts.close()
+		s.tables.close()
+		s.poolQuotaCancel()
+		s.remote.close()
+		_ = errors.Join(memories.close(), resources.lock.Close(), st.close())
 		return nil, err
 	}
 	s.tables.startWorker()
@@ -217,7 +227,7 @@ func (s *Server) Close() error {
 	s.poolQuotaWG.Wait()
 	s.remote.close()
 	s.tables.close()
-	return errors.Join(s.storage.close(), s.memories.lock.Close(), s.resources.lock.Close(), s.store.close())
+	return errors.Join(s.storage.close(), s.memories.close(), s.resources.lock.Close(), s.store.close())
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -601,32 +611,40 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 				}
 				next.Replays[replayKey] = replay{OwnerID: actor(r).UserID, RequestHash: requestHash, Status: status, Response: sealed}
 			}
-			limit := maxStateBytes
-			if !usesControlReserve(pattern, raw) {
-				limit = 60 << 20
-			}
-			candidate, err := json.Marshal(next)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			if len(candidate) > limit {
-				writeError(w, errStateLimit)
-				return
-			}
-			if (pattern == "POST /api/v1/machines/{id}/sessions/{sessionId}/events" || pattern == catalogObservationRoute) && reflect.DeepEqual(next, s.store.state) {
-				w.WriteHeader(status)
-				_, _ = w.Write(encoded)
-				return
-			}
 			var previousMachine Machine
 			if pattern == "POST /api/v1/machines/{id}/heartbeat" {
 				previousMachine = s.store.state.Machines[r.PathValue("id")].Machine
 			}
-			if err := s.store.save(next, candidate); err != nil {
-				slog.Error("persist controller transaction", "error", err)
-				writeError(w, err)
-				return
+			if s.store.isPG() {
+				if err := s.store.savePG(next); err != nil {
+					slog.Error("persist controller transaction", "error", err)
+					writeError(w, err)
+					return
+				}
+			} else {
+				limit := maxStateBytes
+				if !usesControlReserve(pattern, raw) {
+					limit = 60 << 20
+				}
+				candidate, err := json.Marshal(next)
+				if err != nil {
+					writeError(w, err)
+					return
+				}
+				if len(candidate) > limit {
+					writeError(w, errStateLimit)
+					return
+				}
+				if (pattern == "POST /api/v1/machines/{id}/sessions/{sessionId}/events" || pattern == catalogObservationRoute) && reflect.DeepEqual(next, s.store.state) {
+					w.WriteHeader(status)
+					_, _ = w.Write(encoded)
+					return
+				}
+				if err := s.store.saveFile(next, candidate); err != nil {
+					slog.Error("persist controller transaction", "error", err)
+					writeError(w, err)
+					return
+				}
 			}
 			if previousMachine.ID != "" && s.store.state.Machines[previousMachine.ID].HiddenClusterID == "" {
 				s.machineRecovered(previousMachine, s.store.state.Machines[previousMachine.ID].Machine)

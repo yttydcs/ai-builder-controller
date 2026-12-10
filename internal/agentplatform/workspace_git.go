@@ -605,14 +605,7 @@ func (s *Server) gitDiffHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		raw, err := json.Marshal(next)
-		if err != nil {
-			return err
-		}
-		if len(raw) > 60<<20 {
-			return errStateLimit
-		}
-		if err := s.store.save(next, raw); err != nil {
+		if err := s.store.commit(next, false); err != nil {
 			return err
 		}
 		if s.diffWaiters == nil {
@@ -642,11 +635,7 @@ func (s *Server) gitDiffHTTP(w http.ResponseWriter, r *http.Request) {
 						break
 					}
 				}
-				var raw []byte
-				raw, err = json.Marshal(next)
-				if err == nil {
-					err = s.store.save(next, raw)
-				}
+				err = s.store.commit(next, true)
 			}
 			if err != nil {
 				slog.Error("retire Git diff waiter", "error", err)
