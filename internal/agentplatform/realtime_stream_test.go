@@ -270,3 +270,99 @@ func TestRealtimeStreamPermissionIsolationAndCookieRevocation(t *testing.T) {
 		t.Fatal("expected Alice's WS connection to be closed after logout")
 	}
 }
+
+func TestRealtimeStreamSuppressesDeltaAndTelemetryOverviewStormsAndScopesUsers(t *testing.T) {
+	f := setup(t)
+	f.server.streamHub.overviewDebounce = 30 * time.Millisecond
+	ts := httptest.NewServer(f.server)
+	defer ts.Close()
+
+	alice := newAccount(f, "alice@example.test", "bootstrap", "")
+	projectID := alice.project("PrivateTeam")
+	inviteToken := alice.invite(projectID, "viewer", "")
+	bob := newAccount(f, "bob@example.test", "register", inviteToken)
+
+	machineID, nodeToken, report := f.machine("linux", 4)
+	sessionID, _ := f.open(machineID, "/work")
+
+	// Connect Alice and Bob both subscribed to overview=true.
+	connA, _, err := dialRealtimeStream(t, ts, http.Header{
+		"Cookie": {alice.cookie.String()},
+		"Origin": {"http://localhost:5173"},
+	})
+	if err != nil {
+		t.Fatalf("dial Alice: %v", err)
+	}
+	defer connA.CloseNow()
+	_ = readStreamFrame(t, connA, 2*time.Second) // ready
+
+	connB, _, err := dialRealtimeStream(t, ts, http.Header{
+		"Cookie": {bob.cookie.String()},
+		"Origin": {"http://localhost:5173"},
+	})
+	if err != nil {
+		t.Fatalf("dial Bob: %v", err)
+	}
+	defer connB.CloseNow()
+	_ = readStreamFrame(t, connB, 2*time.Second) // ready
+
+	writeStreamFrame(t, connA, map[string]any{
+		"type":     "subscribe",
+		"sessions": map[string]int64{sessionID: 0},
+		"overview": true,
+	})
+	_ = readStreamFrame(t, connA, 2*time.Second) // empty initial catchup
+
+	writeStreamFrame(t, connB, map[string]any{
+		"type":     "subscribe",
+		"sessions": map[string]int64{},
+		"overview": true,
+	})
+
+	// 1. Streaming assistant_delta updates Session.UpdatedAt, must push session_events
+	// immediately and emit ZERO overview_changed frames.
+	f.advance(2 * time.Second)
+	f.event(machineID, nodeToken, sessionID, "delta-1", "assistant_delta", map[string]any{"text": "streaming chunk"})
+	evFrame := readStreamFrame(t, connA, 2*time.Second)
+	if evFrame["type"] != "session_events" {
+		t.Fatalf("expected session_events for delta, got %v", evFrame)
+	}
+
+	// 2. Heartbeat with changing Resources telemetry must emit ZERO overview_changed frames.
+	f.advance(5 * time.Second)
+	totalMem := uint64(32 << 30)
+	availMem := uint64(14 << 30)
+	report["resources"] = &MachineResources{
+		LogicalCPUCount:      8,
+		TotalMemoryBytes:     &totalMem,
+		AvailableMemoryBytes: &availMem,
+		SampledAt:            f.now().UTC(),
+	}
+	hbStatus, hbBody := f.request("POST", "/api/v1/machines/"+machineID+"/heartbeat", nodeToken, "", report)
+	expect(t, hbStatus, 200, hbBody)
+
+	// Wait past the 30ms overview debounce window, then send ping -> next frame must be pong
+	// (proving ZERO overview_changed frames were queued without cancelling coder/websocket reads).
+	time.Sleep(100 * time.Millisecond)
+	for name, conn := range map[string]*websocket.Conn{"Alice": connA, "Bob": connB} {
+		writeStreamFrame(t, conn, map[string]any{"type": "ping"})
+		frame := readStreamFrame(t, conn, 2*time.Second)
+		if frame["type"] != "pong" {
+			t.Fatalf("%s unexpectedly received %v instead of pong during delta/telemetry", name, frame)
+		}
+	}
+
+	// 3. Alice opens a new private session -> ONLY Alice receives overview_changed (sessions=true, machines=false);
+	// Bob (who cannot read Alice's private session) receives pong with zero overview_changed frames.
+	_, _ = f.open(machineID, "/work")
+	aliceOverview := readStreamFrame(t, connA, 2*time.Second)
+	if aliceOverview["type"] != "overview_changed" || aliceOverview["sessions"] != true || aliceOverview["machines"] != false {
+		t.Fatalf("expected Alice overview_changed(sessions=true, machines=false), got %v", aliceOverview)
+	}
+	time.Sleep(100 * time.Millisecond)
+	writeStreamFrame(t, connB, map[string]any{"type": "ping"})
+	bobFrame := readStreamFrame(t, connB, 2*time.Second)
+	if bobFrame["type"] != "pong" {
+		t.Fatalf("Bob should not receive overview_changed for Alice's private session, got %v", bobFrame)
+	}
+}

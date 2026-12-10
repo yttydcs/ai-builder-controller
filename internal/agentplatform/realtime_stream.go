@@ -41,9 +41,11 @@ type realtimeStreamClient struct {
 	legacyAdmin    bool
 	authGen        uint64
 	send           chan []byte
-	closeOnce      sync.Once
-	overview       bool
-	sessions       map[string]int64 // sessionID -> last delivered sequence
+	closeOnce       sync.Once
+	overview        bool
+	pendingMachines bool
+	pendingSessions bool
+	sessions        map[string]int64 // sessionID -> last delivered sequence
 }
 
 func (c *realtimeStreamClient) enqueue(payload any) bool {
@@ -90,8 +92,6 @@ type realtimeStreamHub struct {
 	sessionSubs      map[string]map[*realtimeStreamClient]struct{}
 	overviewSubs     map[*realtimeStreamClient]struct{}
 	overviewTimer    *time.Timer
-	pendingMachines  bool
-	pendingSessions  bool
 	overviewDebounce time.Duration
 	clientCount      atomic.Int64
 }
@@ -202,13 +202,8 @@ func (h *realtimeStreamHub) setSubscriptions(c *realtimeStreamClient, sessions m
 	}
 }
 
-func (h *realtimeStreamHub) scheduleOverviewLocked(machines, sessions bool) {
-	if h.closed || (!machines && !sessions) || len(h.overviewSubs) == 0 {
-		return
-	}
-	h.pendingMachines = h.pendingMachines || machines
-	h.pendingSessions = h.pendingSessions || sessions
-	if h.overviewTimer != nil {
+func (h *realtimeStreamHub) ensureOverviewTimerLocked() {
+	if h.closed || h.overviewTimer != nil {
 		return
 	}
 	delay := h.overviewDebounce
@@ -225,31 +220,33 @@ func (h *realtimeStreamHub) flushOverview() {
 		h.mu.Unlock()
 		return
 	}
-	machines := h.pendingMachines
-	sessions := h.pendingSessions
-	h.pendingMachines = false
-	h.pendingSessions = false
 	h.overviewTimer = nil
-	if !machines && !sessions || len(h.overviewSubs) == 0 {
-		h.mu.Unlock()
-		return
+	type pendingNotice struct {
+		client   *realtimeStreamClient
+		machines bool
+		sessions bool
 	}
-	targets := make([]*realtimeStreamClient, 0, len(h.overviewSubs))
+	var notices []pendingNotice
 	for c := range h.overviewSubs {
-		targets = append(targets, c)
+		if !c.pendingMachines && !c.pendingSessions {
+			continue
+		}
+		notices = append(notices, pendingNotice{
+			client:   c,
+			machines: c.pendingMachines,
+			sessions: c.pendingSessions,
+		})
+		c.pendingMachines = false
+		c.pendingSessions = false
 	}
 	h.mu.Unlock()
 
-	data, err := json.Marshal(map[string]any{
-		"type":     "overview_changed",
-		"machines": machines,
-		"sessions": sessions,
-	})
-	if err != nil {
-		return
-	}
-	for _, c := range targets {
-		c.enqueueRaw(data)
+	for _, n := range notices {
+		n.client.enqueue(map[string]any{
+			"type":     "overview_changed",
+			"machines": n.machines,
+			"sessions": n.sessions,
+		})
 	}
 }
 
@@ -326,12 +323,43 @@ func (h *realtimeStreamHub) onStateCommitted(previous, next state) {
 		}
 	}
 
-	// 3. Coalesce overview changes for overview subscribers.
+	// 3. Coalesce overview changes per visible overview subscriber.
 	if len(h.overviewSubs) > 0 {
 		machinesChanged := machinesOverviewChanged(previous.Machines, next.Machines)
-		sessionsChanged := sessionsOverviewChanged(previous, next)
-		if machinesChanged || sessionsChanged {
-			h.scheduleOverviewLocked(machinesChanged, sessionsChanged)
+		changedSessions, sharesChanged := changedOverviewSessions(previous, next)
+		scheduled := false
+		if machinesChanged {
+			for c := range h.overviewSubs {
+				c.pendingMachines = true
+				scheduled = true
+			}
+		}
+		if sharesChanged {
+			for c := range h.overviewSubs {
+				c.pendingSessions = true
+				scheduled = true
+			}
+		} else if len(changedSessions) > 0 {
+			for c := range h.overviewSubs {
+				if c.pendingSessions {
+					continue
+				}
+				for _, sid := range changedSessions {
+					if rec := next.Sessions[sid]; rec != nil && h.server.canReadSession(&next, c.userID, rec.Session) {
+						c.pendingSessions = true
+						scheduled = true
+						break
+					}
+					if prevRec := previous.Sessions[sid]; prevRec != nil && h.server.canReadSession(&previous, c.userID, prevRec.Session) {
+						c.pendingSessions = true
+						scheduled = true
+						break
+					}
+				}
+			}
+		}
+		if scheduled {
+			h.ensureOverviewTimerLocked()
 		}
 	}
 }
@@ -449,9 +477,14 @@ func machinesOverviewChanged(prev, next map[string]*machineRecord) bool {
 		}
 		a := prevRec.Machine
 		b := nextRec.Machine
-		// Pure heartbeat LastSeen ticks without other changes do not require an overview reload.
+		// Ignore high-frequency telemetry / heartbeat ticks (LastSeen, CPU/RAM Resources,
+		// Storage metrics) so periodic node heartbeats do not broadcast overview_changed storms.
 		a.LastSeen = time.Time{}
 		b.LastSeen = time.Time{}
+		a.Resources = nil
+		b.Resources = nil
+		a.Storage = nil
+		b.Storage = nil
 		if !reflect.DeepEqual(a, b) {
 			return true
 		}
@@ -459,19 +492,35 @@ func machinesOverviewChanged(prev, next map[string]*machineRecord) bool {
 	return false
 }
 
-func sessionsOverviewChanged(prev, next state) bool {
-	if len(prev.Sessions) != len(next.Sessions) || len(prev.SessionShares) != len(next.SessionShares) {
-		return true
+// changedOverviewSessions returns session IDs whose meaningful overview metadata changed
+// (excluding pure UpdatedAt ticks from streaming assistant_delta chunks) and whether
+// session share grants changed.
+func changedOverviewSessions(prev, next state) ([]string, bool) {
+	if len(prev.SessionShares) != len(next.SessionShares) {
+		return nil, true
+	}
+	for id, nextShare := range next.SessionShares {
+		if prevShare := prev.SessionShares[id]; prevShare == nil || !reflect.DeepEqual(prevShare.Share, nextShare.Share) {
+			return nil, true
+		}
+	}
+	var changed []string
+	for id := range prev.Sessions {
+		if next.Sessions[id] == nil {
+			changed = append(changed, id)
+		}
 	}
 	for id, nextRec := range next.Sessions {
 		prevRec := prev.Sessions[id]
 		if prevRec == nil {
-			return true
+			changed = append(changed, id)
+			continue
 		}
 		if prevRec.Hibernated != nextRec.Hibernated ||
 			len(prevRec.PendingPermissions) != len(nextRec.PendingPermissions) ||
 			prevRec.WaitingClusterWorker != nextRec.WaitingClusterWorker {
-			return true
+			changed = append(changed, id)
+			continue
 		}
 		a := prevRec.Session
 		b := nextRec.Session
@@ -486,13 +535,12 @@ func sessionsOverviewChanged(prev, next state) bool {
 			a.Error != b.Error ||
 			a.QueuedInboxCount != b.QueuedInboxCount ||
 			a.CircuitBroken != b.CircuitBroken ||
-			!a.UpdatedAt.Equal(b.UpdatedAt) ||
 			!equalTimePtr(a.ArchivedAt, b.ArchivedAt) ||
 			!equalContextUsage(a.ContextUsage, b.ContextUsage) {
-			return true
+			changed = append(changed, id)
 		}
 	}
-	return false
+	return changed, false
 }
 
 func equalTimePtr(a, b *time.Time) bool {

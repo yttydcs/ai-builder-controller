@@ -460,7 +460,47 @@ func (s *store) savePG(next state) error {
 	if s.onCommit != nil {
 		s.onCommit(previous, next)
 	}
+	evictNewlyArchivedSessions(previous, s.state)
 	return s.cleanupRemovedSessionArchives(previous, next)
+}
+
+// evictNewlyArchivedSessions releases in-memory event slices for sessions that
+// just transitioned to archived in PostgreSQL mode, keeping them cold until
+// explicitly read via ensureSessionEventsLoaded.
+func evictNewlyArchivedSessions(previous, current state) {
+	for id, rec := range current.Sessions {
+		if rec == nil || rec.Session.ArchivedAt == nil || rec.eventsLazy || len(rec.Events) == 0 {
+			continue
+		}
+		prev := previous.Sessions[id]
+		if prev != nil && prev.Session.ArchivedAt != nil {
+			continue
+		}
+		var lastResultSeq int64
+		for i := len(rec.Events) - 1; i >= 0; i-- {
+			if isResultEvent(rec.Events[i].Type) {
+				lastResultSeq = rec.Events[i].Sequence
+				break
+			}
+		}
+		extraHashes := map[string]string{}
+		if len(rec.EventHashes) > len(rec.Events) {
+			eventIDs := make(map[string]struct{}, len(rec.Events))
+			for _, ev := range rec.Events {
+				eventIDs[ev.EventID] = struct{}{}
+			}
+			for eid, h := range rec.EventHashes {
+				if _, ok := eventIDs[eid]; !ok {
+					extraHashes[eid] = h
+				}
+			}
+		}
+		rec.lazyEventCount = len(rec.Events)
+		rec.lazyLastResultSeq = lastResultSeq
+		rec.Events = []Event{}
+		rec.EventHashes = extraHashes
+		rec.eventsLazy = true
+	}
 }
 
 func (s *store) cleanupRemovedSessionArchives(previous, next state) error {

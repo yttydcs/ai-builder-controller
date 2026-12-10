@@ -619,6 +619,14 @@ func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {
 	f2.event(machineID, nodeToken, sCold, "cold-evt-2", "assistant_message", map[string]any{"text": "cold answer"})
 	status, body = owner2.withKey("POST", "/api/v1/sessions/"+sCold+"/archive", map[string]any{}, f2.key())
 	expect(t, status, 200, body)
+	// Verify runtime Evict-on-Archive immediately frees events in RAM in PG mode.
+	f2.server.store.mu.Lock()
+	evictedCold := f2.server.store.state.Sessions[sCold]
+	isEvicted := evictedCold != nil && evictedCold.eventsLazy && len(evictedCold.Events) == 0 && evictedCold.lazyEventCount == 3 && evictedCold.lazyLastResultSeq == 3
+	f2.server.store.mu.Unlock()
+	if !isEvicted {
+		t.Fatalf("expected runtime Evict-on-Archive to mark sCold lazy with 0 in-RAM events, got %+v", evictedCold)
+	}
 
 	// Inject an expired non-tombstone replay (must be pruned on restart) and an expired 410 tombstone (must survive).
 	sealedReplay, err := f2.server.store.seal([]byte(`{}`))
