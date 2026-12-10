@@ -230,8 +230,8 @@ jobs:
           else
             gh release create "${TAG}" dist-bin/* --title "${TAG}" --generate-notes
           fi
-      - name: Send Feishu release approval card (optional)
-        if: env.PUBLISH_ELIGIBLE == 'true' && env.ACR_ENABLED == 'true'
+      - name: Send Feishu release approval card (stable channel, or opt-in dev)
+        if: env.PUBLISH_ELIGIBLE == 'true' && env.ACR_ENABLED == 'true' && (env.RELEASE_CHANNEL == 'stable' || vars.FEISHU_SEND_DEV_APPROVAL_CARD == 'true')
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_RELEASE_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_RELEASE_APP_SECRET }}
