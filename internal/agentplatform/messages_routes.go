@@ -161,20 +161,22 @@ type RouteTargetBinding struct {
 }
 
 type MessageRoute struct {
-	ID            string               `json:"id"`
-	Scope         string               `json:"scope"`
-	ProjectID     string               `json:"projectId,omitempty"`
-	OwnerID       string               `json:"ownerId"`
-	Name          string               `json:"name"`
-	Description   string               `json:"description"`
-	DeliveryClass string               `json:"deliveryClass"` // notification | interaction | bulk | conversation
-	Enabled       bool                 `json:"enabled"`
-	Policy        RoutePolicy          `json:"policy"`
-	Version       int64                `json:"version"`
-	Sources       []RouteSourceBinding `json:"sources"`
-	Targets       []RouteTargetBinding `json:"targets"`
-	CreatedAt     time.Time            `json:"createdAt"`
-	UpdatedAt     time.Time            `json:"updatedAt"`
+	ManagedByAgentID   string               `json:"managedByAgentId,omitempty"`
+	ManagedModeVersion int64                `json:"managedModeVersion,omitempty"`
+	ID                 string               `json:"id"`
+	Scope              string               `json:"scope"`
+	ProjectID          string               `json:"projectId,omitempty"`
+	OwnerID            string               `json:"ownerId"`
+	Name               string               `json:"name"`
+	Description        string               `json:"description"`
+	DeliveryClass      string               `json:"deliveryClass"` // notification | interaction | bulk | conversation
+	Enabled            bool                 `json:"enabled"`
+	Policy             RoutePolicy          `json:"policy"`
+	Version            int64                `json:"version"`
+	Sources            []RouteSourceBinding `json:"sources"`
+	Targets            []RouteTargetBinding `json:"targets"`
+	CreatedAt          time.Time            `json:"createdAt"`
+	UpdatedAt          time.Time            `json:"updatedAt"`
 }
 
 type routeSourceInput struct {
@@ -276,9 +278,9 @@ func normalizeRoutePolicy(p RoutePolicy) (RoutePolicy, error) {
 
 func (s *Server) loadRoute(ctx context.Context, db tableDB, id string) (MessageRoute, error) {
 	var r MessageRoute
-	err := db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at
+	err := db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at,managed_by_agent_id,managed_mode_version
  FROM aib_message_routes WHERE id=$1`, id).Scan(
-		&r.ID, &r.Scope, &r.ProjectID, &r.OwnerID, &r.Name, &r.Description, &r.DeliveryClass, &r.Enabled, &r.Policy, &r.Version, &r.CreatedAt, &r.UpdatedAt)
+		&r.ID, &r.Scope, &r.ProjectID, &r.OwnerID, &r.Name, &r.Description, &r.DeliveryClass, &r.Enabled, &r.Policy, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.ManagedByAgentID, &r.ManagedModeVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, missing()
 	}
@@ -355,9 +357,9 @@ func (s *Server) loadRouteTarget(ctx context.Context, db tableDB, id string) (Ro
 		b.Status = "paused_auth"
 	}
 	var r MessageRoute
-	err = db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at
+	err = db.QueryRow(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at,managed_by_agent_id,managed_mode_version
  FROM aib_message_routes WHERE id=$1`, b.RouteID).Scan(
-		&r.ID, &r.Scope, &r.ProjectID, &r.OwnerID, &r.Name, &r.Description, &r.DeliveryClass, &r.Enabled, &r.Policy, &r.Version, &r.CreatedAt, &r.UpdatedAt)
+		&r.ID, &r.Scope, &r.ProjectID, &r.OwnerID, &r.Name, &r.Description, &r.DeliveryClass, &r.Enabled, &r.Policy, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.ManagedByAgentID, &r.ManagedModeVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, r, missing()
 	}
@@ -707,14 +709,14 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		if s.messageRole(a, scope, a.userID, project) == "" {
 			return 0, nil, messageForbidden()
 		}
-		rows, err := db.Query(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at
+		rows, err := db.Query(ctx, `SELECT id,scope,project_id,owner_id,name,description,delivery_class,enabled,policy,version,created_at,updated_at,managed_by_agent_id,managed_mode_version
  FROM aib_message_routes WHERE project_id=$1 AND scope=$3 AND ($3<>'personal' OR owner_id=$2) ORDER BY created_at DESC,id`, project, a.userID, scope)
 		if err != nil {
 			return 0, nil, err
 		}
 		routes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (MessageRoute, error) {
 			var rt MessageRoute
-			err := row.Scan(&rt.ID, &rt.Scope, &rt.ProjectID, &rt.OwnerID, &rt.Name, &rt.Description, &rt.DeliveryClass, &rt.Enabled, &rt.Policy, &rt.Version, &rt.CreatedAt, &rt.UpdatedAt)
+			err := row.Scan(&rt.ID, &rt.Scope, &rt.ProjectID, &rt.OwnerID, &rt.Name, &rt.Description, &rt.DeliveryClass, &rt.Enabled, &rt.Policy, &rt.Version, &rt.CreatedAt, &rt.UpdatedAt, &rt.ManagedByAgentID, &rt.ManagedModeVersion)
 			return rt, err
 		})
 		if err != nil {
@@ -874,10 +876,10 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 			return 0, nil, missing()
 		}
 		s.decorateRouteNames(ctx, &rt)
-		canEdit := a.canWrite() && (manageable(role) || editable(role) && rt.OwnerID == a.userID)
+		canEdit := rt.ManagedByAgentID == "" && a.canWrite() && (manageable(role) || editable(role) && rt.OwnerID == a.userID)
 		return 200, map[string]any{"route": rt, "permissions": map[string]bool{"canEdit": canEdit}}, nil
 
-	case "POST /api/v1/messages/routes/{id}":
+	case "POST /api/v1/messages/routes/{id}", "PATCH /api/v1/messages/routes/{id}":
 		rt, err := s.loadRoute(ctx, db, id)
 		if err != nil {
 			return 0, nil, err
@@ -888,6 +890,9 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		role := s.messageRole(a, rt.Scope, rt.OwnerID, rt.ProjectID)
 		if role == "" {
 			return 0, nil, missing()
+		}
+		if rt.ManagedByAgentID != "" {
+			return 0, nil, problem(409, "MANAGED_ROUTE_READ_ONLY", "This route is managed by an autonomous duty mode; edit the duty configuration instead.")
 		}
 		if !(manageable(role) || editable(role) && rt.OwnerID == a.userID) {
 			return 0, nil, messageForbidden()
@@ -1029,7 +1034,7 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		s.decorateRouteNames(ctx, &rt)
 		return 200, map[string]any{"route": rt}, nil
 
-	case "POST /api/v1/messages/routes/{id}/delete":
+	case "POST /api/v1/messages/routes/{id}/delete", "DELETE /api/v1/messages/routes/{id}":
 		rt, err := s.loadRoute(ctx, db, id)
 		if err != nil {
 			return 0, nil, err
@@ -1040,6 +1045,9 @@ func (s *Server) dispatchRouteAPI(r *http.Request, a moduleIdentity, pattern str
 		role := s.messageRole(a, rt.Scope, rt.OwnerID, rt.ProjectID)
 		if role == "" {
 			return 0, nil, missing()
+		}
+		if rt.ManagedByAgentID != "" {
+			return 0, nil, problem(409, "MANAGED_ROUTE_READ_ONLY", "This route is managed by an autonomous duty mode; edit the duty configuration instead.")
 		}
 		if !(manageable(role) || editable(role) && rt.OwnerID == a.userID) {
 			return 0, nil, messageForbidden()
@@ -1216,7 +1224,7 @@ func enqueueRouteDeliveriesTx(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, 
 	seenTargets := map[string]bool{}
 	cooldowns := map[string]bool{}
 	for _, c := range candidates {
-		if c.targetKind == "in_app" {
+		if c.targetKind == "in_app" || in.threadCaseID != "" && (c.targetRowID == in.threadRouteTargetID || c.targetKind == "session" && c.targetID == in.threadSessionID) {
 			continue
 		}
 		linked := c.targetRowID == in.threadRouteTargetID && c.deliveryClass == "conversation" && c.targetKind == "resident_agent"

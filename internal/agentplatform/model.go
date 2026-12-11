@@ -85,6 +85,9 @@ type Session struct {
 	WorkspaceOriginPath  string            `json:"workspaceOriginPath,omitempty"`
 	WorkspaceBranch      string            `json:"workspaceBranch,omitempty"`
 	ResidentScope        string            `json:"residentScope,omitempty"`
+	CaseID               string            `json:"caseId,omitempty"`
+	CaseAttempt          int               `json:"caseAttempt,omitempty"`
+	CaseRole             string            `json:"caseRole,omitempty"`
 	ResidentAgentID      string            `json:"residentAgentId,omitempty"`
 	ResidentEpoch        int64             `json:"residentEpoch,omitempty"`
 	PlatformArchived     bool              `json:"platformArchived,omitempty"`
@@ -180,6 +183,12 @@ type machineRecord struct {
 }
 
 type sessionRecord struct {
+	CaseAgentID               string                           `json:"caseAgentId,omitempty"`
+	CasePhase                 string                           `json:"casePhase,omitempty"`
+	CaseProtocol              string                           `json:"caseProtocol,omitempty"`
+	CaseGitRef                string                           `json:"caseGitRef,omitempty"`
+	KeepCaseBranch            bool                             `json:"keepCaseBranch,omitempty"`
+	CaseBaseCommit            string                           `json:"caseBaseCommit,omitempty"`
 	ExplicitWorkspace         bool                             `json:"explicitWorkspace,omitempty"`
 	FailureReported           bool                             `json:"failureReported,omitempty"`
 	WorktreeIfGit             bool                             `json:"worktreeIfGit,omitempty"`

@@ -198,13 +198,13 @@ type channelInput struct {
 }
 
 type channelMessage struct {
-	interactionID, sessionID, confirmOrigin string
-	contentVersion                          int64
-	Text                                    string          `json:"text"`
-	Subject                                 string          `json:"subject,omitempty"`
-	Title                                   string          `json:"title,omitempty"`
-	To                                      string          `json:"to,omitempty"`
-	Payload                                 json.RawMessage `json:"payload,omitempty"`
+	interactionID, sessionID, caseID, confirmOrigin string
+	contentVersion                                  int64
+	Text                                            string          `json:"text"`
+	Subject                                         string          `json:"subject,omitempty"`
+	Title                                           string          `json:"title,omitempty"`
+	To                                              string          `json:"to,omitempty"`
+	Payload                                         json.RawMessage `json:"payload,omitempty"`
 }
 
 func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern string, raw []byte) (int, any, error) {
@@ -359,6 +359,9 @@ func (s *Server) dispatchChannelAPI(r *http.Request, a moduleIdentity, pattern s
 		}
 		if test && in.Text == "" {
 			in.Text = "AI Builder channel test"
+		}
+		if !test && a.session != nil && a.session.Session.CaseID != "" {
+			in.sessionID, in.caseID = a.session.Session.ID, a.session.Session.CaseID
 		}
 		messageID, err := s.sendChannel(ctx, c, in, "")
 		if err != nil {

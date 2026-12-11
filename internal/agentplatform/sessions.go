@@ -195,6 +195,12 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 			record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount = seed.scopes, seed.root, seed.hop
 		}
 	}
+	if seed, ok := r.Context().Value(caseOpenKey{}).(caseOpenSeed); ok {
+		record.Session.CaseID, record.Session.CaseAttempt, record.Session.CaseRole = seed.id, seed.attempt, seed.role
+		record.Session.ResidentScope = seed.scope
+		record.CaseAgentID, record.CaseProtocol, record.CasePhase, record.CaseGitRef = seed.agent, seed.protocol, seed.phase, seed.gitRef
+		record.AutomationScopes, record.AutoRootEventID, record.AutoHopCount = seed.scopes, seed.root, seed.hop
+	}
 	record.Session.HandoffFromSessionID = input.HandoffFromSessionID
 	record.Session.HandoffUpToSequence = handoffUpToSequence
 	record.Session.HandoffMode = handoffMode
@@ -268,6 +274,12 @@ func (s *Server) openSessionWithParent(st *state, r *http.Request, raw []byte, p
 func sessionOpenPayload(st *state, record *sessionRecord, resumeID string) map[string]any {
 	session := record.Session
 	payload := map[string]any{"harnessId": session.HarnessID, "cwd": session.Cwd, "title": session.Title}
+	if session.CaseID != "" {
+		payload["caseId"] = session.CaseID
+	}
+	if record.CaseGitRef != "" && resumeID == "" {
+		payload["caseGitRef"] = record.CaseGitRef
+	}
 	if m := st.Machines[session.MachineID]; m != nil && m.Machine.Kind == "kubernetes_cluster" {
 		payload["persistArchive"] = true
 		if m.Machine.ClusterConfig != nil && m.Machine.ClusterConfig.WorkspaceStorage == "pvc" {
@@ -953,7 +965,11 @@ func (s *Server) archiveSessionRecord(st *state, record *sessionRecord) (int, an
 		}
 	}
 	if record.Session.Worktree && !record.WorktreeCleaned && record.Session.WorktreeBranch != "" && m != nil && machineOnline(m.Machine, now) {
-		if _, err := s.queueWorktreeCleanup(st, record, map[string]any{"cwd": record.Session.Cwd, "branch": record.Session.WorktreeBranch, "force": false}); err != nil {
+		payload := map[string]any{"cwd": record.Session.Cwd, "branch": record.Session.WorktreeBranch, "force": false}
+		if record.KeepCaseBranch {
+			payload["keepBranch"] = true
+		}
+		if _, err := s.queueWorktreeCleanup(st, record, payload); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -1153,6 +1169,9 @@ func (s *Server) purgeArchivedSessions(st *state, r *http.Request, raw []byte) (
 }
 
 func (s *Server) queue(st *state, session *sessionRecord, kind string, payload map[string]any) (Command, error) {
+	if kind == "message" && session.Session.CaseID != "" {
+		payload["caseId"] = session.Session.CaseID
+	}
 	if len(st.Commands) >= 101000 || ((kind == "open" || kind == "message") && len(st.Commands) >= 100000) {
 		return Command{}, errStateLimit
 	}

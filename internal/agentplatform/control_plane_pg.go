@@ -29,9 +29,9 @@ const (
 	pgReplayRetention     = 7 * 24 * time.Hour
 )
 
-func encodePGTextKey(key string) string  { return pgutil.EncodeTextKey(key) }
-func decodePGTextKey(enc string) string  { return pgutil.DecodeTextKey(enc) }
-func sanitizeJSONB(raw []byte) []byte    { return pgutil.SanitizeJSONB(raw) }
+func encodePGTextKey(key string) string { return pgutil.EncodeTextKey(key) }
+func decodePGTextKey(enc string) string { return pgutil.DecodeTextKey(enc) }
+func sanitizeJSONB(raw []byte) []byte   { return pgutil.SanitizeJSONB(raw) }
 func pgAdvisoryLockKeys(s string) (int32, int32) {
 	return pgutil.AdvisoryLockKeys(s)
 }
@@ -947,6 +947,47 @@ func (s *Server) ensureSessionEventsLoaded(record *sessionRecord) error {
 	if err != nil {
 		return fmt.Errorf("load archived session events: %w", err)
 	}
+	applyLoadedSessionEvents(record, events, hashes)
+	return nil
+}
+
+// Case callers hold the authorization fence and store.mu. Release store.mu
+// during the cold read and use the current record after reacquiring it.
+func (s *Server) ensureCaseSessionEventsLoaded(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		record := s.store.state.Sessions[id]
+		if record == nil || !record.eventsLazy {
+			return nil
+		}
+		count := record.lazyEventCount
+		pg := s.store.pg
+		if pg == nil {
+			return errors.New("cold case session events require PostgreSQL")
+		}
+		s.store.mu.Unlock()
+		events, hashes, err := pg.loadSessionEvents(ctx, id)
+		s.store.mu.Lock()
+		if err != nil {
+			return fmt.Errorf("load archived session events: %w", err)
+		}
+		record = s.store.state.Sessions[id]
+		if record == nil || !record.eventsLazy {
+			return nil
+		}
+		if record.lazyEventCount != count {
+			continue
+		}
+		if len(events) != count {
+			return fmt.Errorf("load archived session events: expected %d events, got %d", count, len(events))
+		}
+		applyLoadedSessionEvents(record, events, hashes)
+		return nil
+	}
+}
+
+func applyLoadedSessionEvents(record *sessionRecord, events []Event, hashes map[string]string) {
 	record.Events = events
 	if record.EventHashes == nil {
 		record.EventHashes = make(map[string]string, len(hashes))
@@ -956,7 +997,6 @@ func (s *Server) ensureSessionEventsLoaded(record *sessionRecord) error {
 	}
 	record.eventsLazy = false
 	record.lazyEventCount = len(events)
-	return nil
 }
 
 func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, error) {

@@ -19,7 +19,9 @@ func (s *Server) startMessageWorkers() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
-	d.wg.Add(6)
+	d.wg.Add(8)
+	go func() { defer d.wg.Done(); s.runCaseReconciler(ctx) }()
+	go func() { defer d.wg.Done(); s.runCaseFallbacks(ctx) }()
 	go func() { defer d.wg.Done(); s.runMessageBatches(ctx) }()
 	go func() { defer d.wg.Done(); s.runMessageCardUpdates(ctx) }()
 	go func() { defer d.wg.Done(); s.runMessageDeliveriesInLane(ctx, "realtime", d.wake) }()
@@ -192,13 +194,13 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		if route.Scope != src.Scope || route.ProjectID != src.ProjectID {
 			return "", false, messageForbidden()
 		}
-	} else if !legacyReply {
+	} else if !legacyReply && d.TargetKind != "case" {
 		sub, err = loadSubscription(ctx, db, d.SubscriptionID)
 		if err != nil {
 			return "", false, err
 		}
 	}
-	if !legacyReply {
+	if !legacyReply && d.TargetKind != "case" {
 		if !sub.Enabled || sub.Status == "paused_auth" {
 			return "", false, messageForbidden()
 		}
@@ -226,6 +228,20 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 				return "", false, err
 			}
 		}
+	}
+	if d.TargetKind == "case" {
+		if d.ingressAppID == "" || src.ChannelID == "" {
+			return "", false, messageForbidden()
+		}
+		c, err := loadCase(ctx, db, d.TargetID, false)
+		if err != nil {
+			return "", false, err
+		}
+		if c.Scope != src.Scope || c.ProjectID != src.ProjectID || c.Scope == "personal" && c.OwnerID != src.OwnerID {
+			return "", false, messageForbidden()
+		}
+		row, err := s.intakeCase(ctx, d, e, &ResidentAgentRecord{OwnerID: c.OwnerID}, caseJudgePin{}, c.ID, src.ChannelID, "")
+		return row.ID, err == nil, err
 	}
 	var item MessageInteraction
 	if sub.TargetKind == "channel" && d.InteractionID != "" {
@@ -258,15 +274,33 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		var agent *ResidentAgentRecord
 		if sub.TargetKind == "resident_agent" {
 			agent = st.ResidentAgents[sub.TargetID]
-			if d.TargetKind == "session" && (st.Sessions[d.TargetID] == nil || st.Sessions[d.TargetID].Session.ResidentAgentID != agent.ID) {
+			if d.TargetKind == "session" && owningResidentAgent(st, st.Sessions[d.TargetID]) != agent {
 				return "", false, messageForbidden()
+			}
+			if source := st.Sessions[e.SubjectID]; e.EventType == "session.failed" && source != nil && source.CaseAgentID == agent.ID {
+				unlockAll()
+				return "", true, s.skipEventDelivery(ctx, d, "Skipped failure from this duty's own attempt.")
 			}
 			if reason := residentDeliverySkip(agent, e); reason != "" {
 				unlockAll()
 				return "", true, s.skipEventDelivery(ctx, d, reason)
 			}
+			if route.ManagedByAgentID != "" && (agent.Mode == nil || !agent.Mode.Enabled || agent.ModeVersion != route.ManagedModeVersion && !dutyIntakeMatches(*agent.Mode, src, e)) {
+				unlockAll()
+				return "", true, s.skipEventDelivery(ctx, d, "Duty configuration changed.")
+			}
 			record = st.Sessions[agent.ActiveSessionID]
-			if record == nil || record.Session.ArchivedAt != nil {
+			if agent.Mode != nil && agent.Mode.Enabled {
+				pin := caseTargetPin(st, agent, record)
+				pin.Scopes = automationScopePointer(eventAutomationScopes(e.allowedScopes, intersectModuleScopes(d.allowedScopes, sub.allowedScopes)))
+				pin.RootEvent, pin.Hop = e.RootEventID, e.HopCount
+				copy := *agent
+				s.store.mu.Unlock()
+				locked = false
+				c, err := s.intakeCase(ctx, d, e, &copy, pin, "", src.ChannelID, "")
+				return c.ID, err == nil, err
+			}
+			if record == nil || record.Session.ArchivedAt != nil || record.Session.Status == "error" || record.WorktreeCleaned {
 				next, err := cloneState(*st)
 				if err != nil {
 					return "", false, err
@@ -292,11 +326,25 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 					src.Scope == "personal" && record.Session.OwnerID != src.OwnerID {
 					return "", false, messageForbidden()
 				}
-				agent = st.ResidentAgents[record.Session.ResidentAgentID]
-				if agent != nil && record.Session.ArchivedAt != nil {
+				agent = owningResidentAgent(st, record)
+				if agent != nil && (record.Session.ArchivedAt != nil || record.WorktreeCleaned || record.Session.Status == "error") {
+					d.originalSessionID = record.Session.ID
+					if agent.Enabled && agent.Mode != nil && agent.Mode.Enabled {
+						pin := caseTargetPin(st, agent, st.Sessions[agent.ActiveSessionID])
+						pin.Scopes = automationScopePointer(eventAutomationScopes(e.allowedScopes, d.allowedScopes))
+						pin.RootEvent, pin.Hop = e.RootEventID, e.HopCount
+						copy := *agent
+						s.store.mu.Unlock()
+						locked = false
+						c, err := s.intakeCase(ctx, d, e, &copy, pin, "", src.ChannelID, d.originalSessionID)
+						return c.ID, err == nil, err
+					}
 					record = st.Sessions[agent.ActiveSessionID]
 				}
 			}
+		}
+		if record != nil && record.WorktreeCleaned && agent != nil && agent.ActiveSessionID == record.Session.ID {
+			return "", false, errEventBackpressure
 		}
 		if record == nil || record.Session.ArchivedAt != nil || record.WorktreeCleaned {
 			return "", false, messageForbidden()
@@ -374,6 +422,9 @@ func (s *Server) performEventDelivery(ctx context.Context, d EventDelivery) (res
 		in := channelMessage{Text: renderEventTemplate(sub.Template, e), To: sub.To, Payload: e.Payload}
 		if e.SubjectKind == "session" {
 			in.sessionID = e.SubjectID
+			if source := st.Sessions[e.SubjectID]; source != nil {
+				in.caseID = source.Session.CaseID
+			}
 		}
 		if item.ID != "" {
 			if !messageInteractionOpen(st.Sessions[item.SubjectID], item, s.now()) {
@@ -462,6 +513,10 @@ func (s *Server) deliverEventToInbox(st *state, d EventDelivery, e PlatformEvent
 	envelope := InboxEnvelope{Kind: "connector", EventID: e.ID, SourceScope: e.Scope, AuthorizedBy: authorizedBy, Source: "event:" + e.SourceID, AutoHop: e.HopCount,
 		RouteID: d.RouteID, RouteTargetID: d.RouteTargetID, SubscriptionID: d.SubscriptionID, DirectThreadReply: directThreadReply,
 		RootEventID: e.RootEventID, AutomationScopes: automationScopePointer(eventAutomationScopes(e.allowedScopes, d.allowedScopes)), Text: summary, References: []ResourceReference{{Kind: "event", ID: e.ID}}}
+	if original := st.Sessions[d.originalSessionID]; original != nil && s.canReadSession(st, record.Session.OwnerID, original.Session) {
+		envelope.References = append(envelope.References, ResourceReference{Kind: "session", ID: d.originalSessionID})
+		envelope.Text += "\nOriginal session: " + d.originalSessionID
+	}
 	if agent := st.ResidentAgents[record.Session.ResidentAgentID]; agent != nil && agent.ActiveSessionID == record.Session.ID {
 		envelope.ResidentAgentID = agent.ID
 	}

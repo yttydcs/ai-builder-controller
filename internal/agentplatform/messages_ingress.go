@@ -399,9 +399,9 @@ func (s *Server) receiveChannelEvent(ctx context.Context, c MessageChannel, cfg 
 		threadRouteMatched := false
 		in.threadRouteMatched = &threadRouteMatched
 		if c.Provider == "feishu" && cfg.AppID != "" && in.feishuAppID == cfg.AppID && len(in.conversationKeys) != 0 {
-			err = tx.QueryRow(ctx, `SELECT session_id,route_target_id FROM aib_conversation_links
+			err = tx.QueryRow(ctx, `SELECT session_id,route_target_id,case_id FROM aib_conversation_links
  WHERE channel_id=$1 AND app_id=$2 AND thread_key=ANY($3)
- ORDER BY array_position($3,thread_key) LIMIT 1`, c.ID, cfg.AppID, in.conversationKeys).Scan(&in.threadSessionID, &in.threadRouteTargetID)
+ ORDER BY array_position($3,thread_key) LIMIT 1`, c.ID, cfg.AppID, in.conversationKeys).Scan(&in.threadSessionID, &in.threadRouteTargetID, &in.threadCaseID)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
@@ -410,7 +410,7 @@ func (s *Server) receiveChannelEvent(ctx context.Context, c MessageChannel, cfg 
 		if err != nil {
 			return err
 		}
-		if !dedup && !e.CircuitBroken && in.threadSessionID != "" {
+		if !dedup && !e.CircuitBroken && (in.threadSessionID != "" || in.threadCaseID != "") {
 			if err := s.linkFeishuReply(ctx, tx, c, cfg, in, e); err != nil {
 				return err
 			}
@@ -433,11 +433,21 @@ func (s *Server) linkFeishuReply(ctx context.Context, tx pgx.Tx, c MessageChanne
 	now := s.now().UTC()
 	for _, key := range []string{in.DedupKey, in.threadKey} {
 		if in.feishuStreamAuthenticated && key != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at,route_target_id)
- VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, key, sessionID, cfg.AppID, now, routeTarget); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at,route_target_id,case_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, key, sessionID, cfg.AppID, now, routeTarget, in.threadCaseID); err != nil {
 				return err
 			}
 		}
+	}
+	if in.threadCaseID != "" {
+		id, err := newID("dlv_")
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO aib_event_deliveries
+(id,event_id,source_id,target_kind,target_id,lane,status,next_retry_at,created_at,updated_at,ingress_app_id,ingress_ws_verified)
+VALUES($1,$2,$3,'case',$4,'realtime','pending',$5,$5,$5,$6,$7)`, id, event.ID, event.SourceID, in.threadCaseID, now, cfg.AppID, in.feishuStreamAuthenticated)
+		return err
 	}
 	if routeTarget != "" || in.threadRouteMatched != nil && *in.threadRouteMatched {
 		// The linked target was expanded with the ordinary route.

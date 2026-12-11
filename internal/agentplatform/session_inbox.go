@@ -137,10 +137,7 @@ func (s *Server) pumpSessionInbox(st *state, record *sessionRecord) (bool, error
 }
 
 func (s *Server) pumpSessionInboxWithEvents(st *state, record *sessionRecord, checked *inboxVerification) (bool, error) {
-	if len(record.Inbox) == 0 || sessionBusy(record.Session.Status) || record.Session.ArchivedAt != nil || record.WorktreeCleaned {
-		return false, nil
-	}
-	if residentInboxPaused(st, record) {
+	if len(record.Inbox) == 0 || sessionBusy(record.Session.Status) || record.Session.ArchivedAt != nil || residentInboxPaused(st, record) {
 		return false, nil
 	}
 	record.Inbox = slices.DeleteFunc(record.Inbox, func(env InboxEnvelope) bool {
@@ -182,6 +179,26 @@ func (s *Server) pumpSessionInboxWithEvents(st *state, record *sessionRecord, ch
 				verifiedReferences[ref.ID] = event.ref
 			}
 		}
+	}
+	if a := st.ResidentAgents[record.Session.ResidentAgentID]; a != nil && a.ActiveSessionID == record.Session.ID {
+		seed := &residentOpenSeed{agent: a, root: record.AutoRootEventID, hop: record.AutoHopCount, scopes: record.AutomationScopes}
+		var next *sessionRecord
+		var err error
+		switch {
+		case record.Session.Status == "error" || record.WorktreeCleaned:
+			next, err = s.recoverResidentSession(st, a, record, seed)
+		case frontdeskContextFull(record.Session):
+			next, err = s.rolloverResidentSession(st, a, "Automatic rollover at 80% context usage.", seed)
+		}
+		if err != nil {
+			return false, err
+		}
+		if next != nil && next != record {
+			return true, nil
+		}
+	}
+	if record.WorktreeCleaned {
+		return false, nil
 	}
 	m := st.Machines[record.Session.MachineID]
 	if m == nil || !s.machineAvailable(st, m.Machine) {
@@ -323,7 +340,7 @@ func (s *Server) pumpSessionInboxWithEvents(st *state, record *sessionRecord, ch
 	record.AutoHopCount, record.AutoRootEventID = nextHop, nextRoot
 	if reset {
 		record.CircuitBroken = false
-		if human || eventHop < 0 {
+		if (human || eventHop < 0) && record.Session.CaseAttempt == 0 {
 			record.AutoHopCount, record.AutoRootEventID = 0, ""
 		}
 	}
@@ -425,4 +442,13 @@ func (s *Server) inboxBlocked(record *sessionRecord, err error) error {
 	}
 	record.InboxError = err.Error()
 	return s.systemEvent(record, "notice", "Inbox delivery is paused: "+err.Error(), nil)
+}
+
+func frontdeskContextFull(session Session) bool {
+	u := session.ContextUsage
+	if session.Status != "idle" || u == nil || u.ContextWindow <= 0 {
+		return false
+	}
+	window := u.ContextWindow
+	return u.UsedTokens >= window/5*4+(window%5*4+4)/5
 }

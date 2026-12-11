@@ -277,3 +277,93 @@ CREATE INDEX IF NOT EXISTS aib_event_deliveries_route_cooldown ON aib_event_deli
 CREATE INDEX IF NOT EXISTS aib_conversation_links_session ON aib_conversation_links(session_id);
 
 ALTER TABLE aib_conversation_links ADD COLUMN IF NOT EXISTS route_target_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE aib_message_routes ADD COLUMN IF NOT EXISTS managed_by_agent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE aib_message_routes ADD COLUMN IF NOT EXISTS managed_mode_version BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS aib_message_routes_managed_agent ON aib_message_routes(managed_by_agent_id) WHERE managed_by_agent_id <> '';
+
+ALTER TABLE aib_conversation_links ADD COLUMN IF NOT EXISTS case_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS aib_conversation_links_case ON aib_conversation_links(case_id) WHERE case_id <> '';
+CREATE INDEX IF NOT EXISTS aib_events_subject ON aib_events(subject_kind, subject_id, created_at ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS aib_duty_modes (
+  agent_id TEXT NOT NULL,
+  version BIGINT NOT NULL,
+  scope TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  owner_id TEXT NOT NULL,
+  mode JSONB NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (agent_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS aib_cases (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  owner_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '',
+  mode_version BIGINT NOT NULL DEFAULT 0,
+  protocol TEXT NOT NULL,
+  active_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT '',
+  occurrences INT NOT NULL DEFAULT 1,
+  first_seen_at TIMESTAMPTZ NOT NULL,
+  last_seen_at TIMESTAMPTZ NOT NULL,
+  next_wake_at TIMESTAMPTZ,
+  wake_history JSONB NOT NULL DEFAULT '[]',
+  mode_snapshot JSONB NOT NULL DEFAULT '{}',
+  judge_pin JSONB NOT NULL DEFAULT '{}',
+  origin_kind TEXT NOT NULL DEFAULT 'signal',
+  origin_ref TEXT NOT NULL DEFAULT '',
+  origin_sequence BIGINT NOT NULL DEFAULT 0,
+  base_commit TEXT NOT NULL DEFAULT '',
+  candidate_branch TEXT NOT NULL DEFAULT '',
+  candidate_commit TEXT NOT NULL DEFAULT '',
+  snapshot_run_id TEXT NOT NULL DEFAULT '',
+  verify_run_id TEXT NOT NULL DEFAULT '',
+  latest_session_id TEXT NOT NULL DEFAULT '',
+  latest_report JSONB NOT NULL DEFAULT '{}',
+  lease_token TEXT NOT NULL DEFAULT '',
+  lease_until TIMESTAMPTZ,
+  attempt_seq INT NOT NULL DEFAULT 0,
+  review_round INT NOT NULL DEFAULT 0,
+  fallback_due_at TIMESTAMPTZ,
+  fallback_sent_at TIMESTAMPTZ,
+  observe_until TIMESTAMPTZ,
+  reopen_until TIMESTAMPTZ,
+  reopen_count INT NOT NULL DEFAULT 0,
+  version BIGINT NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  resolved_at TIMESTAMPTZ,
+  closed_at TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS aib_cases_open_active_key
+  ON aib_cases(scope, project_id, (CASE WHEN scope='personal' THEN owner_id ELSE '' END), agent_id, active_key)
+  WHERE status <> 'closed';
+
+CREATE INDEX IF NOT EXISTS aib_cases_scope_updated
+  ON aib_cases(scope, project_id, owner_id, updated_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS aib_cases_reconcile_due
+  ON aib_cases(next_wake_at, id)
+  WHERE status IN ('open', 'ready', 'running', 'verifying', 'observing');
+
+CREATE TABLE IF NOT EXISTS aib_case_links (
+  kind TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  owner_id TEXT NOT NULL DEFAULT '',
+  case_id TEXT NOT NULL REFERENCES aib_cases(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (kind, ref, scope, project_id, owner_id)
+);
+CREATE INDEX IF NOT EXISTS aib_case_links_case ON aib_case_links(case_id);

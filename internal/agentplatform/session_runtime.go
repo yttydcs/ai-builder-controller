@@ -64,6 +64,15 @@ func runtimeTargetAllowed(st *state, source *sessionRecord, target Session, writ
 }
 func (s *Server) authorizeRuntimeRequest(st *state, r *http.Request) error {
 	source := runtimeSource(st, r)
+	if runtimeCaseRoute(r.Pattern) {
+		if source == nil {
+			return memoryUnauthorized()
+		}
+		if source.AutomationScopes != nil && !allowsModule(*source.AutomationScopes, "sessions") {
+			return runtimeModuleDenied()
+		}
+		return nil
+	}
 	if source != nil && source.AutomationScopes != nil && r.URL.Path != "/api/v1/runtime/status" {
 		if !allowsModule(*source.AutomationScopes, "sessions") {
 			return runtimeModuleDenied()

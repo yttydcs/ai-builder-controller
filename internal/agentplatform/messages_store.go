@@ -26,12 +26,14 @@ type messageStore struct {
 	allowPrivate      bool
 	wake              chan struct{}
 	bulkWake          chan struct{}
+	caseWake          chan struct{}
 	batchWake         chan struct{}
 	outboxWake        chan struct{}
 	connectorWake     chan struct{}
 	outboxDirty       atomic.Bool
 	indexDirty        atomic.Bool
 	outboxMu          sync.Mutex
+	residentMu        sync.Mutex
 	healthMu          sync.Mutex
 	healthEvents      []healthEvent
 	consumers         atomic.Pointer[messageConsumerIndex]
@@ -61,6 +63,7 @@ func openMessageStore(scripts *scriptStore, allowPrivate bool) (*messageStore, e
 		http:          messageHTTPClient(allowPrivate),
 		wake:          make(chan struct{}, 1),
 		bulkWake:      make(chan struct{}, 1),
+		caseWake:      make(chan struct{}, 1),
 		batchWake:     make(chan struct{}, 1),
 		outboxWake:    make(chan struct{}, 1),
 		connectorWake: make(chan struct{}, 1),
@@ -74,6 +77,13 @@ func openMessageStore(scripts *scriptStore, allowPrivate bool) (*messageStore, e
 func (d *messageStore) signal() {
 	select {
 	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *messageStore) signalCases() {
+	select {
+	case d.caseWake <- struct{}{}:
 	default:
 	}
 }
@@ -210,7 +220,7 @@ func loadPlatformEvent(ctx context.Context, db tableDB, id string) (PlatformEven
 
 type eventEmitInput struct {
 	threadRouteMatched                                          *bool
-	threadSessionID, threadRouteTargetID                        string
+	threadSessionID, threadRouteTargetID, threadCaseID          string
 	Severity                                                    string `json:"severity,omitempty"`
 	routeResidentRef, routeHealthRef                            string
 	Summary                                                     string          `json:"summary"`
@@ -354,6 +364,7 @@ type EventDelivery struct {
 	allowedScopes     []string
 	ingressAppID      string
 	ingressWSVerified bool
+	originalSessionID string
 }
 
 const deliveryFields = "id,event_id,coalesce(subscription_id,''),route_id,route_target_id,interaction_id,lane,source_id,target_kind,target_id,status,attempts,result_ref,last_error,created_at,updated_at,allowed_scopes,ingress_app_id,ingress_ws_verified"

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,39 +21,48 @@ type residentDeviceBinding struct {
 }
 
 type ResidentAgentRecord struct {
-	ID              string                  `json:"id"`
-	Scope           string                  `json:"scope"`
-	ProjectID       string                  `json:"projectId"`
-	OwnerID         string                  `json:"ownerId"`
-	ParentAgentID   string                  `json:"parentAgentId"`
-	Name            string                  `json:"name"`
-	Description     string                  `json:"description"`
-	RoleKind        string                  `json:"roleKind"`
-	Instructions    string                  `json:"instructions"`
-	Enabled         bool                    `json:"enabled"`
-	SortOrder       int                     `json:"sortOrder"`
-	MachineID       string                  `json:"machineId"`
-	Cwd             string                  `json:"cwd"`
-	HarnessID       string                  `json:"harnessId"`
-	ModelID         string                  `json:"modelId"`
-	ConfigOptions   map[string]string       `json:"configOptions"`
-	DefaultWorktree bool                    `json:"defaultWorktree"`
-	BoundDevices    []residentDeviceBinding `json:"boundDevices"`
-	Epoch           int64                   `json:"epoch"`
-	ActiveSessionID string                  `json:"activeSessionId"`
-	CreatedAt       time.Time               `json:"createdAt"`
-	UpdatedAt       time.Time               `json:"updatedAt"`
+	ID                 string                  `json:"id"`
+	Scope              string                  `json:"scope"`
+	ProjectID          string                  `json:"projectId"`
+	OwnerID            string                  `json:"ownerId"`
+	ParentAgentID      string                  `json:"parentAgentId"`
+	Name               string                  `json:"name"`
+	Description        string                  `json:"description"`
+	RoleKind           string                  `json:"roleKind"`
+	Instructions       string                  `json:"instructions"`
+	Enabled            bool                    `json:"enabled"`
+	SortOrder          int                     `json:"sortOrder"`
+	MachineID          string                  `json:"machineId"`
+	Cwd                string                  `json:"cwd"`
+	HarnessID          string                  `json:"harnessId"`
+	ModelID            string                  `json:"modelId"`
+	ConfigOptions      map[string]string       `json:"configOptions"`
+	DefaultWorktree    bool                    `json:"defaultWorktree"`
+	BoundDevices       []residentDeviceBinding `json:"boundDevices"`
+	Mode               *DutyMode               `json:"mode,omitempty"`
+	ModeVersion        int64                   `json:"modeVersion,omitempty"`
+	AutoErrorRollovers []time.Time             `json:"autoErrorRollovers,omitempty"`
+	Epoch              int64                   `json:"epoch"`
+	ActiveSessionID    string                  `json:"activeSessionId"`
+	CreatedAt          time.Time               `json:"createdAt"`
+	UpdatedAt          time.Time               `json:"updatedAt"`
 }
 
 type residentAgentView struct {
 	ResidentAgentRecord
-	ActiveSessionStatus string `json:"activeSessionStatus"`
-	QueuedInboxCount    int    `json:"queuedInboxCount"`
-	CircuitBroken       bool   `json:"circuitBroken"`
+	ActiveSessionStatus   string      `json:"activeSessionStatus"`
+	QueuedInboxCount      int         `json:"queuedInboxCount"`
+	OpenCaseCount         int         `json:"openCaseCount"`
+	WaitingHumanCaseCount int         `json:"waitingHumanCaseCount"`
+	AutoErrorRollovers    []time.Time `json:"-"`
+	CircuitBroken         bool        `json:"circuitBroken"`
 }
 
-func residentView(st *state, a *ResidentAgentRecord) residentAgentView {
+func residentView(st *state, a *ResidentAgentRecord, r *http.Request) residentAgentView {
 	view := residentAgentView{ResidentAgentRecord: *a}
+	if counts, ok := r.Context().Value(residentCountsKey{}).(map[string]residentCaseCounts); ok {
+		view.OpenCaseCount, view.WaitingHumanCaseCount = counts[a.ID].open, counts[a.ID].waiting
+	}
 	if rec := st.Sessions[a.ActiveSessionID]; rec != nil && rec.Session.ArchivedAt == nil {
 		view.ActiveSessionStatus = rec.Session.Status
 		if rec.Hibernated && rec.Session.Status == "idle" {
@@ -64,6 +74,7 @@ func residentView(st *state, a *ResidentAgentRecord) residentAgentView {
 }
 
 type residentAgentSettings struct {
+	Mode            json.RawMessage    `json:"mode"`
 	ParentAgentID   *string            `json:"parentAgentId"`
 	Name            *string            `json:"name"`
 	Description     *string            `json:"description"`
@@ -153,7 +164,7 @@ func (s *Server) listResidentAgents(st *state, r *http.Request, _ []byte) (int, 
 	slices.SortFunc(agents, compareResidentAgents)
 	views := make([]residentAgentView, 0, len(agents))
 	for _, a := range agents {
-		views = append(views, residentView(st, a))
+		views = append(views, residentView(st, a, r))
 	}
 	return 200, map[string]any{"agents": views}, nil
 }
@@ -288,6 +299,26 @@ func (s *Server) configureResidentAgent(st *state, a *ResidentAgentRecord, user 
 		}
 		a.BoundDevices = bindings
 	}
+	if in.Mode != nil {
+		if string(in.Mode) == "null" && a.Mode == nil && a.ModeVersion == 0 {
+			return validateResidentTree(st, a)
+		}
+		if s.messages == nil {
+			return caseStoreUnconfigured()
+		}
+		var mode *DutyMode
+		if string(in.Mode) != "null" {
+			mode = &DutyMode{}
+			if err := decodeBody(in.Mode, mode); err != nil {
+				return err
+			}
+			if err := mode.normalize(a.Scope, a.ProjectID); err != nil {
+				return err
+			}
+		}
+		a.Mode = mode
+		a.ModeVersion++
+	}
 	return validateResidentTree(st, a)
 }
 
@@ -331,7 +362,8 @@ func (s *Server) createResidentAgent(st *state, r *http.Request, raw []byte) (in
 		response["session"] = s.sessionReadView(rec)
 	}
 	s.syncResidentProject(st, a.ProjectID)
-	response["agent"] = residentView(st, a)
+	s.queueDutyMode(st, a, a.OwnerID)
+	response["agent"] = residentView(st, a, r)
 	return 201, response, nil
 }
 
@@ -345,15 +377,22 @@ func (s *Server) updateResidentAgent(st *state, r *http.Request, raw []byte) (in
 	if err := decodeBody(raw, &in); err != nil {
 		return 0, nil, err
 	}
+	oldName, oldEnabled := a.Name, a.Enabled
 	if err := s.configureResidentAgent(st, a, user, in); err != nil {
 		return 0, nil, err
 	}
 	if rec := st.Sessions[a.ActiveSessionID]; rec != nil {
 		rec.ResidentRoleKind = a.RoleKind
+		if rec.Session.ArchivedAt == nil && rec.Session.Title == oldName && oldName != a.Name {
+			rec.Session.Title, rec.Session.UpdatedAt = a.Name, s.now().UTC()
+		}
+	}
+	if in.Mode != nil || oldName != a.Name || oldEnabled != a.Enabled {
+		s.queueDutyMode(st, a, user)
 	}
 	a.UpdatedAt = s.now().UTC()
 	s.syncResidentProject(st, a.ProjectID)
-	return 200, map[string]any{"agent": residentView(st, a)}, nil
+	return 200, map[string]any{"agent": residentView(st, a, r)}, nil
 }
 
 func (s *Server) syncResidentProject(st *state, projectID string) {
@@ -396,7 +435,7 @@ func (s *Server) ensureResidentAgent(st *state, r *http.Request, raw []byte) (in
 	if err != nil {
 		return 0, nil, err
 	}
-	return 200, map[string]any{"agent": residentView(st, a), "session": s.sessionReadView(rec)}, nil
+	return 200, map[string]any{"agent": residentView(st, a, r), "session": s.sessionReadView(rec)}, nil
 }
 
 type residentOpenKey struct{}
@@ -414,10 +453,14 @@ func (s *Server) ensureResidentSession(st *state, a *ResidentAgentRecord) (*sess
 }
 
 func (s *Server) ensureResidentSessionWithCause(st *state, a *ResidentAgentRecord, root string, hop int, scopes *[]string) (*sessionRecord, error) {
+	seed := &residentOpenSeed{agent: a, root: root, hop: hop, scopes: scopes}
 	if rec := st.Sessions[a.ActiveSessionID]; rec != nil && rec.Session.ArchivedAt == nil {
+		if rec.Session.Status == "error" || rec.WorktreeCleaned {
+			return s.recoverResidentSession(st, a, rec, seed)
+		}
 		return rec, nil
 	}
-	return s.openResidentSessionWithSeed(st, a, &residentOpenSeed{agent: a, root: root, hop: hop, scopes: scopes})
+	return s.openResidentSessionWithSeed(st, a, seed)
 }
 
 func (s *Server) openResidentSession(st *state, a *ResidentAgentRecord) (*sessionRecord, error) {
@@ -557,20 +600,29 @@ func (s *Server) rolloverResidentAgent(st *state, r *http.Request, raw []byte) (
 		return 0, nil, invalid("Rollover note must be at most 4000 characters.")
 	}
 	previous := a.ActiveSessionID
+	rec, err := s.rolloverResidentSession(st, a, in.Note, &residentOpenSeed{})
+	if err != nil {
+		return 0, nil, err
+	}
+	return 200, map[string]any{"agent": residentView(st, a, r), "session": s.sessionReadView(rec), "previousSessionId": previous}, nil
+}
+
+func (s *Server) rolloverResidentSession(st *state, a *ResidentAgentRecord, note string, seed *residentOpenSeed) (*sessionRecord, error) {
+	previous := a.ActiveSessionID
 	old := st.Sessions[previous]
 	if old != nil {
 		if err := s.archiveResidentSession(st, old); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 	}
-	seed := &residentOpenSeed{agent: a}
+	seed.agent = a
 	if old != nil && (old.Session.AutoApprove || old.EverAutoApproved) {
 		aa := old.Session.AutoApprove
 		seed.autoApprove = &aa
 	}
 	rec, err := s.openResidentSessionWithSeed(st, a, seed)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	if old != nil {
 		rec.Session.HandoffFromSessionID = previous
@@ -594,20 +646,34 @@ func (s *Server) rolloverResidentAgent(st *state, r *http.Request, raw []byte) (
 		for _, env := range rec.Inbox {
 			pending = append(pending, env.ID)
 		}
-		detail, err := json.Marshal(map[string]any{"pendingInboxIds": pending, "activeChildSessionIds": children, "note": in.Note})
+		detail, err := json.Marshal(map[string]any{"pendingInboxIds": pending, "activeChildSessionIds": children, "note": note})
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		if err := s.ensureSessionEventsLoaded(old); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		rec.ResidentHandoff = strings.Replace(handoffPrompt(old, 0), "</handoff_context>", string(detail)+"\n</handoff_context>", 1)
 		s.queueResidentMessageChange(st, residentMessageChange{PreviousSessionID: previous, SessionID: rec.Session.ID})
-	} else if in.Note != "" {
-		detail, _ := json.Marshal(in.Note)
+	} else if note != "" {
+		detail, _ := json.Marshal(note)
 		rec.ResidentHandoff = "<handoff_context>\n" + string(detail) + "\n</handoff_context>\n"
 	}
-	return 200, map[string]any{"agent": residentView(st, a), "session": s.sessionReadView(rec), "previousSessionId": previous}, nil
+	return rec, nil
+}
+
+func (s *Server) recoverResidentSession(st *state, a *ResidentAgentRecord, rec *sessionRecord, seed *residentOpenSeed) (*sessionRecord, error) {
+	now := s.now().UTC()
+	recent := slices.DeleteFunc(slices.Clone(a.AutoErrorRollovers), func(at time.Time) bool { return !at.Add(15 * time.Minute).After(now) })
+	if len(recent) >= 2 {
+		return rec, nil
+	}
+	next, err := s.rolloverResidentSession(st, a, "Automatic recovery from a failed frontdesk session.", seed)
+	if err != nil {
+		return nil, err
+	}
+	a.AutoErrorRollovers = append(recent, now)
+	return next, nil
 }
 
 func (s *Server) deleteResidentAgent(st *state, r *http.Request, raw []byte) (int, any, error) {
@@ -670,10 +736,20 @@ func residentRolePrompt(st *state, rec *sessionRecord) string {
 }
 
 type residentMessageChange struct {
-	ID                string `json:"id,omitempty"`
-	PreviousSessionID string `json:"previousSessionId,omitempty"`
-	SessionID         string `json:"sessionId,omitempty"`
-	DeletedAgentID    string `json:"deletedAgentId,omitempty"`
+	ID                string               `json:"id,omitempty"`
+	PreviousSessionID string               `json:"previousSessionId,omitempty"`
+	SessionID         string               `json:"sessionId,omitempty"`
+	DeletedAgentID    string               `json:"deletedAgentId,omitempty"`
+	DutyAgent         *ResidentAgentRecord `json:"dutyAgent,omitempty"`
+	DutyAuthor        string               `json:"dutyAuthor,omitempty"`
+}
+
+func (s *Server) queueDutyMode(st *state, a *ResidentAgentRecord, author string) {
+	if a.ModeVersion == 0 {
+		return
+	}
+	copy := *a
+	s.queueResidentMessageChange(st, residentMessageChange{ID: a.ID + ":" + strconv.Itoa(len(st.ResidentMessageChanges)) + ":" + strconv.FormatInt(s.now().UnixNano(), 10), DutyAgent: &copy, DutyAuthor: author})
 }
 
 func (s *Server) queueResidentMessageChange(st *state, change residentMessageChange) {
@@ -698,6 +774,8 @@ func (change residentMessageChange) key() string {
 
 // Called by the serialized outbox worker. The database never sees the state lock.
 func (s *Server) flushResidentMessageChanges(ctx context.Context) error {
+	s.messages.residentMu.Lock()
+	defer s.messages.residentMu.Unlock()
 	s.store.mu.Lock()
 	changes := slices.Clone(s.store.state.ResidentMessageChanges)
 	s.store.mu.Unlock()
@@ -707,7 +785,16 @@ func (s *Server) flushResidentMessageChanges(ctx context.Context) error {
 	now := s.now().UTC()
 	err := pgx.BeginFunc(ctx, s.messages.pg, func(tx pgx.Tx) error {
 		for _, change := range changes {
+			if change.DutyAgent != nil {
+				if err := s.projectDutyMode(ctx, tx, *change.DutyAgent, change.DutyAuthor, now); err != nil {
+					return err
+				}
+				continue
+			}
 			if change.DeletedAgentID != "" {
+				if _, err := tx.Exec(ctx, "DELETE FROM aib_message_routes WHERE managed_by_agent_id=$1", change.DeletedAgentID); err != nil {
+					return err
+				}
 				if _, err := tx.Exec(ctx, `UPDATE aib_route_targets SET paused_auth=true,updated_at=$2
  WHERE target_kind='resident_agent' AND target_id=$1`, change.DeletedAgentID, now); err != nil {
 					return err

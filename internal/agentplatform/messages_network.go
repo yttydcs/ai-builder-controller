@@ -226,9 +226,9 @@ func (s *Server) sendChannel(ctx context.Context, c MessageChannel, in channelMe
 			id, c.ID, delivery, messageID, status, errorText, now, providerID, in.interactionID, op, version, conversation, in.To, providerApp, retryAt); err != nil {
 			return err
 		}
-		if c.Provider == "feishu" && providerID != "" && providerApp != "" && in.sessionID != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at)
- VALUES($1,$2,$3,$4,$5) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, providerID, in.sessionID, providerApp, now); err != nil {
+		if c.Provider == "feishu" && providerID != "" && providerApp != "" && (in.sessionID != "" || in.caseID != "") {
+			if _, err := tx.Exec(ctx, `INSERT INTO aib_conversation_links(channel_id,thread_key,session_id,app_id,created_at,case_id)
+ VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(channel_id,thread_key) DO NOTHING`, c.ID, providerID, in.sessionID, providerApp, now, in.caseID); err != nil {
 				return err
 			}
 		}

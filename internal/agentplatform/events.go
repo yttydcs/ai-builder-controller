@@ -225,8 +225,9 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 		record.WorktreeSourceCwd = ""
 	case "worktree_ready":
 		var data struct {
-			Cwd    string `json:"cwd"`
-			Branch string `json:"branch"`
+			Cwd        string `json:"cwd"`
+			Branch     string `json:"branch"`
+			BaseCommit string `json:"baseCommit,omitempty"`
 		}
 		if err := decodeMap(incoming.Data, &data); err != nil {
 			return invalid("worktree_ready requires cwd and branch.")
@@ -235,6 +236,12 @@ func (s *Server) applyEvent(st *state, record *sessionRecord, incoming IncomingE
 			return invalid("worktree_ready directory or branch is outside this session worktree scope.")
 		}
 		if !record.WorktreeCleaned {
+			if data.BaseCommit != "" && !validCaseCommit(data.BaseCommit) {
+				return invalid("worktree_ready baseCommit must be a Git commit ID.")
+			}
+			if current.CaseID != "" && record.CaseBaseCommit == "" {
+				record.CaseBaseCommit = data.BaseCommit
+			}
 			current.Cwd, current.WorktreeBranch = data.Cwd, data.Branch
 			record.PendingUncommittedPatch = ""
 		}

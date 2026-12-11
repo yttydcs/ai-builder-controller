@@ -53,27 +53,27 @@ type Config struct {
 }
 
 type Server struct {
-	presenceMu           sync.Mutex
-	presence             map[string]map[string]presenceEntry
-	runtimeChanged       chan struct{}
-	probeWaiters         map[string]chan probeOutcome
-	diffWaiters          map[string]chan probeOutcome
-	cleanupWaiters       map[string]chan commandResult
-	devicePermissions    map[string]devicePermissionWaiter
-	store                *store
-	adminHash            string
-	origins              map[string]bool
-	now                  func() time.Time
-	mux                  *http.ServeMux
-	auth                 *authRuntime
-	results              map[string]resultSequenceCache
-	resources            *resourceStore
-	memories             *memoryStore
-	tables               *tableStore
-	scripts              *scriptStore
-	messages             *messageStore
-	remote               *remoteBroker
-	storage              *storageStore
+	presenceMu        sync.Mutex
+	presence          map[string]map[string]presenceEntry
+	runtimeChanged    chan struct{}
+	probeWaiters      map[string]chan probeOutcome
+	diffWaiters       map[string]chan probeOutcome
+	cleanupWaiters    map[string]chan commandResult
+	devicePermissions map[string]devicePermissionWaiter
+	store             *store
+	adminHash         string
+	origins           map[string]bool
+	now               func() time.Time
+	mux               *http.ServeMux
+	auth              *authRuntime
+	results           map[string]resultSequenceCache
+	resources         *resourceStore
+	memories          *memoryStore
+	tables            *tableStore
+	scripts           *scriptStore
+	messages          *messageStore
+	remote            *remoteBroker
+	storage           *storageStore
 	// authFence serializes Controller membership mutations (write lock) against
 	// memory authorization/commit critical sections (read lock). Lock order:
 	// authFence -> store.mu -> memories.mu; memory operations must release
@@ -375,6 +375,7 @@ func (s *Server) routes() {
 	s.sessionShareRoutes()
 	s.collaborationRoutes()
 	s.residentAgentRoutes()
+	s.caseRoutes()
 	s.inspectionRoutes()
 	s.resourceRoutes()
 	s.resourceSyncRoutes()
@@ -515,6 +516,16 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 			s.authFence.Lock()
 			defer s.authFence.Unlock()
 		}
+		if s.messages != nil && strings.HasPrefix(pattern[strings.IndexByte(pattern, ' ')+1:], "/api/v1/resident-agents") {
+			if pattern == "GET /api/v1/resident-agents" {
+				s.authFence.RLock()
+				defer s.authFence.RUnlock()
+			}
+			if err := s.prepareResidentDutyRequest(r, pattern, raw); err != nil {
+				writeError(w, messageDBError(err))
+				return
+			}
+		}
 		s.store.mu.Lock()
 		locked := true
 		defer func() {
@@ -596,6 +607,14 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 					s.store.mu.Unlock()
 					s.finishWorkspaceHTTP(w, r, ticket)
 					return
+				}
+				if s.messages != nil && (pattern == "POST /api/v1/resident-agents" || pattern == "PATCH /api/v1/resident-agents/{id}" || pattern == "POST /api/v1/resident-agents/{id}/delete") {
+					locked = false
+					s.store.mu.Unlock()
+					if err := s.flushResidentMessageChanges(r.Context()); err != nil {
+						writeError(w, messageDBError(err))
+						return
+					}
 				}
 				w.WriteHeader(old.Status)
 				_, _ = w.Write(response)
@@ -708,6 +727,14 @@ func (s *Server) route(pattern, role string, mutates bool, fn endpoint) {
 					writeError(w, err)
 					return
 				}
+			}
+		}
+		if mutates && s.messages != nil && (pattern == "POST /api/v1/resident-agents" || pattern == "PATCH /api/v1/resident-agents/{id}" || pattern == "POST /api/v1/resident-agents/{id}/delete") {
+			locked = false
+			s.store.mu.Unlock()
+			if err := s.flushResidentMessageChanges(r.Context()); err != nil {
+				writeError(w, messageDBError(err))
+				return
 			}
 		}
 		if ticket, ok := response.(workspaceTicket); ok {
@@ -885,7 +912,7 @@ func changesAuthorization(pattern string) bool {
 		return true
 	}
 	switch pattern {
-	case "POST /api/v1/resident-agents/{id}/delete", "POST /api/v1/resident-agents/{id}/rollover", "PATCH /api/v1/projects/{id}", "PATCH /api/v1/projects/{id}/members/{userId}", "POST /api/v1/projects", "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/invitations/accept":
+	case "POST /api/v1/resident-agents", "PATCH /api/v1/resident-agents/{id}", "POST /api/v1/resident-agents/{id}/delete", "POST /api/v1/resident-agents/{id}/ensure-session", "POST /api/v1/resident-agents/{id}/rollover", "PATCH /api/v1/projects/{id}", "PATCH /api/v1/projects/{id}/members/{userId}", "POST /api/v1/projects", "POST /api/v1/projects/{id}/members/{userId}/remove", "POST /api/v1/invitations/accept":
 		return true
 	}
 	return false

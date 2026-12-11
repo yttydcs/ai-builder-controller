@@ -47,6 +47,7 @@ func (s *Server) messageRoutes() {
 		"POST /api/v1/channels/{id}/delete", "POST /api/v1/channels/{id}/send", "POST /api/v1/channels/{id}/test",
 		"GET /api/v1/messages/routes", "POST /api/v1/messages/routes", "GET /api/v1/messages/routes/{id}",
 		"POST /api/v1/messages/routes/{id}", "POST /api/v1/messages/routes/{id}/delete",
+		"PATCH /api/v1/messages/routes/{id}", "DELETE /api/v1/messages/routes/{id}",
 		"GET /api/v1/messages/topology",
 		"GET /api/v1/messages/events/{id}/trace",
 		"GET /api/v1/messages/runs", "POST /api/v1/messages/runs", "GET /api/v1/messages/runs/{id}",
@@ -84,15 +85,15 @@ func (s *Server) messageRoutes() {
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Referrer-Policy", "no-referrer")
 			}
-			if r.Method == "POST" && !a.canWrite() {
+			if (r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete) && !a.canWrite() {
 				writeError(w, messageForbidden())
 				return
 			}
-			if strings.HasSuffix(pattern, "/delete") && a.token != nil && !a.token.AllowDelete {
+			if (r.Method == http.MethodDelete || strings.HasSuffix(pattern, "/delete")) && a.token != nil && !a.token.AllowDelete {
 				writeError(w, messageForbidden())
 				return
 			}
-			if r.Method == http.MethodPost && (pattern == "POST /api/v1/event-sources/{id}/delete" ||
+			if r.Method == http.MethodPatch || r.Method == http.MethodDelete || r.Method == http.MethodPost && (pattern == "POST /api/v1/event-sources/{id}/delete" ||
 				pattern == "POST /api/v1/channels/{id}/delete" || strings.HasPrefix(pattern, "POST /api/v1/messages/routes") ||
 				strings.HasSuffix(pattern, "/subscriptions") || strings.HasPrefix(pattern, "POST /api/v1/event-subscriptions/") ||
 				pattern == "POST /api/v1/messages/identity-bindings/{id}/delete") {

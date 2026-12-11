@@ -76,7 +76,15 @@ func (s *Server) runtimeDeviceLocked(st *state, r *http.Request, id string) (per
 	if terminal(source.Session.Status) || source.Session.Status == "closing" || source.Session.ArchivedAt != nil || source.WorktreeCleaned {
 		return d, view, missing()
 	}
-	if agent := st.ResidentAgents[source.Session.ResidentAgentID]; agent != nil && agent.ActiveSessionID == source.Session.ID {
+	readOnly := source.Session.CaseRole == "reviewer" || source.CasePhase == "diagnose" &&
+		(source.CaseProtocol == incidentProtocol || source.CaseProtocol == batchProtocol)
+	for ancestor, seen := st.Sessions[source.Session.ParentSessionID], map[string]bool{source.Session.ID: true}; ancestor != nil && !seen[ancestor.Session.ID]; ancestor = st.Sessions[ancestor.Session.ParentSessionID] {
+		seen[ancestor.Session.ID] = true
+		readOnly = readOnly || ancestor.Session.CaseRole == "reviewer" || ancestor.CasePhase == "diagnose" &&
+			(ancestor.CaseProtocol == incidentProtocol || ancestor.CaseProtocol == batchProtocol)
+	}
+	if agent := owningResidentAgent(st, source); agent != nil &&
+		(source.Session.CaseID != "" || agent.ActiveSessionID == source.Session.ID) {
 		for _, binding := range agent.BoundDevices {
 			if binding.DeviceID != id {
 				continue
@@ -85,6 +93,19 @@ func (s *Server) runtimeDeviceLocked(st *state, r *http.Request, id string) (per
 				return d, view, missing()
 			}
 			view.Mode, view.Source = binding.Mode, "resident_agent"
+			if p := st.Projects[source.Session.ProjectID]; p != nil && source.Session.ResidentAgentID == "" {
+				for _, b := range p.BoundDevices {
+					if b.DeviceID == id && (b.Mode == "read_only" || view.Mode == "allow" && (b.Mode == "ask" || b.Mode == "")) {
+						view.Mode = b.Mode
+						if view.Mode == "" {
+							view.Mode = "ask"
+						}
+					}
+				}
+			}
+			if readOnly {
+				view.Mode = "read_only"
+			}
 			return d, view, nil
 		}
 	}
@@ -95,12 +116,18 @@ func (s *Server) runtimeDeviceLocked(st *state, r *http.Request, id string) (per
 				if view.Mode == "" {
 					view.Mode = "ask"
 				}
+				if readOnly {
+					view.Mode = "read_only"
+				}
 				return d, view, nil
 			}
 		}
 	}
 	if source.TempDeviceGrants[id] == "ask" && source.Session.OwnerID == d.OwnerID {
 		view.Mode, view.Source = "ask", "session_grant"
+		if readOnly {
+			view.Mode = "read_only"
+		}
 		return d, view, nil
 	}
 	return d, view, missing()
