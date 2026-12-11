@@ -3,6 +3,7 @@ package agentplatform
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -217,6 +218,7 @@ func TestM4AskAllowDenyWatchAndNoNativePermissionCommand(t *testing.T) {
 }
 
 func TestM4TemporaryGrantAndPermissionCancellation(t *testing.T) {
+	fingerprint := "SHA256:" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	for _, cancelKind := range []string{"context", "interrupt", "close", "revoke"} {
 		t.Run(cancelKind, func(t *testing.T) {
 			m3Isolate(t)
@@ -229,7 +231,7 @@ func TestM4TemporaryGrantAndPermissionCancellation(t *testing.T) {
 			status, value = f.owner.request("POST", "/api/v1/sessions/"+session+"/messages", map[string]any{"text": "inspect @device", "references": []any{map[string]any{"kind": "device", "id": f.device}}})
 			expect(t, status, 202, value)
 			f.f.server.store.mu.Lock()
-			f.f.server.store.state.Remote = &remoteState{Settings: map[string]RemoteSettings{f.device: {DeviceID: f.device, SSHHostKeyFingerprint: "SHA256:fixture"}}, Sessions: map[string]*remoteSessionRecord{}, Operations: map[string]*remoteOperationRecord{}}
+			f.f.server.store.state.Remote = &remoteState{Settings: map[string]RemoteSettings{f.device: {DeviceID: f.device, Version: 1, SSHHostKeyFingerprint: fingerprint}}, Sessions: map[string]*remoteSessionRecord{}, Operations: map[string]*remoteOperationRecord{}}
 			f.f.server.store.mu.Unlock()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -258,6 +260,7 @@ func TestM4TemporaryGrantAndPermissionCancellation(t *testing.T) {
 }
 
 func TestM4AllowSSHHTTPAndOwnerDirectAccess(t *testing.T) {
+	fingerprint := "SHA256:" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	for _, kind := range []string{"ssh", "http", "kubernetes"} {
 		t.Run(kind, func(t *testing.T) {
 			m3Isolate(t)
@@ -275,7 +278,7 @@ func TestM4AllowSSHHTTPAndOwnerDirectAccess(t *testing.T) {
 			}
 			_, _, token := m4Runtime(t, f, "allow")
 			f.f.server.store.mu.Lock()
-			f.f.server.store.state.Remote = &remoteState{Settings: map[string]RemoteSettings{f.device: {DeviceID: f.device, SSHHostKeyFingerprint: "SHA256:fixture"}}, Sessions: map[string]*remoteSessionRecord{}, Operations: map[string]*remoteOperationRecord{}}
+			f.f.server.store.state.Remote = &remoteState{Settings: map[string]RemoteSettings{f.device: {DeviceID: f.device, Version: 1, SSHHostKeyFingerprint: fingerprint}}, Sessions: map[string]*remoteSessionRecord{}, Operations: map[string]*remoteOperationRecord{}}
 			f.f.server.store.mu.Unlock()
 			body := map[string]any{"command": "id"}
 			relayKind := "ssh_exec"

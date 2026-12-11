@@ -255,7 +255,11 @@ func TestClusterIdleScaleDownWaitsForArchiveReclaim(t *testing.T) {
 	next, _ := cloneState(s.store.state)
 	w := next.Machines["worker-idle"]
 	w.LastActiveAt = f.f.clock.Add(-61 * time.Second)
-	next.Sessions["session-idle"] = &sessionRecord{Session: Session{ID: "session-idle", MachineID: cluster, HarnessID: "codex", Cwd: "/workspace", Status: "idle", CreatedAt: f.f.clock, UpdatedAt: f.f.clock, OwnerID: f.owner.userID}, WorkerMachineID: w.Machine.ID, InstanceID: w.Machine.InstanceID}
+	next.Sessions["session-idle"] = &sessionRecord{Session: Session{
+		ID: "session-idle", MachineID: cluster, HarnessID: "codex", Cwd: "/workspace", Title: "Idle session",
+		Status: "idle", CreatedAt: f.f.clock, UpdatedAt: f.f.clock, OwnerID: f.owner.userID,
+	}, WorkerMachineID: w.Machine.ID, InstanceID: w.Machine.InstanceID,
+		Events: []Event{}, EventHashes: map[string]string{}, PendingPermissions: map[string][]string{}}
 	err := s.saveRuntimeState(next)
 	s.store.mu.Unlock()
 	if err != nil {

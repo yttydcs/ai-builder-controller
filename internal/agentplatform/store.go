@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -120,6 +121,12 @@ func openStoreWithConfig(cfg Config) (*store, error) {
 		if err := json.Unmarshal(data, &loaded); err != nil {
 			return state{}, nil, false, fmt.Errorf("invalid state; existing data was not changed: %w", err)
 		}
+		rewrite := false
+		for _, c := range loaded.Commands {
+			if repairWorkspaceCommand(c) {
+				rewrite = true
+			}
+		}
 		if err := validateState(loaded); err != nil {
 			return state{}, nil, false, fmt.Errorf("invalid state; existing data was not changed: %w", err)
 		}
@@ -138,16 +145,17 @@ func openStoreWithConfig(cfg Config) (*store, error) {
 			if err := backupStateVersion(path, data, loaded.Version); err != nil {
 				return state{}, nil, false, err
 			}
-			if pg == nil {
-				encoded, err := json.Marshal(next)
-				if err != nil {
-					return state{}, nil, false, err
-				}
-				if err := s.saveFile(next, encoded); err != nil {
-					return state{}, nil, false, fmt.Errorf("persist migrated state: %w", err)
-				}
-			}
 			loaded = next
+			rewrite = true
+		}
+		if pg == nil && rewrite {
+			encoded, err := json.Marshal(loaded)
+			if err != nil {
+				return state{}, nil, false, err
+			}
+			if err := s.saveFile(loaded, encoded); err != nil {
+				return state{}, nil, false, fmt.Errorf("persist recovered state: %w", err)
+			}
 		}
 		if loaded.SessionShares == nil {
 			loaded.SessionShares = map[string]*sessionShareRecord{}
@@ -180,6 +188,20 @@ func openStoreWithConfig(cfg Config) (*store, error) {
 	}
 	success = true
 	return s, nil
+}
+
+func workspaceProbeCommandType(kind string) bool {
+	return kind == "workspace_probe" || kind == "workspace_files" || kind == "repo_sync" || kind == "git_diff"
+}
+
+func repairWorkspaceCommand(c *commandRecord) bool {
+	if c == nil || c.Command.SessionID == "" || !workspaceProbeCommandType(c.Command.Type) {
+		return false
+	}
+	slog.Warn("retiring persisted machine command with a session ID", "commandId", c.Command.ID, "commandType", c.Command.Type)
+	c.Command.SessionID = ""
+	c.Retired = true
+	return true
 }
 
 func validateState(s state) error {
@@ -247,10 +269,16 @@ func validateState(s state) error {
 			scope == "project" && s.Projects[agent.ProjectID] == nil {
 			return errors.New("invalid resident agent scope")
 		}
-		if rec := s.Sessions[agent.ActiveSessionID]; agent.ActiveSessionID != "" &&
-			(rec == nil || rec.Session.ResidentAgentID != id || rec.Session.ResidentEpoch != agent.Epoch ||
-				rec.Session.OwnerID != agent.OwnerID || rec.Session.ProjectID != agent.ProjectID || sessionMessageScope(rec) != agent.Scope) {
-			return errors.New("invalid resident agent session binding")
+		if agent.ActiveSessionID != "" {
+			rec := s.Sessions[agent.ActiveSessionID]
+			if rec == nil || rec.Session.ResidentAgentID != id || rec.Session.ResidentEpoch != agent.Epoch ||
+				rec.Session.OwnerID != agent.OwnerID || rec.Session.ProjectID != agent.ProjectID {
+				return errors.New("invalid resident agent session binding")
+			}
+			// Older system sessions get their scope from the bound slot.
+			if sessionMessageScope(rec) != agent.Scope && !(agent.Scope == "system" && rec.Session.ResidentScope == "") {
+				return errors.New("invalid resident agent session binding")
+			}
 		}
 	}
 	for id, r := range s.Sessions {
@@ -367,7 +395,7 @@ func validateState(s state) error {
 				nodeBinaryNames[osName+"/"+arch] == "" || size <= 0 || size > maxNodeBinaryBytes || size != float64(int64(size)) || !idle || !force {
 				return errors.New("invalid self-update command")
 			}
-		} else if c.Command.Type == "workspace_probe" || c.Command.Type == "workspace_files" || c.Command.Type == "repo_sync" || c.Command.Type == "git_diff" {
+		} else if workspaceProbeCommandType(c.Command.Type) {
 			if c.Command.SessionID != "" {
 				return errors.New("invalid workspace probe command")
 			}
@@ -425,6 +453,9 @@ func (s *store) isPG() bool {
 }
 
 func (s *store) commit(next state, reserveControl bool) error {
+	if err := validateState(next); err != nil {
+		return err
+	}
 	if s.pg != nil {
 		return s.savePG(next)
 	}

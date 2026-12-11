@@ -1255,6 +1255,7 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 	if err != nil {
 		return state{}, nil, fmt.Errorf("query aib_cp_commands: %w", err)
 	}
+	var commandRepairs pgx.Batch
 	for cRows.Next() {
 		var id string
 		var ord int64
@@ -1268,11 +1269,16 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 			cRows.Close()
 			return state{}, nil, fmt.Errorf("decode command %s: %w", id, err)
 		}
+		repaired := repairWorkspaceCommand(&cmd)
 		st.Commands = append(st.Commands, &cmd)
 		canon, err := json.Marshal(&cmd)
 		if err != nil {
 			cRows.Close()
 			return state{}, nil, err
+		}
+		if repaired {
+			commandRepairs.Queue(`UPDATE aib_cp_commands SET session_id = '', retired = TRUE, record = $2, updated_at = NOW() WHERE id = $1`,
+				id, sanitizeJSONB(canon))
 		}
 		sh.commands[id] = pgCommandShadow{ord: ord, hash: sha256.Sum256(canon)}
 		if ord > sh.nextCommandOrd {
@@ -1352,6 +1358,11 @@ func (p *pgControlStore) loadState(ctx context.Context) (state, *pgStateShadow, 
 	}
 	if err := validateState(st); err != nil {
 		return state{}, nil, fmt.Errorf("validate PostgreSQL control-plane state: %w", err)
+	}
+	if commandRepairs.Len() != 0 {
+		if err := p.pool.SendBatch(ctx, &commandRepairs).Close(); err != nil {
+			return state{}, nil, fmt.Errorf("persist PostgreSQL command repairs: %w", err)
+		}
 	}
 	return st, sh, nil
 }

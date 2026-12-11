@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -416,6 +417,93 @@ func pgControlTestDSN(t *testing.T) string {
 	q.Set("search_path", schemaID)
 	parsed.RawQuery = q.Encode()
 	return parsed.String()
+}
+
+func TestControlPlanePGRepairsLegacyGitDiffCommand(t *testing.T) {
+	f := setup(t)
+	machine, _, _ := f.machine("linux", 1)
+	session, _ := f.open(machine, "/work")
+	next, err := cloneState(f.server.store.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{StateFile: filepath.Join(t.TempDir(), "state.json"), AdminToken: ownerToken, PostgresDSN: pgControlTestDSN(t)}
+	st, err := openStoreWithConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if st != nil {
+			if err := st.close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	if err := st.commit(next, false); err != nil {
+		t.Fatal(err)
+	}
+	bad := &commandRecord{Command: Command{
+		ID: "command_legacy_diff", MachineID: machine, SessionID: session, Type: "git_diff", CreatedAt: f.now(),
+		Payload: map[string]any{"cwd": "/work"},
+	}, InstanceID: "instance-1"}
+	next.Commands = append(next.Commands, bad)
+	if err := st.commit(next, false); err == nil || err.Error() != "invalid workspace probe command" {
+		t.Fatalf("commit malformed git_diff: %v", err)
+	}
+	raw, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const ord = 42
+	// The insert only succeeds if the rejected commit left no row behind.
+	if _, err := st.pg.pool.Exec(ctx, `INSERT INTO aib_cp_commands (id, ord, machine_id, session_id, record) VALUES ($1, $2, $3, $4, $5)`,
+		bad.Command.ID, ord, machine, session, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = openStoreWithConfig(cfg)
+	if err != nil {
+		t.Fatalf("open PostgreSQL state with legacy command: %v", err)
+	}
+	if err := validateState(st.state); err != nil {
+		t.Fatal(err)
+	}
+	got := st.state.Commands[len(st.state.Commands)-1]
+	if got.Command.ID != bad.Command.ID || got.Command.SessionID != "" || !got.Retired {
+		t.Fatalf("unexpected loaded command: %+v", got)
+	}
+	var rowMachine, rowSession string
+	var rowOrd int64
+	var retired bool
+	if err := st.pg.pool.QueryRow(ctx, `SELECT ord, machine_id, session_id, retired, record FROM aib_cp_commands WHERE id = $1`, bad.Command.ID).
+		Scan(&rowOrd, &rowMachine, &rowSession, &retired, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var row commandRecord
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	if rowOrd != ord || rowMachine != machine || rowSession != "" || !retired {
+		t.Fatalf("unexpected persisted columns: ord=%d machine=%q session=%q retired=%t", rowOrd, rowMachine, rowSession, retired)
+	}
+	canon, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowCanon, err := json.Marshal(&row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rowCanon, canon) {
+		t.Fatalf("persisted command %s differs from loaded command %s", rowCanon, canon)
+	}
+	if shadow := st.pg.shadow.commands[bad.Command.ID]; shadow != (pgCommandShadow{ord: ord, hash: sha256.Sum256(canon)}) {
+		t.Fatalf("unexpected command shadow: %+v", shadow)
+	}
 }
 
 func TestControlPlanePGMigrationAndIncrementalSync(t *testing.T) {

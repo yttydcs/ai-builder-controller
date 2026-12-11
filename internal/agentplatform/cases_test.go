@@ -466,7 +466,9 @@ func TestCaseFeishuThreadAndArchivedChildFallback(t *testing.T) {
 	front := created["session"].(map[string]any)["id"].(string)
 	child := fixtureSession(t, owner, project, machine)
 	f.event(machine, node, child, "case-feishu-idle", "status", map[string]any{"status": "idle"})
-	f.server.store.state.Sessions[child].Session.ParentSessionID = front
+	childSession := &f.server.store.state.Sessions[child].Session
+	childSession.ParentSessionID = front
+	childSession.DelegationDepth = 1
 	scriptRequest(t, owner, "POST", "/api/v1/sessions/"+child+"/archive", map[string]any{}, 200)
 	wire := scriptRequest(t, owner, "POST", "/api/v1/channels", map[string]any{
 		"name": "Incident Feishu", "provider": "feishu", "projectId": project, "inboundEnabled": true,

@@ -83,8 +83,10 @@ func TestWorkspaceEmptyDirClusterRebuildAfterIdleAndRotation(t *testing.T) {
 			w.LastActiveAt = f.f.clock.Add(-90 * time.Second)
 			st.Sessions["session-hibernated"] = &sessionRecord{Session: Session{
 				ID: "session-hibernated", OwnerID: f.owner.userID, MachineID: cluster, ProjectID: project.(string), WorkspaceID: branchID,
-				HarnessID: "codex", Cwd: branch["path"].(string), Status: "idle", NativeSessionID: "native-fixture",
-			}, WorkerMachineID: oldWorker, Hibernated: true, InstanceID: w.Machine.InstanceID, EventHashes: map[string]string{}}
+				HarnessID: "codex", Title: "Hibernated session", Cwd: branch["path"].(string), Status: "idle", NativeSessionID: "native-fixture",
+				CreatedAt: f.f.now(), UpdatedAt: f.f.now(),
+			}, WorkerMachineID: oldWorker, Hibernated: true, InstanceID: w.Machine.InstanceID,
+				Events: []Event{}, EventHashes: map[string]string{}, PendingPermissions: map[string][]string{}}
 			s.store.mu.Unlock()
 			var archive bytes.Buffer
 			zipped := gzip.NewWriter(&archive)
