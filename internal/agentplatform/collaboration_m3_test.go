@@ -277,6 +277,9 @@ func TestM3RealGitWorktreeAndSynchronousDiffEndpoints(t *testing.T) {
 				t.Fatal("diff not queued")
 			}
 		}
+		if command.SessionID != "" {
+			t.Fatalf("git_diff must have an empty SessionID, got %q", command.SessionID)
+		}
 		requested := command.Payload["cwd"].(string)
 		diff := m3Git(t, requested, "diff", "HEAD")
 		m3Ack(t, f, machine, node, command.ID, map[string]any{"ok": true, "gitDiff": map[string]any{"cwd": requested, "isGitRepo": true, "branch": strings.TrimSpace(m3Git(t, requested, "rev-parse", "--abbrev-ref", "HEAD")), "worktree": requested == cwd, "files": []any{}, "diff": diff, "truncated": false}})

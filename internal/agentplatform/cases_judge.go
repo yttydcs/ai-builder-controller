@@ -3,6 +3,7 @@ package agentplatform
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -81,7 +82,12 @@ func (s *Server) requestCaseGitCheck(ctx context.Context, source *sessionRecord,
 		if err != nil {
 			return err
 		}
-		command, err := s.queue(&next, next.Sessions[current.Session.ID], "git_diff", payload)
+		record := &sessionRecord{
+			Session:         Session{MachineID: current.Session.MachineID},
+			WorkerMachineID: current.WorkerMachineID,
+			InstanceID:      m.Machine.InstanceID,
+		}
+		command, err := s.queue(&next, record, "git_diff", payload)
 		if err != nil {
 			return err
 		}
@@ -100,8 +106,22 @@ func (s *Server) requestCaseGitCheck(ctx context.Context, source *sessionRecord,
 	}
 	defer func() {
 		s.store.mu.Lock()
+		defer s.store.mu.Unlock()
 		delete(s.diffWaiters, id)
-		s.store.mu.Unlock()
+		for i, c := range s.store.state.Commands {
+			if c.Command.ID != id || c.Result != nil || c.Retired {
+				continue
+			}
+			next, err := cloneState(s.store.state)
+			if err == nil {
+				next.Commands[i].Retired = true
+				err = s.saveRuntimeState(next)
+			}
+			if err != nil {
+				slog.Error("retire case Git diff waiter", "commandId", id, "error", err)
+			}
+			break
+		}
 	}()
 	select {
 	case <-ctx.Done():

@@ -363,6 +363,9 @@ func TestClusterSessionDiffUsesItsWorkerWhenCwdIsShared(t *testing.T) {
 			t.Fatal("diff command not queued")
 		}
 	}
+	if command.SessionID != "" {
+		t.Fatalf("git_diff must have an empty SessionID, got %q", command.SessionID)
+	}
 	if poolResult(t, f.f, command.MachineID, tokens[command.MachineID], command.ID, map[string]any{"ok": false, "error": "synthetic unavailable diff"}) != 200 {
 		t.Fatal("diff receipt")
 	}

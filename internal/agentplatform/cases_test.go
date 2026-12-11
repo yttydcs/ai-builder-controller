@@ -3,9 +3,11 @@ package agentplatform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -538,29 +540,32 @@ func TestCaseReportInspectsPinnedWorktreeThroughNode(t *testing.T) {
 		report <- result{status, body}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	var check map[string]any
-	for time.Now().Before(deadline) && check == nil {
+	var check Command
+	for time.Now().Before(deadline) && check.ID == "" {
 		f.server.store.mu.Lock()
 		for _, cr := range f.server.store.state.Commands {
-			if cr.Command.SessionID == session && cr.Command.Type == "git_diff" {
-				check = map[string]any{"id": cr.Command.ID, "payload": cr.Command.Payload}
+			if cr.Command.Type == "git_diff" {
+				check = cr.Command
 				break
 			}
 		}
 		f.server.store.mu.Unlock()
-		if check == nil {
+		if check.ID == "" {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	if check == nil {
+	if check.ID == "" {
 		t.Fatal("no Node Git command for the candidate")
 	}
-	payload := check["payload"].(map[string]any)
+	if check.SessionID != "" || check.MachineID != machine {
+		t.Fatalf("git_diff must target machine %s with an empty SessionID, got machine=%q session=%q", machine, check.MachineID, check.SessionID)
+	}
+	payload := check.Payload
 	bases, ok := payload["caseBases"].(map[string]string)
 	if !ok || bases["."] != base || payload["candidateBranch"] != branch {
 		t.Fatal(payload)
 	}
-	status, body := f.request("POST", "/api/v1/machines/"+machine+"/commands/"+check["id"].(string)+"/result", node, "", map[string]any{
+	status, body := f.request("POST", "/api/v1/machines/"+machine+"/commands/"+check.ID+"/result", node, "", map[string]any{
 		"ok": true, "gitDiff": map[string]any{"baselineChanges": []string{"internal/baseline_test.go"}, "reportedBaselineFiles": []string{}, "candidateCommit": strings.Repeat("b", 40)},
 	})
 	expect(t, status, 200, body)
@@ -574,4 +579,55 @@ func TestCaseReportInspectsPinnedWorktreeThroughNode(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("case report timed out after the Node result")
 	}
+}
+
+func TestCaseGitCheckTimeoutRetiresBoundWorkerCommand(t *testing.T) {
+	f, cluster := clusterFixture(t)
+	const worker = "worker-case-git"
+	clusterFakeWorker(t, f, cluster, worker)
+	status, body := poolRequest(f.owner, "POST", "/api/v1/sessions", map[string]any{
+		"machineId": cluster, "harnessId": "codex", "cwd": "/workspace", "title": "Case Git worktree",
+	})
+	expect(t, status, 201, body)
+
+	s := f.f.server
+	s.store.mu.Lock()
+	source := *s.store.state.Sessions[body["id"].(string)]
+	instance := s.store.state.Machines[worker].Machine.InstanceID
+	s.store.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := s.requestCaseGitCheck(ctx, &source, map[string]any{"cwd": source.Session.Cwd}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("judge check returned %v, want deadline exceeded", err)
+	}
+	s.store.mu.Lock()
+	waiters := len(s.diffWaiters)
+	s.store.mu.Unlock()
+	if waiters != 0 {
+		t.Fatalf("timed-out judge check left %d waiter(s)", waiters)
+	}
+
+	raw, err := os.ReadFile(f.f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted state
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range persisted.Commands {
+		if c.Command.Type != "git_diff" {
+			continue
+		}
+		if c.Command.SessionID != "" || c.Command.MachineID != worker || c.InstanceID != instance {
+			t.Fatalf("git_diff identity machine=%q instance=%q session=%q, want machine=%q instance=%q and empty session",
+				c.Command.MachineID, c.InstanceID, c.Command.SessionID, worker, instance)
+		}
+		if !c.Retired || c.Result != nil {
+			t.Fatalf("persisted git_diff after timeout has retired=%t result=%v", c.Retired, c.Result)
+		}
+		return
+	}
+	t.Fatal("no persisted git_diff command for the bound worker")
 }
