@@ -182,6 +182,19 @@ func TestFleetPGCatalogObservationFences(t *testing.T) {
 		t.Fatalf("catalog %#v", c)
 	}
 
+	request.RefreshPolicy, request.ModelID = "auto", "m"
+	hit, cmd, changes, err := r.QueueInspection(ctx, "owner", request, now)
+	must(t, err)
+	if hit.Status != "succeeded" || cmd.ID != "" || len(changes) != 1 || hit.ObservationSeq != 0 {
+		t.Fatalf("unexpected cache hit %#v %#v", hit, cmd)
+	}
+	saved, err := r.Inspection(ctx, "owner", hit.ID, now)
+	must(t, err)
+	if saved.Status != "succeeded" || string(saved.Result) != string(c.Snapshot) {
+		t.Fatalf("unexpected cached operation %#v", saved)
+	}
+	request.ModelID = ""
+	request.RefreshPolicy = "force"
 	pending := queue()
 	_, err = r.InvalidateCatalog(ctx, "owner", n.MachineID, "codex", now.Add(3*time.Second))
 	must(t, err)
@@ -190,6 +203,7 @@ func TestFleetPGCatalogObservationFences(t *testing.T) {
 	if result.Applied {
 		t.Fatal("generation fence failed")
 	}
+	request.RefreshPolicy = "auto"
 	latest := queue()
 	_, err = finish(latest, "expired", now.Add(2*time.Minute))
 	status(t, err, "ACK_STALE")

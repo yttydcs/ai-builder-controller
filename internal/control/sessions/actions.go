@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/ai-builder/controller/internal/contract"
@@ -34,13 +35,15 @@ func (r *Repository) requestCommand(ctx context.Context, owner, id, kind string,
 		if err != nil {
 			return err
 		}
-		if initial.InstanceID == "" && kind == "close" {
+		if initial.InstanceID == "" && kind == "close" && !initial.Hibernated {
 			s, changes, err = r.CancelClusterOpenTx(ctx, tx, id, now)
 			return err
 		}
 		target := initial.Target()
-		if err := lockInstance(ctx, tx, target); err != nil {
-			return err
+		instanceErr := lockInstance(ctx, tx, target)
+		var problem *contract.Problem
+		if instanceErr != nil && (kind != "close" || !errors.As(instanceErr, &problem) || problem.Code != "INSTANCE_CHANGED") {
+			return instanceErr
 		}
 		s, err = readSession(ctx, tx, id, true)
 		if err != nil {
@@ -49,8 +52,18 @@ func (r *Repository) requestCommand(ctx context.Context, owner, id, kind string,
 		if err := checkExecution(s, target); err != nil {
 			return err
 		}
-		if s.ArchivedAt != nil || terminal(s.Status) || s.Status == "closing" {
+		localClose := kind == "close" && (instanceErr != nil || s.Hibernated)
+		if s.ArchivedAt != nil || terminal(s.Status) || s.Status == "closing" && !localClose {
 			return conflict("SESSION_CLOSED", "This session is closed or archived.")
+		}
+		if localClose {
+			if _, err := tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,updated_at=$2
+				WHERE session_id=$1 AND result IS NULL AND NOT retired`, id, now); err != nil {
+				return err
+			}
+			s.Status, s.Hibernated = "closed", false
+			changes = sessionChanges(s)
+			return saveSession(ctx, tx, s, now)
 		}
 		if kind == "message" {
 			if s.Status != "idle" {

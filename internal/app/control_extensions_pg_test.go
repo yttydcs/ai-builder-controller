@@ -379,11 +379,65 @@ func TestAppPostgresElasticsearchMessagingBatch(t *testing.T) {
 	}
 }
 
+func TestAppPostgresCloseIdleSessionAfterRestart(t *testing.T) {
+	a, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	owner.signIn("bootstrap", "close-restart@example.test", "")
+	node, machine, token := extensionNode(t, owner)
+	base := "/api/v1/machines/" + machine
+	opened := owner.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace","title":"Restart"}`, machine), 201)
+	id := opened["id"].(string)
+	route := "/api/v1/sessions/" + id
+	open := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+open["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+	owner.account(route+"/auto-approve", `{"autoApprove":true}`, 200)
+
+	// Advance the Node before background recovery processes the old idle session.
+	m, err := a.control.Fleet.Machine(t.Context(), opened["ownerId"].(string), machine, time.Now())
+	require(t, err)
+	m.NodeReport.InstanceID = "restarted"
+	_, err = a.control.Fleet.Heartbeat(t.Context(), machine, token, m.NodeReport, time.Now())
+	require(t, err)
+	owner.account(route+"/interrupt", `{}`, 409)
+	closed := owner.account(route+"/close", `{}`, 200)
+	if closed["commandId"] != nil || closed["session"].(map[string]any)["status"] != "closed" {
+		t.Fatal(closed)
+	}
+	var clean bool
+	require(t, a.state.QueryRow(t.Context(), `SELECT runtime_token_hash IS NULL AND NOT EXISTS (
+		SELECT 1 FROM aib_cp_commands WHERE session_id=$1 AND result IS NULL AND NOT retired)
+		FROM aib_cp_sessions WHERE id=$1`, id).Scan(&clean))
+	if !clean {
+		t.Fatal("closed session retained a runtime token or pending command")
+	}
+	owner.account(route+"/close", `{}`, 409)
+	owner.request("DELETE", route, "", "", "33bba8d2-97ab-4bc7-8c00-000000000099", 200)
+}
+
+func TestAppPostgresSessionOpenOptions(t *testing.T) {
+	_, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	owner.signIn("bootstrap", "open-options@example.test", "")
+	node, machine, token := extensionNode(t, owner)
+	open := fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace","title":"Resume",`, machine)
+	source := owner.account("/api/v1/sessions", open+`"resumeSessionId":"native-1"}`, 201)["id"]
+	_, commands := node.request("GET", "/api/v1/machines/"+machine+"/commands", "", token, "", 200)
+	if commands["commands"].([]any)[0].(map[string]any)["payload"].(map[string]any)["resumeSessionId"] != "native-1" {
+		t.Fatal("missing native resume ID")
+	}
+	branch := owner.account("/api/v1/sessions", open+fmt.Sprintf(`"handoffFromSessionId":%q,"handoffMode":"branch","handoffUpToSequence":0}`, source), 201)
+	if branch["handoffFromSessionId"] != source || branch["handoffMode"] != "branch" {
+		t.Fatal(branch)
+	}
+}
+
 func TestAppPostgresRuntimeWorkspaceAndCatalog(t *testing.T) {
 	a, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
 	owner.signIn("bootstrap", "runtime-workspace@example.test", "")
 	node, machine, token := extensionNode(t, owner)
-	project := owner.account("/api/v1/projects", `{"name":"Runtime source"}`, 201)["id"].(string)
+	project := owner.account("/api/v1/projects", fmt.Sprintf(`{"name":"Runtime source","initialLocations":[{"machineId":%q,"cwd":"/workspace","mode":"attached"}]}`, machine), 201)["id"].(string)
+	_, detail := owner.request("GET", "/api/v1/projects/"+project, "", "", "", 200)
+	if locations := detail["locations"].([]any); len(locations) != 1 || locations[0].(map[string]any)["machineId"] != machine {
+		t.Fatal(detail)
+	}
 	w := owner.account("/api/v1/workspaces", fmt.Sprintf(`{"name":"Runtime","kind":"main","projectId":%q,"machineId":%q,"path":"/workspace"}`, project, machine), 201)
 	workspace := w["workspace"].(map[string]any)["id"].(string)
 	path := "/api/v1/machines/" + machine + "/commands"
@@ -418,6 +472,32 @@ func TestAppPostgresRuntimeWorkspaceAndCatalog(t *testing.T) {
 	require(t, a.state.QueryRow(t.Context(), `SELECT revision FROM aib_cp_catalog_records WHERE machine_id=$1 AND harness_id='codex'`, machine).Scan(&revision))
 	if revision != 1 {
 		t.Fatal("catalog replay advanced the revision", revision)
+	}
+	inspect := "/api/v1/machines/" + machine + "/harnesses/codex/inspect"
+	cached := owner.account(inspect, fmt.Sprintf(`{"kind":"catalog","cwd":"/workspace","refreshPolicy":"auto","sessionId":%q,"warmCluster":true}`, session), 202)["operation"].(map[string]any)
+	if cached["status"] != "succeeded" || cached["result"].(map[string]any)["capabilities"].(map[string]any)["skills"] != false {
+		t.Fatal(cached)
+	}
+	for _, field := range []string{`"refreshPolicy":"auto"`, `"forceRefresh":true`, `"modelId":"m1"`, `"sessionId":"s"`, `"warmCluster":true`} {
+		owner.account(inspect, `{"kind":"native_sessions","cwd":"/workspace",`+field+`}`, 400)
+	}
+	owner.account(inspect, `{"kind":"catalog","refreshPolicy":"invalid"}`, 400)
+	for _, fields := range []string{`"refreshPolicy":"force"`, `"refreshPolicy":"auto","forceRefresh":true`, `"refreshPolicy":"auto","modelId":"m1"`} {
+		op := owner.account(inspect, `{"kind":"catalog","cwd":"/workspace",`+fields+`}`, 202)["operation"].(map[string]any)
+		if op["status"] != "pending" {
+			t.Fatal(op)
+		}
+	}
+	_, commands = node.request("GET", path, "", token, "", 200)
+	probes := commands["commands"].([]any)
+	if len(probes) != 3 {
+		t.Fatal(probes)
+	}
+	for i, probe := range probes {
+		payload := probe.(map[string]any)["payload"].(map[string]any)
+		if i < 2 && payload["forceRefresh"] != true || i == 2 && (payload["modelId"] != "m1" || payload["allowColdProbe"] != true) {
+			t.Fatal(payload)
+		}
 	}
 }
 

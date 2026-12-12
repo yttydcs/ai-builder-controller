@@ -50,6 +50,26 @@ func appendText(ctx context.Context, r *sessions.Repository, n sessions.Node, id
 	return r.Append(ctx, n, id, sessions.Ingest{ExpectedSequence: expected, Events: []contract.IncomingEvent{{EventID: event, Type: kind, Text: value}}}, now)
 }
 
+func TestSessionsPGCloseHibernated(t *testing.T) {
+	pool := fresh(t)
+	ctx := t.Context()
+	r := sessionsFor(t, pool)
+	n := sessionNode(enroll(t, fleetFor(t, pool), "owner", "sleep", fleetReport("sleep-1")))
+	for _, instance := range []string{n.InstanceID, ""} {
+		startSession(t, pool, r, n, "sleeping", "owner", "")
+		_, err := pool.Exec(ctx, `UPDATE aib_cp_sessions SET status='idle',instance_id=$1,
+			meta=meta || '{"hibernated":true}'::jsonb WHERE id='sleeping'`, instance)
+		must(t, err)
+		s, cmd, changes, err := r.RequestCommand(ctx, "owner", "sleeping", "close", nil, now)
+		must(t, err)
+		if s.Status != "closed" || s.Hibernated || cmd.ID != "" || len(changes) != 1 || changes[0].Kind != "session" {
+			t.Fatalf("unexpected local close: %#v %#v %#v", s, cmd, changes)
+		}
+		_, err = r.Delete(ctx, "owner", s.ID)
+		must(t, err)
+	}
+}
+
 func TestSessionsPGRowSequenceReplayAndIsolation(t *testing.T) {
 	pool := fresh(t)
 	ctx := t.Context()

@@ -25,12 +25,23 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		return 200, map[string]any{"projects": items}, err
 	})
 	h.account(r, "POST /api/v1/projects", Account, true, func(req *http.Request, a Actor, raw []byte) (int, any, error) {
-		var config identity.ProjectConfig
-		if err := decode(raw, &config); err != nil {
+		var in struct {
+			identity.ProjectConfig
+			InitialLocations []identity.Location `json:"initialLocations"`
+		}
+		if err := decode(raw, &in); err != nil {
 			return 0, nil, err
 		}
-		project, err := ids.CreateProject(req.Context(), a.Principal, config, h.now())
-		return 201, project, err
+		project, err := ids.CreateProject(req.Context(), a.Principal, in.ProjectConfig, h.now())
+		if err != nil {
+			return 0, nil, err
+		}
+		for _, location := range in.InitialLocations {
+			if _, err := h.addProjectLocation(req, a, project.ID, location); err != nil {
+				return 0, nil, err
+			}
+		}
+		return 201, project, nil
 	})
 	h.account(r, "GET /api/v1/projects/{id}", Account, false, h.project)
 	h.account(r, "PATCH /api/v1/projects/{id}", ProjectAdmin, true, func(req *http.Request, a Actor, raw []byte) (int, any, error) {
@@ -55,18 +66,8 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		if err := decode(raw, &location); err != nil {
 			return 0, nil, err
 		}
-		location.ProjectID = req.PathValue("id")
-		location.ID = newID("loc_")
-		machine, err := h.Control.Fleet.Machine(req.Context(), a.Principal.UserID, location.MachineID, h.now())
-		if err != nil {
-			return 0, nil, err
-		}
-		for _, root := range machine.Roots {
-			if contract.MachinePathWithin(location.Cwd, root, machine.OS == "windows") {
-				return 201, location, ids.PutLocation(req.Context(), a.Principal, location, h.now())
-			}
-		}
-		return 0, nil, problem(403, "ROOT_DENIED", "Use a directory within the owned Node roots.")
+		location, err := h.addProjectLocation(req, a, req.PathValue("id"), location)
+		return 201, location, err
 	})
 	h.account(r, "POST /api/v1/projects/{id}/locations/{locationId}/remove", ProjectAdmin, true, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		return 200, map[string]bool{"ok": true}, ids.RemoveLocation(req.Context(), a.Principal, req.PathValue("id"), req.PathValue("locationId"), h.now())
@@ -152,6 +153,20 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		settings, err := ids.UpdateSettings(req.Context(), a.Principal, in.ExpectedVersion, current.NodeUpdate, h.now())
 		return 200, map[string]any{"settings": settings}, err
 	})
+}
+
+func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string, location identity.Location) (identity.Location, error) {
+	location.ProjectID, location.ID = project, newID("loc_")
+	machine, err := h.Control.Fleet.Machine(req.Context(), a.Principal.UserID, location.MachineID, h.now())
+	if err != nil {
+		return location, err
+	}
+	for _, root := range machine.Roots {
+		if contract.MachinePathWithin(location.Cwd, root, machine.OS == "windows") {
+			return location, h.Control.Identity.PutLocation(req.Context(), a.Principal, location, h.now())
+		}
+	}
+	return location, problem(403, "ROOT_DENIED", "Use a directory within the owned Node roots.")
 }
 
 func (h *Handler) project(r *http.Request, a Actor, _ []byte) (int, any, error) {

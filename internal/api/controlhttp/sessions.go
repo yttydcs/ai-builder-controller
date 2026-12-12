@@ -134,16 +134,20 @@ func (h *Handler) registerSessions(r api.Registrar) {
 
 func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, error) {
 	var in struct {
-		AutoApprove   bool              `json:"autoApprove,omitempty"`
-		Worktree      bool              `json:"worktree,omitempty"`
-		Cwd           string            `json:"cwd"`
-		Title         string            `json:"title"`
-		ModelID       string            `json:"modelId,omitempty"`
-		ConfigOptions map[string]string `json:"configOptions,omitempty"`
-		MachineID     string            `json:"machineId"`
-		HarnessID     string            `json:"harnessId"`
-		ProjectID     string            `json:"projectId"`
-		WorkspaceID   string            `json:"workspaceId"`
+		AutoApprove          bool              `json:"autoApprove,omitempty"`
+		Worktree             bool              `json:"worktree,omitempty"`
+		Cwd                  string            `json:"cwd"`
+		Title                string            `json:"title"`
+		ModelID              string            `json:"modelId,omitempty"`
+		ConfigOptions        map[string]string `json:"configOptions,omitempty"`
+		MachineID            string            `json:"machineId"`
+		HarnessID            string            `json:"harnessId"`
+		ProjectID            string            `json:"projectId"`
+		WorkspaceID          string            `json:"workspaceId"`
+		ResumeSessionID      string            `json:"resumeSessionId,omitempty"`
+		HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
+		HandoffUpToSequence  int64             `json:"handoffUpToSequence,omitempty"`
+		HandoffMode          string            `json:"handoffMode,omitempty"`
 	}
 	if err := decode(raw, &in); err != nil {
 		return 0, nil, err
@@ -159,7 +163,24 @@ func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, 
 	if in.HarnessID == "" || in.Cwd == "" {
 		return 0, nil, invalid("Choose a harness and working directory.")
 	}
+	if in.HandoffMode != "" && in.HandoffMode != "handoff" && in.HandoffMode != "branch" || in.HandoffUpToSequence < 0 {
+		return 0, nil, invalid("Invalid handoff mode or sequence.")
+	}
+	if in.HandoffFromSessionID != "" {
+		source, err := h.Control.Sessions.View(r.Context(), h.Viewer(a, ""), in.HandoffFromSessionID, h.now())
+		if err != nil {
+			return 0, nil, err
+		}
+		if source.OwnerID != a.Principal.UserID || source.ProjectID != in.ProjectID || in.HandoffUpToSequence > source.LastSequence {
+			return 0, nil, invalid("Choose an owned source session and a valid sequence in this project.")
+		}
+	} else if in.HandoffMode != "" || in.HandoffUpToSequence != 0 {
+		return 0, nil, invalid("A handoff requires a source session.")
+	}
 	payload := map[string]any{"harnessId": in.HarnessID, "cwd": in.Cwd, "title": in.Title, "autoApprove": in.AutoApprove, "projectId": in.ProjectID}
+	if in.ResumeSessionID != "" {
+		payload["resumeSessionId"] = in.ResumeSessionID
+	}
 	if in.ModelID != "" {
 		payload["modelId"] = in.ModelID
 	}
@@ -196,7 +217,10 @@ func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, 
 			return 0, nil, invalid("The Node must report controllerUrl before using the session runtime.")
 		}
 	}
-	result, err := h.Control.StartSession(r.Context(), a.Principal, sessions.Start{ID: id, DeferredCluster: cluster, OwnerID: a.Principal.UserID, ProjectID: in.ProjectID, MachineID: in.MachineID, HarnessID: in.HarnessID, WorkspaceID: in.WorkspaceID, Target: sessions.Instance{MachineID: m.ID, InstanceID: m.InstanceID}, Details: sessions.Details{AutoApprove: in.AutoApprove, Worktree: in.Worktree, WorktreeSourceCwd: source, Cwd: in.Cwd, Title: in.Title, ModelID: in.ModelID, ConfigOptions: in.ConfigOptions}, OpenPayload: payload, RuntimeEndpoint: endpoint, ExpectedWorktreePath: expectedPath}, h.now())
+	result, err := h.Control.StartSession(r.Context(), a.Principal, sessions.Start{ID: id, DeferredCluster: cluster, OwnerID: a.Principal.UserID, ProjectID: in.ProjectID, MachineID: in.MachineID, HarnessID: in.HarnessID, WorkspaceID: in.WorkspaceID, Target: sessions.Instance{MachineID: m.ID, InstanceID: m.InstanceID}, Details: sessions.Details{
+		AutoApprove: in.AutoApprove, Worktree: in.Worktree, WorktreeSourceCwd: source, Cwd: in.Cwd, Title: in.Title, ModelID: in.ModelID, ConfigOptions: in.ConfigOptions,
+		HandoffFromSessionID: in.HandoffFromSessionID, HandoffUpToSequence: in.HandoffUpToSequence, HandoffMode: in.HandoffMode,
+	}, OpenPayload: payload, RuntimeEndpoint: endpoint, ExpectedWorktreePath: expectedPath}, h.now())
 	return 201, result, err
 }
 
@@ -255,6 +279,9 @@ func (h *Handler) sessionCommand(kind string) Endpoint {
 		value, cmd, changes, err := h.Control.Sessions.RequestCommand(r.Context(), a.Principal.UserID, r.PathValue("id"), kind, payload, h.now())
 		if err == nil {
 			h.changes(r, changes)
+			if kind == "close" && cmd.ID == "" {
+				return 200, map[string]any{"session": value}, nil
+			}
 		}
 		switch kind {
 		case "message", "interrupt", "permission", "close":

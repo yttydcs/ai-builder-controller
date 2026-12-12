@@ -24,10 +24,21 @@ type Catalog struct {
 }
 
 type InspectionRequest struct {
-	MachineID, HarnessID, ProjectID, Kind, ModelID, Cwd, ScopeCwd string
-	NativeSessionID, Cursor                                       string
-	Limit                                                         int
-	ExpiresAt                                                     time.Time
+	MachineID       string    `json:"-"`
+	HarnessID       string    `json:"-"`
+	ScopeCwd        string    `json:"-"`
+	ExpiresAt       time.Time `json:"-"`
+	Kind            string    `json:"kind"`
+	Cwd             string    `json:"cwd"`
+	ProjectID       string    `json:"projectId,omitempty"`
+	Cursor          string    `json:"cursor,omitempty"`
+	NativeSessionID string    `json:"nativeSessionId,omitempty"`
+	Limit           int       `json:"limit,omitempty"`
+	RefreshPolicy   string    `json:"refreshPolicy,omitempty"`
+	ForceRefresh    bool      `json:"forceRefresh,omitempty"`
+	ModelID         string    `json:"modelId,omitempty"`
+	SessionID       string    `json:"sessionId,omitempty"`
+	WarmCluster     bool      `json:"warmCluster,omitempty"`
 }
 
 type Inspection struct {
@@ -111,6 +122,15 @@ func (r *Repository) QueueInspection(ctx context.Context, owner string, req Insp
 	default:
 		return Inspection{}, Command{}, nil, invalid("Unknown harness inspection kind.")
 	}
+	if req.Kind != "catalog" && (req.RefreshPolicy != "" || req.ForceRefresh || req.ModelID != "" || req.SessionID != "" || req.WarmCluster) {
+		return Inspection{}, Command{}, nil, invalid("Refresh and model context require a catalog inspection.")
+	}
+	if req.RefreshPolicy != "" && req.RefreshPolicy != "auto" && req.RefreshPolicy != "force" {
+		return Inspection{}, Command{}, nil, invalid("refreshPolicy must be auto or force.")
+	}
+	if req.SessionID != "" && !contract.EntityID(req.SessionID).Valid() {
+		return Inspection{}, Command{}, nil, invalid("Invalid catalog sessionId.")
+	}
 	if !req.ExpiresAt.After(now) || req.Limit < 0 || req.Limit > 200 ||
 		req.ModelID != "" && !label(req.ModelID, 256) {
 		return Inspection{}, Command{}, nil, invalid("Invalid inspection expiry, limit or model.")
@@ -139,29 +159,37 @@ func (r *Repository) QueueInspection(ctx context.Context, owner string, req Insp
 		} else if req.Cwd != "" && !slices.ContainsFunc(m.Roots, func(root string) bool { return contract.MachinePathWithin(req.Cwd, root, m.OS == "windows") }) {
 			return contract.NewProblem(403, "ROOT_DENIED", "Choose a directory within the Node roots.")
 		}
-		if m.Kind == "kubernetes_cluster" && req.Kind == "catalog" {
-			if err := supportsHarness(m, req.HarnessID, "inspect"); err != nil {
+		if err := supportsHarness(m, req.HarnessID, "inspect"); err != nil {
+			return err
+		}
+		force := req.ForceRefresh || req.RefreshPolicy == "force"
+		if req.Kind == "catalog" {
+			row, err := lockCatalog(ctx, tx, m.ID, req.HarnessID)
+			if err != nil {
 				return err
 			}
-			op.Status = "succeeded"
-			for _, h := range m.Harnesses {
-				if h.ID == req.HarnessID {
-					op.Result, err = json.Marshal(map[string]any{"kind": "catalog", "capabilities": h.Capabilities, "models": []any{}})
-					if err != nil {
-						return err
-					}
-					break
+			op.Generation, op.BaseSeq = row.Generation, row.BaseSeq
+			if req.RefreshPolicy == "auto" && !force && !row.Invalidated && len(row.Snapshot) != 0 {
+				op.Result, err = cachedCatalog(row.Snapshot, req.ModelID)
+				if err != nil {
+					return err
 				}
 			}
+			if op.Result == nil && m.Kind == "kubernetes_cluster" {
+				op.Result, err = json.Marshal(catalogSnapshot{Kind: "catalog", Models: []map[string]json.RawMessage{}})
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if op.Result != nil {
+			op.Status = "succeeded"
 			_, err = tx.Exec(ctx, `INSERT INTO aib_cp_operations(id,owner_id,project_id,machine_id,harness_id,kind,status,expires_at,result,record,updated_at)
 				VALUES($1,$2,$3,$4,$5,$6,'succeeded',$7,$8,$9,$10)`, op.ID, owner, op.ProjectID, m.ID, op.HarnessID, op.Kind, op.ExpiresAt, op.Result, op, now)
 			return err
 		}
 		if !m.Online {
 			return conflict("NODE_OFFLINE", "Wait for the Node to come online.")
-		}
-		if err := supportsHarness(m, req.HarnessID, "inspect"); err != nil {
-			return err
 		}
 		payload := map[string]any{"harnessId": req.HarnessID, "cwd": req.Cwd, "kind": req.Kind}
 		if req.Kind != "account" {
@@ -180,11 +208,11 @@ func (r *Repository) QueueInspection(ctx context.Context, owner string, req Insp
 			payload["cursor"] = req.Cursor
 		}
 		if req.Kind == "catalog" {
-			row, err := lockCatalog(ctx, tx, m.ID, req.HarnessID)
-			if err != nil {
-				return err
+			if force || req.RefreshPolicy == "auto" && !m.CatalogProbe && m.SessionConfig {
+				payload["forceRefresh"] = true
+			} else if req.RefreshPolicy == "auto" && m.CatalogProbe {
+				payload["allowColdProbe"] = true
 			}
-			op.Generation, op.BaseSeq = row.Generation, row.BaseSeq
 			if err := tx.QueryRow(ctx, `SELECT nextval('aib_cp_catalog_observation_seq')`).Scan(&op.ObservationSeq); err != nil {
 				return err
 			}
@@ -342,12 +370,35 @@ type catalogSnapshot struct {
 	Kind         string `json:"kind"`
 	Capabilities struct {
 		Models         bool `json:"models"`
-		ModelSelection bool `json:"modelSelection,omitempty"`
+		ModelSelection bool `json:"modelSelection"`
+		Skills         bool `json:"skills"`
+		Commands       bool `json:"commands"`
+		NativeSessions bool `json:"nativeSessions"`
+		NativeHistory  bool `json:"nativeHistory"`
+		Account        bool `json:"account,omitempty"`
 	} `json:"capabilities"`
 	HarnessKey     string                       `json:"harnessKey,omitempty"`
 	DefaultModelID string                       `json:"defaultModelId,omitempty"`
 	Models         []map[string]json.RawMessage `json:"models"`
 	ConfigOptions  json.RawMessage              `json:"configOptions,omitempty"`
+}
+
+func cachedCatalog(raw json.RawMessage, model string) (json.RawMessage, error) {
+	// Older snapshots omitted capability flags required by the Dashboard.
+	var snapshot catalogSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return nil, err
+	}
+	if snapshot.Kind != "catalog" || len(snapshot.Models) == 0 {
+		return nil, nil
+	}
+	if model != "" && !slices.ContainsFunc(snapshot.Models, func(m map[string]json.RawMessage) bool {
+		options := m["configOptions"]
+		return catalogModelID(m) == model && len(options) > 0 && options[0] == '['
+	}) {
+		return nil, nil
+	}
+	return json.Marshal(snapshot)
 }
 
 func catalogModelID(model map[string]json.RawMessage) string {
