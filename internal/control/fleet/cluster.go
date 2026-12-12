@@ -217,17 +217,20 @@ func lockManaged(ctx context.Context, tx pgx.Tx, lease ReconcileLease, now time.
 }
 
 type Worker struct {
-	WorkerID         string    `json:"workerId"`
-	MachineID        string    `json:"machineId,omitempty"`
-	PodName          string    `json:"podName"`
-	Phase            string    `json:"phase"`
-	Online           bool      `json:"online"`
-	UpdatedAt        time.Time `json:"updatedAt"`
-	busy             bool
-	liveSession      bool
-	enrollmentActive bool
-	generation       int64
-	cipher           []byte
+	WorkerID           string     `json:"workerId"`
+	MachineID          string     `json:"machineId,omitempty"`
+	PodName            string     `json:"podName"`
+	Phase              string     `json:"phase"`
+	Online             bool       `json:"online"`
+	ActiveSessionCount int        `json:"activeSessionCount,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
+	LastActiveAt       *time.Time `json:"lastActiveAt,omitempty"`
+	UpdatedAt          time.Time  `json:"updatedAt"`
+	busy               bool
+	liveSession        bool
+	enrollmentActive   bool
+	generation         int64
+	cipher             []byte
 }
 
 type WorkerTask struct {
@@ -334,17 +337,26 @@ func (r *Repository) ClusterWorkers(ctx context.Context, cluster string, now tim
 		workers, err = clusterWorkers(ctx, tx, cluster, now)
 		return err
 	})
+	// Keep database phases intact for BuildReconcilePlan.
+	for i, w := range workers {
+		switch {
+		case w.Phase == "failed":
+			workers[i].Phase = "error"
+		case w.Phase == "ready" && w.busy:
+			workers[i].Phase = "busy"
+		}
+	}
 	return workers, err
 }
 
 func clusterWorkers(ctx context.Context, tx pgx.Tx, cluster string, now time.Time) ([]Worker, error) {
 	rows, err := tx.Query(ctx, `SELECT w.worker_id,coalesce(w.machine_id,''),w.pod_name,w.phase,w.generation,
-        greatest(w.updated_at,m.last_active_at) AS updated_at,w.enrollment_cipher,
+        w.updated_at,m.last_active_at,greatest(w.updated_at,m.last_active_at) AS updated_at,w.enrollment_cipher,
         coalesce(NOT e.used AND e.expires_at>$2,false),
         coalesce(NOT m.revoked AND m.last_seen>=$3,false),
-        EXISTS(SELECT 1 FROM aib_cp_sessions s WHERE s.worker_machine_id=w.machine_id
-            AND s.archived_at IS NULL AND s.status IN ('opening','running','waiting_permission','closing')) OR EXISTS(
-            SELECT 1 FROM aib_cp_commands c WHERE c.machine_id=w.machine_id AND c.result IS NULL AND NOT c.retired) AS busy,
+        (SELECT count(*) FROM aib_cp_sessions s WHERE s.worker_machine_id=w.machine_id
+            AND s.archived_at IS NULL AND s.status IN ('opening','running','waiting_permission','closing')),
+        EXISTS(SELECT 1 FROM aib_cp_commands c WHERE c.machine_id=w.machine_id AND c.result IS NULL AND NOT c.retired),
 		EXISTS(SELECT 1 FROM aib_cp_sessions s WHERE s.worker_machine_id=w.machine_id AND s.archived_at IS NULL
 			AND s.status NOT IN('closed','error','interrupted') AND NOT coalesce((s.meta->>'hibernated')::boolean,false))
         FROM aib_cp_cluster_workers w LEFT JOIN aib_cp_machines m ON m.id=w.machine_id
@@ -355,7 +367,11 @@ func clusterWorkers(ctx context.Context, tx pgx.Tx, cluster string, now time.Tim
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Worker, error) {
 		var w Worker
-		err := row.Scan(&w.WorkerID, &w.MachineID, &w.PodName, &w.Phase, &w.generation, &w.UpdatedAt, &w.cipher, &w.enrollmentActive, &w.Online, &w.busy, &w.liveSession)
+		var pendingCommand bool
+		err := row.Scan(&w.WorkerID, &w.MachineID, &w.PodName, &w.Phase, &w.generation,
+			&w.CreatedAt, &w.LastActiveAt, &w.UpdatedAt, &w.cipher, &w.enrollmentActive, &w.Online,
+			&w.ActiveSessionCount, &pendingCommand, &w.liveSession)
+		w.busy = w.ActiveSessionCount > 0 || pendingCommand
 		return w, err
 	})
 }
@@ -369,7 +385,7 @@ func (r *Repository) provisionWorker(ctx context.Context, tx pgx.Tx, m Machine, 
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO aib_cp_cluster_workers(cluster_id,worker_id,pod_name,phase,generation,enrollment_hash,enrollment_cipher,updated_at)
         VALUES($1,$2,$3,'provisioning',$4,$5,$6,$7)`, m.ID, worker, pod, generation, hashToken(e.Token), r.sealSecret(m.ID+":"+worker, []byte(e.Token)), now)
-	return WorkerTask{Worker: Worker{WorkerID: worker, PodName: pod, Phase: "provisioning", UpdatedAt: now}, EnrollmentToken: e.Token}, err
+	return WorkerTask{Worker: Worker{WorkerID: worker, PodName: pod, Phase: "provisioning", CreatedAt: now, UpdatedAt: now}, EnrollmentToken: e.Token}, err
 }
 
 func registerWorker(ctx context.Context, tx pgx.Tx, cluster, worker, machine, hash string, now time.Time) error {

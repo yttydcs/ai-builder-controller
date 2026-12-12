@@ -169,17 +169,17 @@ func (r *Repository) RenewPAT(ctx context.Context, p Principal, id string, now, 
 	})
 }
 
-func (r *Repository) RevokePAT(ctx context.Context, p Principal, id string, now time.Time) error {
-	return pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
+const patRecord = `record || jsonb_build_object('id',id,'scopes',scopes,'expiresAt',expires_at,'revokedAt',revoked_at)`
+
+func (r *Repository) RevokePAT(ctx context.Context, p Principal, id string, now time.Time) (PAT, error) {
+	var token PAT
+	err := pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
 		user, _, _, err := checkModule(ctx, tx, p, "", now, true)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE aib_cp_pat_credentials SET revoked_at=coalesce(revoked_at,$3)
-            WHERE id=$1 AND user_id=$2`, id, user, now)
-		if err == nil && tag.RowsAffected() == 0 {
-			return notFound(pgx.ErrNoRows)
-		}
-		return err
+		return notFound(tx.QueryRow(ctx, `UPDATE aib_cp_pat_credentials SET revoked_at=coalesce(revoked_at,$3)
+            WHERE id=$1 AND user_id=$2 RETURNING `+patRecord, id, user, now).Scan(&token))
 	})
+	return token, err
 }

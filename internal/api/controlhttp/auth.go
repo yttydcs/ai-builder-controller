@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-builder/controller/internal/api"
+	"github.com/ai-builder/controller/internal/capabilities/knowledge"
 	"github.com/ai-builder/controller/internal/control/identity"
 	"github.com/ai-builder/controller/internal/pgutil"
 	"github.com/jackc/pgx/v5"
@@ -319,7 +320,7 @@ func (h *Handler) authResponse(u identity.User, token string) any {
 }
 func (h *Handler) listTokens(r *http.Request, a Actor, _ []byte) (int, any, error) {
 	values, err := h.Control.Identity.ListPATs(r.Context(), a.Principal, h.now())
-	return 200, map[string]any{"tokens": values}, err
+	return 200, map[string]any{"tokens": values, "limits": knowledge.DefaultLimits()}, err
 }
 func (h *Handler) issueToken(r *http.Request, a Actor, raw []byte) (int, any, error) {
 	var input identity.PAT
@@ -333,7 +334,8 @@ func (h *Handler) issueToken(r *http.Request, a Actor, raw []byte) (int, any, er
 	return 201, map[string]any{"token": value, "secret": secret}, err
 }
 func (h *Handler) revokeToken(r *http.Request, a Actor, _ []byte) (int, any, error) {
-	return 200, map[string]bool{"ok": true}, h.Control.Identity.RevokePAT(r.Context(), a.Principal, r.PathValue("id"), h.now())
+	value, err := h.Control.Identity.RevokePAT(r.Context(), a.Principal, r.PathValue("id"), h.now())
+	return 200, map[string]any{"token": value}, err
 }
 
 type loginAttempt struct {

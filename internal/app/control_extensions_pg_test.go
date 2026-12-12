@@ -730,6 +730,22 @@ func TestAppPostgresClusterDispatchFromZero(t *testing.T) {
 			if open["sessionId"] != id || open["type"] != "open" {
 				t.Fatal(open)
 			}
+			_, list := owner.request("GET", "/api/v1/machines", "", "", "", 200)
+			var summary map[string]any
+			for _, raw := range list["machines"].([]any) {
+				item := raw.(map[string]any)
+				if item["id"] == cluster {
+					status := item["clusterStatus"].(map[string]any)
+					summary = status["workers"].([]any)[0].(map[string]any)
+				}
+			}
+			if summary["phase"] != "busy" || summary["activeSessionCount"] != 1.0 {
+				t.Fatalf("unexpected worker: %v", summary)
+			}
+			created, err := time.Parse(time.RFC3339, summary["createdAt"].(string))
+			if err != nil || created.IsZero() {
+				t.Fatalf("invalid worker createdAt: %v", summary)
+			}
 			worker.request("POST", base+"/commands/"+open["id"].(string)+"/result", `{"ok":true}`, secret, "", 200)
 			break
 		}

@@ -60,7 +60,7 @@ func (r *Repository) ListPATs(ctx context.Context, p Principal, now time.Time) (
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(ctx, `SELECT record || jsonb_build_object('id',id,'scopes',scopes,'expiresAt',expires_at,'revokedAt',revoked_at)
+	rows, err := db.Query(ctx, `SELECT `+patRecord+`
         FROM aib_cp_pat_credentials WHERE user_id=$1 ORDER BY id`, user)
 	if err != nil {
 		return nil, err

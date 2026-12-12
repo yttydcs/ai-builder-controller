@@ -369,7 +369,11 @@ func TestControlIdentityRevocationAndProjectIsolation(t *testing.T) {
 		return r.AuthorizeAsset(ctx, tx, pp, identity.Asset{ID: "asset", OwnerID: owner.ID, ProjectID: second.ID}, identity.ReadAsset, now)
 	})
 	status(t, err, "FORBIDDEN")
-	must(t, r.RevokePAT(ctx, p, pat.ID, now))
+	revoked, err := r.RevokePAT(ctx, p, pat.ID, now)
+	must(t, err)
+	if revoked.ID != pat.ID || revoked.RevokedAt == nil || !revoked.RevokedAt.Equal(now) {
+		t.Fatalf("unexpected revoked PAT: %#v", revoked)
+	}
 	_, err = r.Authenticate(ctx, patSecret, "files", now)
 	status(t, err, "UNAUTHORIZED")
 	must(t, r.RevokeCookie(ctx, p))

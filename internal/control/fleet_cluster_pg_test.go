@@ -77,6 +77,14 @@ func TestFleetPGClusterLeaseAndTargetedEnrollment(t *testing.T) {
 	if len(outcome.Retired) != 1 || outcome.Retired[0].MachineID != worker.MachineID {
 		t.Fatalf("worker retirement %#v", outcome)
 	}
+	_, err = pool.Exec(ctx, `INSERT INTO aib_cp_cluster_workers(cluster_id,worker_id,pod_name,phase,generation,updated_at)
+		VALUES($1,'failed-worker','failed-pod','failed',$2,$3)`, cluster.ID, lease.Generation, now)
+	must(t, err)
+	workers, err := r.ClusterWorkers(ctx, cluster.ID, now.Add(4*time.Second))
+	must(t, err)
+	if len(workers) != 1 || workers[0].Phase != "error" || !workers[0].CreatedAt.Equal(now) {
+		t.Fatalf("unexpected failed worker summary: %+v", workers)
+	}
 
 	k8s := fleet.K8sNodeConfig{DeviceResourceID: "device", Namespace: "agents", Image: "node:test", ImagePullPolicy: "IfNotPresent",
 		ControllerURL: "https://controller.example.test", Capacity: 3, StorageSizeGiB: 10}

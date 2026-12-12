@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -148,12 +149,27 @@ func TestAppPostgresControlHTTP(t *testing.T) {
 	owner.csrf = ""
 	owner.account("/api/v1/projects", `{"name":"Missing CSRF"}`, 403)
 	owner.csrf = csrf
+	for _, path := range []string{"/api/v1/account/tokens", "/api/v1/memory/tokens"} {
+		_, list := owner.request("GET", path, "", "", "", 200)
+		want := map[string]any{"maxContentBytes": 65536.0, "maxItemsPerScope": 2000.0, "maxTotalItems": 10000.0, "maxHistoryPerItem": 10.0, "maxTokensPerUser": 32.0}
+		if !reflect.DeepEqual(list["tokens"], []any{}) || !reflect.DeepEqual(list["limits"], want) {
+			t.Fatalf("%s: %v", path, list)
+		}
+	}
 	pat := owner.account("/api/v1/account/tokens", `{"name":"Test memory","mode":"read","scopes":["memory"],"allScopes":true}`, 201)
 	bearer := pat["secret"].(string)
 	anon := &client{testing: t, url: owner.url}
 	anon.request("GET", "/api/v1/memory/scopes", "", bearer, "", 200)
 	anon.request("GET", "/api/v1/scripts", "", bearer, "", 403)
-	owner.account("/api/v1/account/tokens/"+pat["token"].(map[string]any)["id"].(string)+"/revoke", `{}`, 200)
+	tokenID := pat["token"].(map[string]any)["id"].(string)
+	member.account("/api/v1/account/tokens/"+tokenID+"/revoke", `{}`, 404)
+	revoked := owner.account("/api/v1/account/tokens/"+tokenID+"/revoke", `{}`, 200)["token"].(map[string]any)
+	_, err := time.Parse(time.RFC3339, revoked["revokedAt"].(string))
+	require(t, err)
+	again := owner.account("/api/v1/memory/tokens/"+tokenID+"/revoke", `{}`, 200)
+	if revoked["id"] != tokenID || !reflect.DeepEqual(again["token"], revoked) {
+		t.Fatalf("unexpected revoke responses: %v %v", revoked, again)
+	}
 	anon.request("GET", "/api/v1/memory/scopes", "", bearer, "", 401)
 	enroll := owner.account("/api/v1/enrollment-tokens", `{"name":"app-node"}`, 201)
 	report := fmt.Sprintf(`{"name":"app-node","instanceId":"test-instance","os":"linux","arch":"amd64","version":"1.0.0","capacity":2,"aibRuntime":true,"controllerUrl":%q,"roots":["/workspace"],"harnesses":[{"id":"mock","name":"Mock","protocol":"acp","available":true}]}`, owner.url)

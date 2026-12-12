@@ -171,7 +171,7 @@ func (h *Handler) clusterView(ctx context.Context, m *fleet.Machine) error {
 	}
 	ready := 0
 	for _, w := range workers {
-		if w.Phase == "ready" && w.Online {
+		if (w.Phase == "ready" || w.Phase == "busy") && w.Online {
 			ready++
 		}
 	}
