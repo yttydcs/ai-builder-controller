@@ -80,6 +80,13 @@ func (a *App) open(ctx context.Context, c Config) error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
+		probe, err := os.CreateTemp(dir, ".aib-write-check-*")
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(probe.Close(), os.Remove(probe.Name())); err != nil {
+			return err
+		}
 	}
 	var err error
 	a.state, err = pgutil.OpenPool(ctx, c.PostgresDSN, 16, 4)

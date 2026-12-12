@@ -8,7 +8,7 @@ ARG BUILD_TIME=""
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-RUN install -d -m 0755 /data && install -d -m 0700 /data/storage
+RUN install -d -m 0755 /data && install -d -m 0777 /data/storage
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOAMD64=v1 go build -trimpath \
