@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "bounded": true,
+      "durablyCompleted": true,
+      "name": "ready",
+      "sha256": "df56755890d856e8583d0c6e59108f973e0cab5352eb5d65bfaa029377be6389"
+    },
+    {
+      "bounded": true,
+      "durablyCompleted": true,
+      "name": "partial",
+      "sha256": "10afe52226c6a7c34084ceaf63b0d49583d10a3f54ac87dff0094c8660603ecf"
+    },
+    {
+      "bounded": true,
+      "durablyCompleted": true,
+      "name": "unsupported",
+      "sha256": "14d00ec4fea8d1104b14aa516c1f10a9d469e6b3042223cad6a135e7f4ccd790"
+    }
+  ],
+  "producer": "Node inspectNative + boundedInspection + Store.Complete",
+  "realProviderUsed": false
+}

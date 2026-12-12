@@ -8,12 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -173,69 +169,6 @@ func unwrapMasterDEK(rec wrappedMasterKey, token string) ([]byte, error) {
 	return dek, nil
 }
 
-func keyringFilePath(statePath string) string {
-	return statePath + ".keyring.json"
-}
-
-func loadKeyringFromFile(path string) (wrappedMasterKey, bool, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return wrappedMasterKey{}, false, nil
-	}
-	if err != nil {
-		return wrappedMasterKey{}, false, fmt.Errorf("read keyring file: %w", err)
-	}
-	var rec wrappedMasterKey
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return wrappedMasterKey{}, false, fmt.Errorf("decode keyring file: %w", err)
-	}
-	if rec.Version != 1 || rec.KeyID != masterKeyID {
-		return wrappedMasterKey{}, false, errors.New("unsupported keyring version")
-	}
-	return rec, true, nil
-}
-
-func saveKeyringToFile(path string, rec wrappedMasterKey) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	encoded, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-keyring-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		if dir, err := os.Open(filepath.Dir(path)); err == nil {
-			_ = dir.Sync()
-			_ = dir.Close()
-		}
-	}
-	return nil
-}
-
 func loadKeyringFromPG(ctx context.Context, pg *pgxpool.Pool) (wrappedMasterKey, bool, error) {
 	var rec wrappedMasterKey
 	err := pg.QueryRow(ctx,
@@ -268,29 +201,12 @@ func saveKeyringToPG(ctx context.Context, pg *pgxpool.Pool, rec wrappedMasterKey
 	return nil
 }
 
-// OpenMasterKeyring opens or initializes the Master DEK keyring backed by
-// PostgreSQL when pg is non-nil (migrating from file if present) or a private
-// file otherwise. Supplying previousAdminToken transparently re-wraps the DEK.
-func OpenMasterKeyring(ctx context.Context, pg *pgxpool.Pool, statePath, adminToken, previousAdminToken string, now time.Time) (*MasterKeyring, error) {
-	var rec wrappedMasterKey
-	var found bool
-	var fromFileOnly bool
-	var err error
-
-	if pg != nil {
-		rec, found, err = loadKeyringFromPG(ctx, pg)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !found && statePath != "" {
-		rec, found, err = loadKeyringFromFile(keyringFilePath(statePath))
-		if err != nil {
-			return nil, err
-		}
-		if found && pg != nil {
-			fromFileOnly = true
-		}
+// OpenMasterKeyring opens or initializes the PostgreSQL-backed Master DEK.
+// Supplying previousAdminToken permits rewrapping the existing DEK.
+func OpenMasterKeyring(ctx context.Context, pg *pgxpool.Pool, adminToken, previousAdminToken string, now time.Time) (*MasterKeyring, error) {
+	rec, found, err := loadKeyringFromPG(ctx, pg)
+	if err != nil {
+		return nil, err
 	}
 
 	var dek []byte
@@ -323,15 +239,9 @@ func OpenMasterKeyring(ctx context.Context, pg *pgxpool.Pool, statePath, adminTo
 		}
 	}
 
-	if needsSave || fromFileOnly {
-		if pg != nil {
-			if err := saveKeyringToPG(ctx, pg, rec); err != nil {
-				return nil, err
-			}
-		} else if statePath != "" {
-			if err := saveKeyringToFile(keyringFilePath(statePath), rec); err != nil {
-				return nil, err
-			}
+	if needsSave {
+		if err := saveKeyringToPG(ctx, pg, rec); err != nil {
+			return nil, err
 		}
 	}
 

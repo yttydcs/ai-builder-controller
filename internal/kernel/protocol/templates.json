@@ -1,0 +1,29 @@
+[
+  {"schemaVersion":1,"id":"code-change/v1","entry":"implement","maxLoops":4,"wakeBudgetPerHour":6,"judgePaths":["tests/**"],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L1","nodes":{
+    "implement":{"kind":"agent","profile":{"id":"slot-worker","version":1},"timeoutSeconds":3600,"next":{"reported":"verify","error":"$failed"}},
+    "verify":{"kind":"exec","script":{"id":"slot-verify","version":1},"runOn":"workspace","timeoutSeconds":1800,"next":{"ok":"accept","error":"$failed"}},
+    "accept":{"kind":"gate","mode":"rule","checks":[{"kind":"exitCode","from":"verify","equals":0},{"kind":"judgePathsUnchanged"}],"next":{"pass":"review","fail":"$failed"}},
+    "review":{"kind":"gate","mode":"human","prompt":"批准已验收的提交？","next":{"approve":"$succeeded","reject":"$failed","retry":"implement"}}
+  }},
+  {"schemaVersion":1,"id":"incident-auto/v1","entry":"snapshot","maxLoops":4,"wakeBudgetPerHour":3,"judgePaths":[],"observe":{"seconds":300,"onRegression":"retry_entry"},"autonomy":"L0","nodes":{
+    "snapshot":{"kind":"exec","script":{"id":"slot-snapshot","version":1},"runOn":"fleet","timeoutSeconds":60,"next":{"ok":"diagnose","error":"escalate"}},
+    "diagnose":{"kind":"agent","profile":{"id":"slot-diagnose","version":1},"timeoutSeconds":300,"next":{"reported":"probe","error":"escalate"}},
+    "probe":{"kind":"exec","script":{"id":"slot-probe","version":1},"runOn":"fleet","timeoutSeconds":60,"next":{"ok":"recover","error":"escalate"}},
+    "recover":{"kind":"gate","mode":"rule","checks":[{"kind":"exitCode","from":"probe","equals":0},{"kind":"metric","from":"probe","name":"healthy","op":"eq","value":1}],"next":{"pass":"$succeeded","fail":"escalate"}},
+    "escalate":{"kind":"gate","mode":"human","prompt":"需要人工确认是否重新探测","next":{"approve":"probe","reject":"$failed"}}
+  }},
+  {"schemaVersion":1,"id":"supervisor-refactor/v1","entry":"plan","maxLoops":3,"wakeBudgetPerHour":6,"judgePaths":["tests/**"],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L1","nodes":{
+    "plan":{"kind":"agent","profile":{"id":"slot-supervisor","version":1},"timeoutSeconds":900,"next":{"reported":"integrated","error":"$failed"}},
+    "integrated":{"kind":"gate","mode":"rule","checks":[{"kind":"childrenIntegrated"}],"next":{"pass":"verify","fail":"$failed"}},
+    "verify":{"kind":"exec","script":{"id":"slot-verify","version":1},"runOn":"workspace","timeoutSeconds":1800,"next":{"ok":"accept","error":"$failed"}},
+    "accept":{"kind":"gate","mode":"rule","checks":[{"kind":"exitCode","from":"verify","equals":0},{"kind":"judgePathsUnchanged"}],"next":{"pass":"review","fail":"$failed"}},
+    "review":{"kind":"gate","mode":"human","prompt":"批准已验收的集成分支？","next":{"approve":"$succeeded","reject":"$failed"}}
+  }},
+  {"schemaVersion":1,"id":"data-pipeline/v1","entry":"extract","maxLoops":0,"wakeBudgetPerHour":1,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L1","nodes":{
+    "extract":{"kind":"exec","script":{"id":"slot-extract","version":1},"runOn":"fleet","timeoutSeconds":900,"next":{"ok":"quality","error":"$failed"}},
+    "quality":{"kind":"gate","mode":"rule","checks":[{"kind":"exitCode","from":"extract","equals":0},{"kind":"artifact","from":"extract","name":"staged"},{"kind":"metric","from":"extract","name":"errors","op":"eq","value":0}],"next":{"pass":"review","fail":"$failed"}},
+    "review":{"kind":"gate","mode":"human","prompt":"批准加载已验证的数据？","next":{"approve":"load","reject":"$failed"}},
+    "load":{"kind":"exec","script":{"id":"slot-load","version":1},"runOn":"fleet","timeoutSeconds":900,"next":{"ok":"accept","error":"$failed"}},
+    "accept":{"kind":"gate","mode":"rule","checks":[{"kind":"exitCode","from":"load","equals":0},{"kind":"artifact","from":"load","name":"receipt"}],"next":{"pass":"$succeeded","fail":"$failed"}}
+  }}
+]

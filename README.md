@@ -12,7 +12,7 @@
 
 </div>
 
-**A self-hosted Go control plane for coding agents on your Windows and Linux machines.** Enroll execution nodes, share specific working directories and native conversations with a project, and keep session controls, data tables, unified storage, and encrypted Skills/MCP sync behind one API. No agent binary or provider credential ever runs on the controller.
+**A self-hosted Go control plane for coding agents on your Windows and Linux machines.** Enroll execution nodes, share specific working directories and native conversations with a project, and keep session controls, data tables, unified storage, and encrypted Skills/MCP sync behind one API. No agent binary runs on the controller; by default provider logins stay on your execution machines, and optional multi-machine Account Pool sync stores credentials envelope-encrypted (AES-256-GCM) and delivers them only to authorized trusted Nodes.
 
 **中文简介** · 面向多台 Windows／Linux 设备的自托管编程 Agent 控制面。支持原生会话、项目权限、实时数据表、统一存储与加密 Skills／MCP 同步。
 
@@ -43,7 +43,7 @@ If you use more than one agent or more than one machine, you probably know this:
 | Sessions that survive reality | Durable outbox, explicit failure states, OS process-tree cleanup, restartable drafts |
 | One config, everywhere | Skills & MCP synced per device/Harness with versioning, preview, backup, and rollback (AES-GCM encrypted at rest) |
 | Real collaboration | Projects with owner/editor/viewer roles, shared histories, live presence, dockable multi-pane workspace, mobile rail |
-| Your infra, your keys | Self-hosted. Provider credentials stay on your machines, never on the controller |
+| Your infra, your keys | Self-hosted. Local provider logins stay on your machines; optional multi-machine Account Pool credentials are envelope-encrypted on the Controller and delivered only to authorized trusted Nodes |
 
 ### How it compares
 
@@ -108,10 +108,13 @@ docker volume create ai-builder-controller-data
 docker run --rm -v ai-builder-controller-data:/data alpine:3.22 \
   sh -c 'chown 65532:65532 /data && chmod 0700 /data'
 
+# Supply a DSN for PostgreSQL reachable from the container.
+: "\${AI_BUILDER_POSTGRES_DSN:?configure PostgreSQL before starting Controller}"
+
 docker run -d --name ai-builder-controller --network ai-builder-demo \
   -p 127.0.0.1:24000:24000 \
   -v ai-builder-controller-data:/data \
-  -e AI_BUILDER_ADMIN_TOKEN \
+  -e AI_BUILDER_ADMIN_TOKEN -e AI_BUILDER_POSTGRES_DSN \
   -e AI_BUILDER_PUBLIC_ORIGIN=http://127.0.0.1:24002 \
   -e AI_BUILDER_ALLOWED_ORIGINS=http://127.0.0.1:24002 \
   "$controller_image"
@@ -129,7 +132,8 @@ install -d -m 700 "$HOME/.config/ai-builder" "$HOME/.local/state/ai-builder"
 token_file="$HOME/.config/ai-builder/owner-token"
 test -s "$token_file" || openssl rand -hex 32 > "$token_file"
 export AI_BUILDER_ADMIN_TOKEN="$(cat "$token_file")"
-export AI_BUILDER_STATE_FILE="$HOME/.local/state/ai-builder/controller.json"
+export AI_BUILDER_POSTGRES_DSN='postgres://controller@127.0.0.1:5432/ai_builder'
+export AI_BUILDER_STORAGE_DIR="$HOME/.local/state/ai-builder/storage"
 export AI_BUILDER_HTTP_ADDR=127.0.0.1:24000
 export AI_BUILDER_PUBLIC_ORIGIN=http://127.0.0.1:24002
 export AI_BUILDER_ALLOWED_ORIGINS=http://127.0.0.1:24002
@@ -141,11 +145,11 @@ In a second terminal, run `curl --fail http://127.0.0.1:24000/healthz`. Start th
 ## Key engineering highlights
 
 - **Native conversations across machines.** The Node speaks three public protocol families across seven built-in Harness profiles. The Controller scopes each session to a machine and directory, sequences commands and events, and preserves history independently of the active native process.
-- **30,000,200 rows and 37,562,291 cross-table relation edges** in a measured benchmark run with PostgreSQL 16 `synchronous_commit=on` and Elasticsearch 7.17 `refresh_interval=1s`. PostgreSQL holds rows, relations, and transactional outbox records; Elasticsearch indexes asynchronously. The table engine supports gzip bulk append, idempotent retries, keyset pagination on supported query paths, and in-place WebSocket updates for eligible scalar edits without a follow-up table query. [Benchmark notes](docs/benchmarks/data-tables.md) · [Table query implementation](internal/agentplatform/tables_query.go) · [Outbox indexer](internal/agentplatform/tables_outbox.go)
+- **30,000,200 rows and 37,562,291 cross-table relation edges** in a measured benchmark run with PostgreSQL 16 `synchronous_commit=on` and Elasticsearch 7.17 `refresh_interval=1s`. PostgreSQL holds rows, relations, and transactional outbox records; Elasticsearch indexes asynchronously. The table engine supports gzip bulk append, idempotent retries, keyset pagination on supported query paths, and in-place WebSocket updates for eligible scalar edits without a follow-up table query. [Benchmark notes](docs/benchmarks/data-tables.md) · [Table query implementation](internal/capabilities/tables/query.go) · [Outbox indexer](internal/capabilities/tables/outbox.go)
 - **Unified storage.** The VFS presents local volumes hardened with Go `os.Root`, storage relayed through enrolled nodes, WebDAV support, and HTTP autoindex mirrors. Resource ownership and storage publication are explicit.
 - **Versioned Skill and MCP delivery.** Account-private resources use AES-GCM encryption at rest. Supported native targets expose preview, apply, and rollback with cloud version and native-file hash checks. Optional per-resource policies reconcile delivery to selected owned devices or Harnesses.
 
-To enable tables, set both `AI_BUILDER_POSTGRES_DSN` and `AI_BUILDER_ELASTICSEARCH_URL`. Supply `AI_BUILDER_ELASTICSEARCH_USER` and `AI_BUILDER_ELASTICSEARCH_PASSWORD` for authenticated Elasticsearch. The core session and account store is separate from the table databases.
+Controller requires an explicit PostgreSQL DSN. PostgreSQL stores control-plane data, encrypted session archives, and published Node releases. The local storage directory holds files for local volumes. Tables default to enabled when `AI_BUILDER_ELASTICSEARCH_URL` is configured. `AI_BUILDER_CAP_TABLES=true` requires that URL. Set `AI_BUILDER_CAP_MESSAGING`, `AI_BUILDER_CAP_KNOWLEDGE`, or `AI_BUILDER_CAP_STORAGE` to `false` to disable the corresponding capability. Use `AI_BUILDER_ELASTICSEARCH_USER` and `AI_BUILDER_ELASTICSEARCH_PASSWORD` for Elasticsearch authentication.
 
 ## Security and operational guarantees
 
@@ -157,6 +161,9 @@ To enable tables, set both `AI_BUILDER_POSTGRES_DSN` and `AI_BUILDER_ELASTICSEAR
 | Project scope | Owners manage memberships and invitations. Editors start and control project sessions. Viewers read shared history. Only a machine owner enrolls or revokes it and grants a directory. Project access grants trusted execution under that machine's OS/Harness account. Use separate OS accounts or containers for filesystem isolation. |
 | Native history | Owners can deliberately share a native thread into a project. Other members can access confirmed native IDs for that project, machine, and Harness. Directory grants and native-thread sharing are separate authorization checks. Imported threads share their continuing history. |
 | Enrollment and delivery | Enrollment tokens are single-use and expire after 15 minutes by default. A Node token is scoped to its own machine and loses access on revocation. Ordered commands redeliver until ACK. Stable command and event IDs make repeated deliveries safe and conflicting content returns `409`. |
+| Credential custody | Single-machine or local logins remain on the Node host. When multi-machine Account Pool sync is enabled, credentials are stored with envelope encryption (random 32-byte Master DEK wrapped via `HKDF-SHA256(AI_BUILDER_ADMIN_TOKEN)`, AES-256-GCM; lossless key rotation via `AI_BUILDER_PREVIOUS_ADMIN_TOKEN`) and delivered only to authorized trusted Nodes. |
+| Outbound SSRF protection | Message channels and remote storage drivers (WebDAV, S3, Google Drive) enforce dial-time IP validation blocking private, loopback, link-local/metadata, and CGNAT addresses with redirects disabled. Setting `AI_BUILDER_ALLOW_PRIVATE_STORAGE_ENDPOINTS=true` (off by default) allows private LAN storage (e.g., NAS/MinIO) **only** for site-admin `global` devices while keeping member `personal` devices blocked. |
+| Node OTA updates | Hosted Node releases verify SHA-256 checksums and support optional offline Ed25519 signatures. The Controller delivers the `signature` field only to Nodes that honestly report `signedSelfUpdate: true` (i.e., have a valid Ed25519 verification key active). |
 
 <details>
 <summary>API compatibility, persistence, and release checks</summary>
@@ -164,8 +171,8 @@ To enable tables, set both `AI_BUILDER_POSTGRES_DSN` and `AI_BUILDER_ELASTICSEAR
 - **Session recovery.** Reconnecting with the same Node instance preserves active sessions. A new instance interrupts the old sessions and retires their pending commands. Native resume opens a new platform session where supported. Persisted transcript events page via `after` and `nextSequence`. `lastResultSequence` identifies the latest persisted assistant/tool/error result for read indicators. Clients treat an omitted field as unknown.
 - **Project membership changes.** Removing a member withdraws their contributed locations atomically. Active sessions on those locations cause a `409` until deliberately ended. Previously accepted commands may finish. Previously used invitations cannot restore removed membership.
 - **Native catalog and rollout.** Inspection is asynchronous, scoped, and bounded. Upgrade Controller before Nodes. Older Nodes keep private text-only flows and receive an update-required response before shared execution or unsupported controls are queued.
-- **Table writes.** Compressed and decoded append bodies are each limited to 64 MiB. Replay an append within one hour using the same `Idempotency-Key` and identical decoded JSON bytes. Changed bytes return `409 IDEMPOTENCY_CONFLICT` after access is checked. Keep Elasticsearch request-durable translog settings and use `AI_BUILDER_TABLE_OUTBOX_LEGACY_APPEND=1` while old consumers remain. For rollback, enable it again and drain outstanding `append_range` receipts with a compatible worker before starting old consumers.
-- **Private state.** Give each Controller its own local, lockable state file. Substantive mutations use synced atomic replacement and invalid state fails startup. The version-3 core store preserves byte-identical backups for supported v1/v2 migrations. It has a 64 MiB hard state cap with space reserved for control operations. Back up the core state, the entire private resource directory, and the owner secret together while stopped. Restore matching binaries and backups. Preserve the owner secret used for replay and resource encryption.
+- **Table writes.** Compressed and decoded append bodies are each limited to 64 MiB. Replay an append within one hour using the same `Idempotency-Key` and identical decoded JSON bytes. Changed bytes return `409 IDEMPOTENCY_CONFLICT` after access is checked. Keep Elasticsearch request-durable translog settings.
+- **Private state.** Back up the PostgreSQL database and the Controller owner secret together. A Controller holds exclusive advisory ownership of its PostgreSQL schema. Back up local volume files separately when using the local storage driver.
 - **Native sync.** Auto-sync defaults to off. Hash or version conflicts surface explicitly. A confirmed native file write reports delivery. The client still controls native reload and tool availability. Rollback or explicit replacement pauses the affected automatic deployment until a policy retry.
 - **Builds.** CI tests and vets Go on Windows and Linux. Main publishes the `dev` channel and `v*` tags publish `stable` and GitHub release assets. Controller images target `linux/amd64` and `linux/arm64`, with `GOAMD64=v1` on amd64. `GET /healthz` reports the build version, channel, and available commit/time metadata. [Workflow](https://github.com/yttydcs/ai-builder-controller/actions/workflows/ci.yml) · [Releases](https://github.com/yttydcs/ai-builder-controller/releases)
 

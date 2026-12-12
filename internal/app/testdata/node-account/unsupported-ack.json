@@ -1,0 +1,1 @@
+{"data":{"kind":"account","capabilities":{"models":false,"skills":false,"commands":false,"nativeSessions":false,"nativeHistory":false,"modelSelection":false},"models":[],"tokens":[],"nativeSessions":[],"warnings":["This Harness does not expose read-only native account inspection through its public protocol."]},"ok":true}

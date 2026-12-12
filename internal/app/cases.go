@@ -1,0 +1,256 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/ai-builder/controller/internal/api/controlhttp"
+	"github.com/ai-builder/controller/internal/api/kernelhttp"
+	"github.com/ai-builder/controller/internal/capabilities/scripts"
+	"github.com/ai-builder/controller/internal/contract"
+	"github.com/ai-builder/controller/internal/control/sessions"
+	"github.com/ai-builder/controller/internal/kernel"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type casePorts struct {
+	app     *App
+	cfg     Config
+	scripts *scripts.Store
+	store   *kernel.Store
+}
+
+func (a *App) caseModule(ctx context.Context, s sessions.Session, module string, write bool) error {
+	if s.CaseExecution == nil {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, a.state, func(tx pgx.Tx) error {
+		c, e := kernel.Load(ctx, tx, s.CaseID, false)
+		if e != nil {
+			return e
+		}
+		if c.Execution == nil || c.Execution.ExternalID != s.ID || c.Execution.Attempt != s.CaseExecution.Attempt || c.Execution.LeaseEpoch != s.CaseExecution.LeaseEpoch {
+			return messagingDenied()
+		}
+		return a.caseStore.RuntimeAccessTx(ctx, tx, kernel.Actor{Runtime: true, Scope: c.Scope, UserID: s.OwnerID, SessionID: s.ID, Execution: c.Execution}, module, write, nil)
+	})
+}
+func projectID(s kernel.ScopeRef) string {
+	if s.Scope == "project" {
+		return s.ID
+	}
+	return ""
+}
+func (p *casePorts) actor(r *http.Request, h *controlhttp.Handler) (kernel.Actor, error) {
+	var a kernel.Actor
+	if !kernelhttp.RuntimeRoute(r.Pattern) {
+		u, e := h.Actor(r, "")
+		if e != nil {
+			return a, e
+		}
+		if u.PAT {
+			return a, messagingDenied()
+		}
+		return kernel.Actor{UserID: u.Principal.UserID, Via: "web"}, nil
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(r.Header.Values("Authorization")) != 1 {
+		return a, messagingDenied()
+	}
+	ctx := r.Context()
+	err := pgx.BeginFunc(ctx, p.app.state, func(tx pgx.Tx) error {
+		repo := p.app.control.Sessions
+		s, e := repo.RuntimeTx(ctx, tx, token, false)
+		if e != nil {
+			return e
+		}
+		switch {
+		case strings.Contains(r.Pattern, "/my/"):
+			s, e = repo.RuntimeScopeTx(ctx, tx, token, "project_delegate", false)
+			if e == nil {
+				e = residentGrant(ctx, tx, s.ID, s.OwnerID, "project_delegate", false)
+			}
+			a.ProjectDelegate = true
+			a.Resident = true
+		case strings.Contains(r.Pattern, "/automation/"):
+			s, e = repo.RuntimeScopeTx(ctx, tx, token, "automation_config", false)
+			if e == nil && s.ResidentID != "" {
+				e = residentGrant(ctx, tx, s.ID, s.OwnerID, "automation_config", false)
+			}
+			a.AutomationConfig = true
+		case s.CaseExecution == nil && s.AutomationScopes != nil && !slices.Contains(*s.AutomationScopes, "sessions"):
+			return messagingDenied()
+		}
+		if e != nil {
+			return e
+		}
+		a.UserID = s.OwnerID
+		a.SessionID = s.ID
+		a.Runtime = true
+		a.Via = "runtime"
+		a.Scope = kernel.ScopeRef{Scope: "personal", ID: s.OwnerID}
+		if s.ProjectID != "" {
+			a.Scope = kernel.ScopeRef{Scope: "project", ID: s.ProjectID}
+		} else if s.ResidentScope == "system" {
+			a.Scope = kernel.ScopeRef{Scope: "system"}
+		}
+		if x := s.CaseExecution; x != nil {
+			c, e := kernel.Load(ctx, tx, x.CaseID, false)
+			if e != nil {
+				return e
+			}
+			if c.Execution == nil || c.Execution.ExternalID != s.ID || c.Execution.LeaseEpoch != x.LeaseEpoch || c.Execution.NodeID != x.NodeID || c.Execution.Attempt != x.Attempt || c.RunAs != s.OwnerID || !c.Dispatched || c.LeaseUntil == nil || !p.cfg.Now().Before(*c.LeaseUntil) {
+				return contract.NewProblem(409, "CASE_LEASE_STALE", "Case lease expired")
+			}
+			a.Execution = c.Execution
+			a.Scope = c.Scope
+		}
+		return nil
+	})
+	return a, err
+}
+func (p *casePorts) AuthorizeTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, op string) error {
+	if s.Scope == "project" && op != "read" && op != "publish" {
+		return p.app.control.Identity.AuthorizeProjectWriteTx(ctx, tx, a.UserID, s.ID)
+	}
+	var ok bool
+	switch s.Scope {
+	case "personal":
+		ok = s.ID == a.UserID
+	case "system":
+		if err := tx.QueryRow(ctx, "select exists(select 1 from aib_cp_users where id=$1 and is_site_admin)", a.UserID).Scan(&ok); err != nil {
+			return err
+		}
+	case "project":
+		if op == "publish" {
+			if err := p.app.control.Identity.AuthorizeProjectWriteTx(ctx, tx, a.UserID, s.ID); err != nil {
+				return err
+			}
+		}
+		var role string
+		err := tx.QueryRow(ctx, "select role from aib_cp_project_members where user_id=$1 and project_id=$2", a.UserID, s.ID).Scan(&role)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return contract.NewProblem(404, "NOT_FOUND", "Project not found")
+		}
+		if err != nil {
+			return err
+		}
+		ok = op != "publish" || role == "owner"
+	}
+	if !ok {
+		return messagingDenied()
+	}
+	return nil
+}
+func (p *casePorts) AuthorizeEventTx(ctx context.Context, tx pgx.Tx, c kernel.Case, e kernel.AppendEvent) error {
+	user := e.Actor.ID
+	switch e.Actor.Kind {
+	case "session":
+		if c.Execution == nil || c.Execution.ExternalID != user {
+			return messagingDenied()
+		}
+		user = c.RunAs
+	case "route":
+		if e.Type == "case.blocked" && e.Actor.ID == c.Origin.RouteTargetID {
+			return nil
+		}
+		user = c.RunAs
+	case "git", "node":
+		user = c.RunAs
+	case "user", "handoff":
+	default:
+		return messagingDenied()
+	}
+	return p.AuthorizeTx(ctx, tx, kernel.Actor{UserID: user}, c.Scope, "write")
+}
+func (p *casePorts) ListProjects(ctx context.Context, a kernel.PersonalPrincipal, q string) ([]kernel.VisibleProject, error) {
+	list, err := p.app.control.Identity.ListProjects(ctx, a.UserID, q)
+	out := make([]kernel.VisibleProject, 0, len(list))
+	for _, v := range list {
+		out = append(out, kernel.VisibleProject{ProjectID: v.ProjectID, Name: v.Name, Writable: v.Writable})
+	}
+	return out, err
+}
+func residentGrant(ctx context.Context, tx pgx.Tx, session, user, grant string, lock bool) error {
+	q := `select 1 from aib_cp_resident_agents where active_session_id=$1 and owner_id=$2 and record->>'enabled'='true' and record->'automationScopes' ? $3
+ and ($3<>'project_delegate' or record->>'scope'='personal' and record->>'roleKind'='router' and coalesce(record->>'parentAgentId','')='')`
+	if lock {
+		q += " for share"
+	}
+	var one int
+	e := tx.QueryRow(ctx, q, session, user, grant).Scan(&one)
+	if errors.Is(e, pgx.ErrNoRows) {
+		return messagingDenied()
+	}
+	return e
+}
+func (p *casePorts) AuthorizeProjectWriteTx(ctx context.Context, tx pgx.Tx, a kernel.PersonalPrincipal, id string) error {
+	if a.Runtime {
+		if e := residentGrant(ctx, tx, a.SessionID, a.UserID, "project_delegate", true); e != nil {
+			return e
+		}
+	}
+	return p.app.control.Identity.AuthorizeProjectWriteTx(ctx, tx, a.UserID, id)
+}
+func (p *casePorts) ProjectCaseInputTx(ctx context.Context, tx pgx.Tx, a kernel.PersonalPrincipal, in kernel.DelegateInput) (kernel.CreateCase, error) {
+	return kernel.CreateCase{Scope: kernel.ScopeRef{Scope: "project", ID: in.ProjectID}, ProtocolID: in.ProtocolID, WorkspaceID: in.WorkspaceID}, nil
+}
+func pinnedAsset() error {
+	return contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "The pinned asset is unavailable in this scope.")
+}
+func (p *casePorts) WorkspaceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, id string) (string, error) {
+	var repo string
+	e := tx.QueryRow(ctx, `select id from aib_cp_workspaces where id=$1 and project_id=$2 and ($2<>'' or owner_id=$3) and not deleted and not needs_rebuild and status='ready'`, id, projectID(s), a.UserID).Scan(&repo)
+	if errors.Is(e, pgx.ErrNoRows) {
+		e = pinnedAsset()
+	}
+	return repo, e
+}
+func (p *casePorts) SourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, id, w string) (kernel.Base, error) {
+	var b kernel.Base
+	e := tx.QueryRow(ctx, `select workspace_id,coalesce(meta#>>'{session,caseBaseCommit}',''),coalesce(meta#>>'{session,worktreeBranch}','') from aib_cp_sessions where id=$1 and owner_id=$2 and project_id=$3 and archived_at is null and workspace_id is not null for share`, id, a.UserID, projectID(s)).Scan(&b.WorkspaceID, &b.BaseCommit, &b.Branch)
+	if errors.Is(e, pgx.ErrNoRows) {
+		return b, pinnedAsset()
+	}
+	if e != nil {
+		return b, e
+	}
+	if w != "" && w != b.WorkspaceID || b.BaseCommit == "" {
+		return b, pinnedAsset()
+	}
+	b.Repo, e = p.WorkspaceTx(ctx, tx, a, s, b.WorkspaceID)
+	return b, e
+}
+func (p *casePorts) RegularBlob(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, in kernel.RepoImport) ([]byte, error) {
+	return nil, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Node does not provide read-only Git blob access. Supply inline JSON.")
+}
+func (p *casePorts) ResourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, key string) (string, error) {
+	return s.Scope + ":" + s.ID + ":" + key, nil
+}
+func (p *casePorts) ScriptTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, r kernel.Ref) (kernel.ScriptInfo, error) {
+	var info kernel.ScriptInfo
+	e := tx.QueryRow(ctx, `select x.purpose from aib_script_case_approvals x join aib_scripts d on d.id=x.script_id and d.version=x.version and d.owner_id=x.approved_by where d.id=$1 and d.version=$2 and d.scope=$3 and d.project_id=$4 and ($3<>'personal' or d.owner_id=$5)`, r.ID, r.Version, s.Scope, projectID(s), a.UserID).Scan(&info.Purpose)
+	if errors.Is(e, pgx.ErrNoRows) {
+		e = pinnedAsset()
+	}
+	return info, e
+}
+func (p *casePorts) CheckProfileTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, v kernel.Settings) error {
+	if len(v.Skills)+len(v.MCP) > 0 {
+		return pinnedAsset()
+	}
+	for _, pref := range v.Preferences {
+		var ok bool
+		if err := tx.QueryRow(ctx, "select exists(select 1 from aib_res_account_pools where id=$1 and record->>'ownerId'=$2)", pref.AccountPoolID, a.UserID).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return pinnedAsset()
+		}
+	}
+	return nil
+}

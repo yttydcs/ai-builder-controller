@@ -1,0 +1,179 @@
+CREATE TABLE IF NOT EXISTS aib_cp_crypto_keys (
+    key_id      TEXT PRIMARY KEY,
+    version     INTEGER NOT NULL,
+    salt        TEXT NOT NULL,
+    wrapped_dek TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL,
+    rotated_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_meta (
+    id                    SMALLINT PRIMARY KEY CHECK (id = 1),
+    version               INTEGER NOT NULL,
+    catalog_seq           BIGINT NOT NULL DEFAULT 0,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_users (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_account_sessions (
+    token_hash TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_projects (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_locations (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_invitations (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_workspaces (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_machines (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_sessions (
+    id          TEXT PRIMARY KEY,
+    owner_id    TEXT NOT NULL DEFAULT '',
+    project_id  TEXT NOT NULL DEFAULT '',
+    machine_id  TEXT NOT NULL DEFAULT '',
+    archived_at TIMESTAMPTZ,
+    status      TEXT NOT NULL DEFAULT '',
+    meta        JSONB NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_aib_cp_sessions_owner_archived
+    ON aib_cp_sessions (owner_id, archived_at);
+
+CREATE INDEX IF NOT EXISTS idx_aib_cp_sessions_project
+    ON aib_cp_sessions (project_id) WHERE project_id <> '';
+
+CREATE TABLE IF NOT EXISTS aib_cp_session_events (
+    session_id   TEXT NOT NULL REFERENCES aib_cp_sessions(id) ON DELETE CASCADE,
+    sequence     BIGINT NOT NULL,
+    event_id     TEXT NOT NULL,
+    payload_hash TEXT NOT NULL DEFAULT '',
+    event_json   JSONB NOT NULL,
+    PRIMARY KEY (session_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_session_shares (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_resident_agents (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_resident_message_changes (
+    ord    BIGINT PRIMARY KEY,
+    record JSONB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_catalog_records (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_account_bindings (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_account_sync (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_configuration_sync (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_machine_settings (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_operations (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_resource_sync (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_enrollments (
+    id         TEXT PRIMARY KEY,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS aib_cp_commands (
+    id         TEXT PRIMARY KEY,
+    ord        BIGINT NOT NULL,
+    machine_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    retired    BOOLEAN NOT NULL DEFAULT FALSE,
+    record     JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_aib_cp_commands_ord ON aib_cp_commands (ord);
+CREATE INDEX IF NOT EXISTS idx_aib_cp_commands_session ON aib_cp_commands (session_id) WHERE session_id <> '';
+
+CREATE TABLE IF NOT EXISTS aib_cp_session_archives (
+    session_id TEXT PRIMARY KEY REFERENCES aib_cp_sessions(id) ON DELETE CASCADE,
+    ciphertext BYTEA NOT NULL CHECK (octet_length(ciphertext) BETWEEN 30 AND 33554460)
+);
+
+CREATE TABLE IF NOT EXISTS aib_node_releases (
+    version TEXT PRIMARY KEY,
+    manifest JSONB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aib_node_artifacts (
+    version TEXT NOT NULL REFERENCES aib_node_releases(version) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    part INTEGER NOT NULL CHECK (part BETWEEN 0 AND 127),
+    content BYTEA NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 1048576),
+    PRIMARY KEY (version, platform, part)
+);

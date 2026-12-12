@@ -35,6 +35,11 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    env:
+      AIB_TEST_POSTGRES_DSN: postgres://ai_builder:ai_builder_ci_password@127.0.0.1:5432/ai_builder?sslmode=disable
+      AIB_TEST_ES_URL: http://127.0.0.1:9200
+      AIB_TEST_REQUIRE_SERVICES: '1'
+      GOMAXPROCS: '4'
     services:
       postgres:
         image: postgres:16
@@ -68,22 +73,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Configure isolated PG + ES fixture
+      - name: Run all tests with PostgreSQL, Elasticsearch and the race detector
+        shell: bash
         run: |
-          cat > "$RUNNER_TEMP/data-plane-env.json" <<'EOF'
-          {
-            "postgresDsn": "postgres://ai_builder:ai_builder_ci_password@127.0.0.1:5432/ai_builder?sslmode=disable",
-            "esUrl": "http://127.0.0.1:9200",
-            "esUser": "",
-            "esPassword": ""
-          }
-          EOF
-          echo "AIB_TABLE_TEST_CONFIG=$RUNNER_TEMP/data-plane-env.json" >> "$GITHUB_ENV"
-      - name: Run data-plane integration tests with race detector
-        run: |
-          go test -race -v ./internal/agentplatform \
-            -run '^(TestTable|TestTables|TestNASTable|TestNASReviewTable|TestNASMessages|TestNASScript|TestNASResourceActivity|TestControlPlanePG|TestEnvelopeCrypto)' \
-            -count=1 -timeout=10m
+          go test -race -json ./... -count=1 -timeout=20m | tee "$RUNNER_TEMP/controller-tests.jsonl"
+      - name: Verify real service tests passed with no unexpected skips
+        run: python3 .github/scripts/verify-integration.py "$RUNNER_TEMP/controller-tests.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: controller-integration-tests
+          path: ${{ runner.temp }}/controller-tests.jsonl
+          retention-days: 14
 
   build-binaries:
     runs-on: ubuntu-latest
@@ -104,7 +105,7 @@ jobs:
             RELEASE_CHANNEL="dev"
             APP_VERSION="dev-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
           fi
-          LDFLAGS="-s -w -X github.com/ai-builder/controller/internal/agentplatform.BuildVersion=${APP_VERSION} -X github.com/ai-builder/controller/internal/agentplatform.BuildChannel=${RELEASE_CHANNEL} -X github.com/ai-builder/controller/internal/agentplatform.BuildCommit=${SHORT_SHA} -X github.com/ai-builder/controller/internal/agentplatform.BuildTime=${BUILD_TIME}"
+          LDFLAGS="-s -w -X github.com/ai-builder/controller/internal/buildinfo.BuildVersion=${APP_VERSION} -X github.com/ai-builder/controller/internal/buildinfo.BuildChannel=${RELEASE_CHANNEL} -X github.com/ai-builder/controller/internal/buildinfo.BuildCommit=${SHORT_SHA} -X github.com/ai-builder/controller/internal/buildinfo.BuildTime=${BUILD_TIME}"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-linux-amd64 ./cmd/controller
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-linux-arm64 ./cmd/controller
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist-bin/ai-builder-controller-windows-amd64.exe ./cmd/controller

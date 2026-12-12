@@ -1,0 +1,184 @@
+package workspaces
+
+import (
+	"context"
+	"encoding/json"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ai-builder/controller/internal/contract"
+	"github.com/ai-builder/controller/internal/pgutil"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	CaseDiff  Kind = "git_diff"
+	CaseMerge Kind = "case_merge"
+)
+
+type CaseExecution struct {
+	CaseID     string `json:"caseId"`
+	Attempt    int64  `json:"attempt"`
+	LeaseEpoch int64  `json:"leaseEpoch"`
+	NodeID     string `json:"nodeId"`
+}
+
+type GitPayload struct {
+	Execution   CaseExecution `json:"caseExecution"`
+	WorkspaceID string        `json:"workspaceId"`
+	Cwd         string        `json:"cwd"`
+	Base        string        `json:"baseCommit,omitempty"`
+	Expected    string        `json:"expectedHead,omitempty"`
+	Candidate   string        `json:"candidateCommit,omitempty"`
+}
+
+type GitDispatch struct {
+	Kind                                                                     Kind
+	Target                                                                   Node
+	CommandID, WorkspaceID, WorktreeSessionID, ExpectedHead, CandidateCommit string
+	Execution                                                                CaseExecution
+}
+
+type GitObservation struct {
+	ConflictFiles []string      `json:"conflictFiles,omitempty"`
+	Execution     CaseExecution `json:"caseExecution"`
+	WorkspaceID   string        `json:"workspaceId"`
+	Branch        string        `json:"branch"`
+	Base          string        `json:"baseCommit"`
+	Head          string        `json:"headCommit"`
+	Before        string        `json:"beforeHead"`
+	Child         string        `json:"childHead"`
+	Hash          string        `json:"diffSha256"`
+	Paths         []string      `json:"changedPaths"`
+	Clean         bool          `json:"clean"`
+}
+
+var commitID = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
+
+// The caller holds the Case lock and has checked the child acceptance event.
+// The worktree path and base come only from the authenticated ready event.
+func (r *Repository) EnqueueTx(ctx context.Context, tx pgx.Tx, d GitDispatch, now time.Time) (Command, error) {
+	var cmd Command
+	x := d.Execution
+	if !contract.EntityID(d.CommandID).Valid() || x.CaseID == "" || x.Attempt < 1 || x.LeaseEpoch < 1 || x.NodeID == "" || d.Kind != CaseDiff && d.Kind != CaseMerge ||
+		d.Kind == CaseMerge && (!commitID.MatchString(d.ExpectedHead) || !commitID.MatchString(d.CandidateCommit) || d.ExpectedHead == d.CandidateCommit) ||
+		d.Kind == CaseDiff && (d.ExpectedHead != "" || d.CandidateCommit != "" && !commitID.MatchString(d.CandidateCommit)) {
+		return cmd, invalid("Invalid Case Git operation or commit.")
+	}
+	cluster, _, err := lockNode(ctx, tx, d.Target)
+	if err != nil {
+		return cmd, err
+	}
+	w, err := read(ctx, tx, d.WorkspaceID, true)
+	if err != nil {
+		return cmd, err
+	}
+	if w.PendingCommandID != "" {
+		return cmd, conflict("WORKSPACE_OPERATION_PENDING", "Wait for the previous workspace operation.")
+	}
+	if w.MachineID != d.Target.MachineID && w.MachineID != cluster || w.NeedsRebuild || w.Status != "ready" || w.WorkerMachineID != "" && (w.WorkerMachineID != d.Target.MachineID || w.WorkerInstanceID != d.Target.InstanceID) {
+		return cmd, stale()
+	}
+	var cwd, base string
+	err = tx.QueryRow(ctx, `SELECT meta#>>'{session,cwd}',meta#>>'{session,caseBaseCommit}' FROM aib_cp_sessions
+ WHERE id=$1 AND workspace_id=$2 AND coalesce(worker_machine_id,machine_id)=$3 AND instance_id=$4
+ AND meta#>>'{session,caseExecution,caseId}'=$5 AND meta#>>'{session,worktreeBranch}'='aib/case-'||$5
+ AND meta#>>'{session,worktree}'='true' AND coalesce(meta#>>'{session,worktreeCleaned}','false')='false' FOR SHARE`, d.WorktreeSessionID, w.ID, d.Target.MachineID, d.Target.InstanceID, x.CaseID).Scan(&cwd, &base)
+	if err == pgx.ErrNoRows {
+		return cmd, stale()
+	}
+	if err != nil {
+		return cmd, err
+	}
+	if cwd == "" || !commitID.MatchString(base) {
+		return cmd, invalid("Missing trusted worktree baseline.")
+	}
+	payload := map[string]any{"workspaceId": w.ID, "caseExecution": x, "cwd": cwd, "candidateCommit": d.CandidateCommit}
+	if d.Kind == CaseMerge {
+		payload["expectedHead"] = d.ExpectedHead
+	} else {
+		payload["baseCommit"] = base
+	}
+	cmd = Command{ID: d.CommandID, MachineID: d.Target.MachineID, Type: d.Kind, Payload: payload, CreatedAt: now}
+	_, err = tx.Exec(ctx, `INSERT INTO aib_cp_commands(id,machine_id,instance_id,workspace_id,session_id,kind,record,updated_at)
+ VALUES($1,$2,$3,$4,'',$5,jsonb_build_object('command',$6::jsonb),$7)`, cmd.ID, cmd.MachineID, d.Target.InstanceID, w.ID, d.Kind, cmd, now)
+	if err != nil {
+		return Command{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE aib_cp_workspaces SET pending_command_id=$2,version=version+1,updated_at=$3 WHERE id=$1`, w.ID, cmd.ID, now)
+	return cmd, err
+}
+
+func verifyGit(kind Kind, in GitPayload, raw json.RawMessage) (GitObservation, error) {
+	var g GitObservation
+	if json.Unmarshal(raw, &g) != nil || !g.Clean || g.Execution != in.Execution || g.WorkspaceID != in.WorkspaceID || g.Branch != "aib/case-"+in.Execution.CaseID || !commitID.MatchString(g.Head) {
+		return GitObservation{}, invalid("Invalid Case Git observation.")
+	}
+	if kind == CaseMerge {
+		if g.Before != in.Expected || g.Child != in.Candidate || (g.Head == g.Before) != (len(g.ConflictFiles) > 0) || g.Head == g.Child {
+			return GitObservation{}, invalid("Integration checkpoint mismatch.")
+		}
+	} else {
+		if len(g.ConflictFiles) > 0 || g.Base != in.Base || in.Candidate != "" && g.Head != in.Candidate || len(g.Hash) != 64 || !commitID.MatchString(g.Hash) || g.Paths == nil {
+			return GitObservation{}, invalid("Git comparison does not match the pinned candidate.")
+		}
+	}
+	paths := g.Paths
+	if kind == CaseMerge {
+		paths = g.ConflictFiles
+	}
+	if len(paths) > 10000 || !slices.IsSorted(paths) {
+		return GitObservation{}, invalid("Invalid Git path list.")
+	}
+	for i, p := range paths {
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || path.IsAbs(p) || path.Clean(p) != p || strings.ContainsAny(p, "\\:\x00\r\n") || i > 0 && paths[i-1] == p {
+			return GitObservation{}, invalid("Invalid changed path.")
+		}
+	}
+	return g, nil
+}
+
+func (r *Repository) Result(ctx context.Context, id string, x CaseExecution) (GitObservation, error) {
+	var kind Kind
+	var input GitPayload
+	var receipt *Result
+	var raw json.RawMessage
+	err := pgutil.Executor(ctx, r.pool).QueryRow(ctx, `SELECT c.kind,c.record#>'{command,payload}',c.result,c.workspace_result
+ FROM aib_cp_commands c JOIN aib_cp_machines m ON m.id=c.machine_id AND m.instance_id=c.instance_id
+ WHERE c.id=$1 AND NOT c.retired AND NOT m.revoked AND c.session_id='' AND c.kind IN ('case_merge','git_diff') AND c.workspace_id IS NOT NULL`, id).Scan(&kind, &input, &receipt, &raw)
+	if err != nil && err != pgx.ErrNoRows {
+		return GitObservation{}, err
+	}
+	if err == pgx.ErrNoRows || input.Execution != x {
+		return GitObservation{}, conflict("CASE_LEASE_STALE", "Git execution changed.")
+	}
+	if receipt == nil {
+		return GitObservation{}, conflict("WORKSPACE_OPERATION_PENDING", "Git operation pending.")
+	}
+	if !receipt.OK {
+		return GitObservation{}, conflict("CASE_GIT_FAILED", receipt.Error)
+	}
+	return verifyGit(kind, input, raw)
+}
+
+// JudgePathsUnchanged checks both sides of renames in the no-renames diff.
+func (g GitObservation) JudgePathsUnchanged(judges []string) bool {
+	if !g.Clean || g.Paths == nil || len(g.Hash) != 64 {
+		return false
+	}
+	for _, judge := range judges {
+		root, tree := strings.CutSuffix(judge, "/**")
+		if root == "" || root == "." || root == ".." || path.IsAbs(root) || path.Clean(root) != root || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "*?[]:\\") {
+			return false
+		}
+		for _, file := range g.Paths {
+			if file == root || tree && strings.HasPrefix(file, root+"/") {
+				return false
+			}
+		}
+	}
+	return true
+}

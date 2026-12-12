@@ -19,19 +19,19 @@ This document records the measured dataset scale, durability settings, and archi
 
 The Data Tables engine separates durable relational storage from asynchronous search indexing so large datasets remain consistent under concurrent writes and UI edits:
 
-1. **PostgreSQL as the source of truth** ([`tables_schema.sql`](../../internal/agentplatform/tables_schema.sql), [`tables_store.go`](../../internal/agentplatform/tables_store.go))
+1. **PostgreSQL as the source of truth** ([`tables_schema.sql`](../../internal/capabilities/tables/schema.sql), [`tables_store.go`](../../internal/capabilities/tables/store.go))
    - Rows, column definitions, revision counters, and normalized cross-table relation edges are committed transactionally in PostgreSQL with `synchronous_commit=on`.
    - Every write commits its corresponding outbox record in the same database transaction.
-2. **Transactional outbox to Elasticsearch** ([`tables_outbox.go`](../../internal/agentplatform/tables_outbox.go), [`tables_search_runtime.go`](../../internal/agentplatform/tables_search_runtime.go))
+2. **Transactional outbox to Elasticsearch** ([`tables_outbox.go`](../../internal/capabilities/tables/outbox.go), [`tables_search_runtime.go`](../../internal/capabilities/tables/search_runtime.go))
    - A background outbox worker drains committed table mutations into Elasticsearch (`refresh_interval=1s`) with per-table routing.
    - Indexer receipts track progress so queries can enforce minimum-revision visibility without stalling transactional writes.
-3. **Gzip-compressed, idempotent bulk append** ([`tables_rows.go`](../../internal/agentplatform/tables_rows.go))
+3. **Gzip-compressed, idempotent bulk append** ([`tables_rows.go`](../../internal/capabilities/tables/rows.go))
    - Bulk row ingestion accepts gzip-encoded JSON payloads (up to 64 MiB compressed and 64 MiB decoded per request) paired with `Idempotency-Key` replay protection.
    - Replaying the same key with identical decoded bytes within the retention window returns the original receipt; differing bytes return `409 IDEMPOTENCY_CONFLICT`.
-4. **Keyset pagination & split page/count queries** ([`tables_query.go`](../../internal/agentplatform/tables_query.go), [`tables_perf_test.go`](../../internal/agentplatform/tables_perf_test.go))
+4. **Keyset pagination & split page/count queries** ([`tables_query.go`](../../internal/capabilities/tables/query.go), [`tables_perf_test.go`](../../internal/capabilities/tables/perf_test.go))
    - Supported sorted and filtered query paths use cursor-based keyset pagination rather than deep offsets.
    - Filtered search requests use per-table shard routing and request caching, splitting page fetch and exact count queries where appropriate.
-5. **In-place WebSocket scalar patches** ([`tables_patch.go`](../../internal/agentplatform/tables_patch.go), [`tables_collab.go`](../../internal/agentplatform/tables_collab.go))
+5. **In-place WebSocket scalar patches** ([`tables_patch.go`](../../internal/capabilities/tables/patch.go), [`tables_collab.go`](../../internal/capabilities/tables/collab.go))
    - Eligible single-row scalar edits fan out delta patches directly over WebSocket so connected Dashboard views update loaded rows in place without triggering a full table re-query.
    - Structural or query-affecting changes explicitly signal clients to reconcile their view.
 
@@ -41,7 +41,7 @@ The repository includes automated PostgreSQL + Elasticsearch integration and que
 
 ```sh
 # Requires reachable PostgreSQL 16 and Elasticsearch 7.17 services
-go test -v ./internal/agentplatform -run 'TestTable'
+go test -v ./internal/capabilities/tables -run 'TestTable'
 ```
 
 See [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) for the service container configuration used in CI.
