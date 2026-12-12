@@ -21,7 +21,7 @@ CREATE TABLE aib_mem_tokens (LIKE aib_cp_users INCLUDING ALL);
 CREATE TABLE aib_res_records (LIKE aib_cp_users INCLUDING ALL);
 
 INSERT INTO aib_cp_users (id,record) VALUES('first',
-    '{"user":{"id":"first","name":"Administrator","email":"first@example.test","isSiteAdmin":true},"passwordHash":"fixture","createdAt":"2026-01-01T00:00:00Z"}');
+    '{"user":{"id":"first","name":"Administrator","email":"first@example.test"},"passwordHash":"fixture","createdAt":"2026-01-01T00:00:00Z"}');
 INSERT INTO aib_cp_account_sessions(token_hash,record) VALUES(
     encode(sha256(convert_to('cookie-secret-for-old-data','UTF8')),'hex'), '{"userId":"first","expiresAt":"2026-02-01T00:00:00Z"}');
 INSERT INTO aib_mem_tokens(id,record) VALUES('pat-1',

@@ -20,7 +20,7 @@ func TestCaseMigrationPG(t *testing.T) {
 		}
 	}
 	_, err = db.Exec(ctx, `CREATE TABLE aib_cp_schema_migrations(version integer PRIMARY KEY);
- INSERT INTO aib_cp_schema_migrations SELECT generate_series(1,10);
+ INSERT INTO aib_cp_schema_migrations SELECT generate_series(1,11);
  INSERT INTO aib_cp_resident_agents(id,record) VALUES('a','{"mode":{},"modeVersion":1,"name":"preserved"}');
  INSERT INTO aib_cp_sessions(id,status,meta,runtime_token_hash) VALUES('old','running','{"session":{"caseId":"case_old"}}','fixture'),('ordinary','idle','{}','ordinary');
  INSERT INTO aib_cp_commands(id,session_id,record) VALUES('cmd','old','{"runtimeCipher":"fixture"}')`)

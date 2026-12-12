@@ -80,7 +80,7 @@ func TestControlSchemaPG(t *testing.T) {
 			must(t, <-errs)
 		}
 		versions := pgValue[[]int](t, pool, "SELECT array_agg(version ORDER BY version) FROM aib_cp_schema_migrations")
-		if !slices.Equal(versions, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}) {
+		if !slices.Equal(versions, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
 			t.Fatalf("versions %v", versions)
 		}
 		settings, err := identity.New(pool).Settings(t.Context())
@@ -100,6 +100,9 @@ func TestControlSchemaPG(t *testing.T) {
 		accounts := identity.New(pool)
 		id, err := accounts.BootstrapUserID(ctx)
 		must(t, err)
+		if !pgValue[bool](t, pool, "SELECT is_site_admin FROM aib_cp_users WHERE id=$1", id) {
+			t.Fatal("v1 bootstrap user lost site admin privileges")
+		}
 		cookie, err := accounts.Authenticate(ctx, "cookie-secret-for-old-data", "", now)
 		must(t, err)
 		pat, err := accounts.Authenticate(ctx, "amem_fixture-secret-for-old-data", "files", now)

@@ -27,6 +27,49 @@ func extensionNode(t *testing.T, owner *client) (*client, string, string) {
 	return n, m["machineId"].(string), m["nodeToken"].(string)
 }
 
+func TestAppPostgresNodeOutboxAfterRestart(t *testing.T) {
+	a, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	owner.signIn("bootstrap", "outbox@example.test", "")
+	node, machine, token := extensionNode(t, owner)
+	base := "/api/v1/machines/" + machine
+	project := owner.account("/api/v1/projects", `{"name":"Outbox"}`, 201)["id"].(string)
+	script := owner.account("/api/v1/scripts", fmt.Sprintf(`{"name":"Replay","projectId":%q,"runtime":"python","code":"print(1)","machineId":%q}`, project, machine), 201)["script"].(map[string]any)["id"].(string)
+	owner.account("/api/v1/scripts/"+script+"/run", "{}", 201)
+	start := waitNodeCommand(t, node, base, token, "script_start")
+	run := start["payload"].(map[string]any)["runId"].(string)
+	events := "/script-runs/" + run + "/events"
+	result := "/commands/" + start["id"].(string) + "/result"
+	event := `{"seq":1,"type":"started","instanceId":"test-instance"}`
+	node.request("GET", base+"/script-runs/"+run+"/payload", "", token, "", 200)
+	node.request("POST", base+events, event, token, "", 200)
+	node.request("POST", base+events, `{"seq":2,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
+
+	owner.account(base+"/settings", `{"capacity":4,"expectedVersion":0,"expectedInstanceId":"test-instance"}`, 202)
+	op := waitNodeCommand(t, node, base, token, "machine_settings")["id"].(string)
+	report := strings.Replace(workerReport(owner.url, "restarted"), `"name":"Worker",`, "", 1)
+	node.request("POST", base+"/heartbeat", report, token, "", 200)
+	snapshot := func() [2]string {
+		var state [2]string
+		require(t, a.state.QueryRow(t.Context(), `SELECT row_to_json(i)::text FROM aib_cp_fleet_sync_intents i WHERE id=$1 AND status='interrupted'`, op).Scan(&state[0]))
+		require(t, a.data.QueryRow(t.Context(), `SELECT row_to_json(r)::text FROM aib_script_runs r WHERE id=$1 AND status='succeeded'`, run).Scan(&state[1]))
+		return state
+	}
+	before := snapshot()
+	_, ack := node.request("POST", base+"/commands/"+op+"/result", `{"ok":true,"settingsResult":{"capacity":4,"settingsVersion":1}}`, token, "", 200)
+	if ack["ok"] != true {
+		t.Fatal(ack)
+	}
+	other, otherID, otherToken := extensionNode(t, owner)
+	other.request("POST", "/api/v1/machines/"+otherID+"/heartbeat", report, otherToken, "", 200)
+	for path, body := range map[string]string{result: `{"ok":false,"error":"late"}`, events: event} {
+		node.request("POST", base+path, body, token, "", 200)
+		other.request("POST", "/api/v1/machines/"+otherID+path, body, otherToken, "", 403)
+	}
+	if snapshot() != before {
+		t.Fatal("outbox replay changed the interrupted operation or completed script run")
+	}
+}
+
 func TestAppPostgresAccountCaptureAndQuota(t *testing.T) {
 	a, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
 	owner.signIn("bootstrap", "capture@example.test", "")

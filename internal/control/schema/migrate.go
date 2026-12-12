@@ -40,10 +40,13 @@ var clusterSessionQueue string
 //go:embed 010_session_device_grants.sql
 var sessionDeviceGrants string
 
+//go:embed 011_bootstrap_site_admin.sql
+var bootstrapSiteAdmin string
+
 //go:embed case_001_execution.sql
 var caseExecution string
 
-var migrations = [...]string{base, rows, fleet, sessions, catalogObservations, deviceApprovals, sessionMessageOutbox, accountFailover, clusterSessionQueue, sessionDeviceGrants}
+var migrations = [...]string{base, rows, fleet, sessions, catalogObservations, deviceApprovals, sessionMessageOutbox, accountFailover, clusterSessionQueue, sessionDeviceGrants, bootstrapSiteAdmin}
 
 // Migrate runs before the new control plane starts, with the previous writer stopped.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, extensions ...func(context.Context, pgx.Tx) error) error {

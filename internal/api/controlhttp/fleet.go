@@ -362,7 +362,7 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 
 	t, err := h.Control.Fleet.CommandTarget(ctx, n, id, h.now())
 	if err != nil {
-		return 0, nil, err
+		return commandResultResponse(err)
 	}
 	outcome := fleet.CommandResult{OK: *b.OK, Error: b.Error, DataHash: digest(raw)}
 	kind := t.Kind
@@ -426,6 +426,15 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 			}
 			_, err = h.Control.AcknowledgeSession(ctx, n, control.SessionACK{ACK: sessions.ACK{CommandID: id, CommandResult: sessions.CommandResult{OK: *b.OK, Error: b.Error, DataHash: outcome.DataHash}, Data: b.Data, AccountFailure: b.Failure}, NativeConfig: b.Native}, h.now())
 		}
+	}
+	return commandResultResponse(err)
+}
+
+func commandResultResponse(err error) (int, any, error) {
+	// Let the Node drain stale receipts from its durable outbox after a restart.
+	var problem *contract.Problem
+	if errors.As(err, &problem) && (problem.Code == "ACK_STALE" || problem.Code == "INSTANCE_CHANGED") {
+		err = nil
 	}
 	return 200, map[string]bool{"ok": true}, err
 }

@@ -163,6 +163,9 @@ func resourceCommandPayload(req SyncRequest) (map[string]any, error) {
 		return nil, invalid("Invalid resource synchronization target, content hash or file name.")
 	}
 	payload := map[string]any{"operationId": "", "action": req.Action, "harnessId": req.Key.HarnessID}
+	if req.Action == "targets" {
+		return payload, nil
+	}
 	for key, value := range map[string]string{"targetId": spec.TargetID, "scope": spec.Scope, "contentHash": spec.ContentHash,
 		"resourceName": spec.ResourceName, "resourceKind": spec.ResourceKind, "filename": spec.Filename,
 		"expectedTargetHash": spec.ExpectedTargetHash, "expectedResultHash": spec.ExpectedResultHash,

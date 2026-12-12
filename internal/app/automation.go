@@ -93,7 +93,14 @@ func (a *App) automation(ctx, workers context.Context, c Config, keyring *crypto
 				return err
 			}
 			if event.InstanceID != node.InstanceID {
-				return contract.NewProblem(409, "INSTANCE_CHANGED", "The Node instance is no longer current.")
+				run, err := scripts.LoadRun(req.Context(), a.data, req.PathValue("runId"), false)
+				if err != nil {
+					return err
+				}
+				if run.WorkerMachineID != node.MachineID {
+					return messagingDenied()
+				}
+				return nil
 			}
 			return sc.ApplyScriptEvent(req.Context(), runtime, node.MachineID, req.PathValue("runId"), event)
 		},
@@ -159,8 +166,11 @@ func (s scriptNode) Result(ctx context.Context, node fleet.Node, id string, raw 
 	if err != nil {
 		return true, err
 	}
-	if value.WorkerMachineID != node.MachineID || value.Instance != node.InstanceID {
+	if value.WorkerMachineID != node.MachineID {
 		return true, messagingDenied()
+	}
+	if value.Instance != node.InstanceID {
+		return true, nil
 	}
 	_, _, err = s.store.ScriptCommandResult(ctx, node.MachineID, run, id, raw)
 	return true, err
