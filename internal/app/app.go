@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +72,15 @@ func New(ctx context.Context, c Config) (*App, error) {
 }
 
 func (a *App) open(ctx context.Context, c Config) error {
+	if !c.DisableStorage {
+		dir := c.StorageDirectory
+		if dir == "" {
+			dir = "storage"
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
 	var err error
 	a.state, err = pgutil.OpenPool(ctx, c.PostgresDSN, 16, 4)
 	if err != nil {

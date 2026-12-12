@@ -8,6 +8,7 @@ ARG BUILD_TIME=""
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+RUN install -d -m 0755 /data && install -d -m 0700 /data/storage
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOAMD64=v1 go build -trimpath \
@@ -15,6 +16,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOAMD64=v1 go build -tri
     -o /controller ./cmd/controller
 
 FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build --chown=65532:65532 /data /data
 COPY --from=build /controller /controller
 ENV AI_BUILDER_HTTP_ADDR=0.0.0.0:24000
 ENV AI_BUILDER_STORAGE_DIR=/data/storage
