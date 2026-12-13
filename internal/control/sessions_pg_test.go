@@ -424,3 +424,68 @@ func TestSessionsPGFailedInboxTurnIsConsumed(t *testing.T) {
 		t.Fatal(ready, failure)
 	}
 }
+
+func TestSessionsPGSystemInboxSteer(t *testing.T) {
+	ctx := t.Context()
+	pool := fresh(t)
+	r := sessionsFor(t, pool)
+	n := sessionNode(enroll(t, fleetFor(t, pool), "owner", "node", fleetReport("instance")))
+	s := startSession(t, pool, r, n, "inbox-steer", "owner", "")
+	_, err := r.Append(ctx, n, s.ID, sessions.Ingest{Events: []contract.IncomingEvent{
+		{EventID: "running", Type: "status", Data: map[string]any{"status": "running"}},
+		{EventID: "native", Type: "capabilities", Data: map[string]any{"steer": true}},
+	}}, now)
+	must(t, err)
+
+	enqueue := func(receipt string, in sessions.InboxEntry) (sessions.InboxEntry, error) {
+		var entry sessions.InboxEntry
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			var err error
+			entry, _, err = r.EnqueueInboxTx(ctx, tx, s.ID, receipt, in, now)
+			return err
+		})
+		return entry, err
+	}
+	in := sessions.InboxEntry{Kind: "message", Source: "messaging", SenderName: "Alice", Text: "update"}
+	first, err := enqueue("incoming", in)
+	must(t, err)
+	replay, err := enqueue("incoming", in)
+	must(t, err)
+	if first.ID == "" || replay.ID != first.ID {
+		t.Fatal(first, replay)
+	}
+	in.Text = "changed"
+	_, err = enqueue("incoming", in)
+	status(t, err, "INBOX_CONFLICT")
+	if pgValue[int](t, pool, "SELECT count(*) FROM aib_cp_session_inbox WHERE session_id=$1", s.ID) != 0 {
+		t.Fatal("steered message left an inbox row")
+	}
+	if pgValue[int](t, pool, `SELECT count(*) FROM aib_cp_session_events WHERE session_id=$1
+		AND event_json @> '{"type":"user_message","text":"update","data":{"steered":true,"source":"messaging","senderName":"Alice"}}'`, s.ID) != 1 {
+		t.Fatal("expected one steered event with sender context")
+	}
+
+	web, err := enqueue("manual", sessions.InboxEntry{Kind: "message", Source: "web", Text: "later"})
+	must(t, err)
+	structured, err := enqueue("structured", sessions.InboxEntry{Kind: "message", Message: json.RawMessage(`{"text":"prepared"}`)})
+	must(t, err)
+	exec(t, pool, "UPDATE aib_cp_machines SET instance_id='replacement' WHERE id=$1", n.MachineID)
+	stale, err := enqueue("stale", sessions.InboxEntry{Kind: "message", Source: "runtime", Text: "offline"})
+	must(t, err)
+	exec(t, pool, "UPDATE aib_cp_machines SET instance_id=$2 WHERE id=$1", n.MachineID, n.InstanceID)
+	_, err = r.Append(ctx, n, s.ID, sessions.Ingest{Events: []contract.IncomingEvent{
+		{EventID: "fallback", Type: "capabilities", Data: map[string]any{"steer": false}},
+	}}, now)
+	must(t, err)
+	fallback, err := enqueue("fallback", sessions.InboxEntry{Kind: "message", Source: "runtime", Text: "notice"})
+	must(t, err)
+	items, err := r.Inbox(ctx, s.ID, 10)
+	must(t, err)
+	if len(items) != 4 || items[0].ID != web.ID || items[1].ID != structured.ID || items[2].ID != stale.ID || items[3].ID != fallback.ID {
+		t.Fatal(items)
+	}
+	if !pgValue[bool](t, pool, `SELECT count(*)=1 AND bool_and(kind='steer' AND record#>>'{command,payload,text}'='update')
+		FROM aib_cp_commands WHERE session_id=$1 AND kind IN ('steer','interrupt')`, s.ID) {
+		t.Fatal("expected only the original steer command and no interrupt")
+	}
+}

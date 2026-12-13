@@ -26,10 +26,31 @@ type InboxEntry struct {
 	Attributes    json.RawMessage `json:"attributes,omitempty"`
 }
 
+func canSteerInbox(s Session) bool {
+	return s.Status == "running" && !s.Hibernated && s.ArchivedAt == nil && s.Capabilities.Steer
+}
+
 func (r *Repository) EnqueueInboxTx(ctx context.Context, tx pgx.Tx, id, receipt string, in InboxEntry, now time.Time) (InboxEntry, contract.CommittedChanges, error) {
 	if !contract.EntityID(receipt).Valid() || len(in.Text) > 448<<10 || in.AutoHop < 0 || in.AutoHop > 15 ||
 		len(in.Message) > 448<<10 || len(in.Attributes) > 448<<10 || len(in.Attributes) > 0 && !json.Valid(in.Attributes) {
 		return InboxEntry{}, nil, invalid("Invalid inbox envelope.")
+	}
+	// Match QueueTx's lock order: lock the instance before the session.
+	var locked Instance
+	if in.Source != "web" && len(in.Message) == 0 {
+		initial, err := readSession(ctx, tx, id, false)
+		if err != nil {
+			return InboxEntry{}, nil, err
+		}
+		target := initial.Target()
+		if canSteerInbox(initial) && target.InstanceID != "" {
+			var problem *contract.Problem
+			if err := lockInstance(ctx, tx, target); err == nil {
+				locked = target
+			} else if !errors.As(err, &problem) || problem.Code != "INSTANCE_CHANGED" {
+				return InboxEntry{}, nil, err
+			}
+		}
 	}
 	s, err := readSession(ctx, tx, id, true)
 	if err != nil {
@@ -58,14 +79,25 @@ func (r *Repository) EnqueueInboxTx(ctx context.Context, tx pgx.Tx, id, receipt 
 		return InboxEntry{}, nil, conflict("SESSION_TERMINAL", "The session has ended.")
 	}
 	in.ID, in.CreatedAt = newID("inbox_"), now
-	if _, err := tx.Exec(ctx, `INSERT INTO aib_cp_session_inbox(session_id,id,record) VALUES($1,$2,$3)`, id, in.ID, in); err != nil {
+	changes := sessionChanges(s)
+	if locked.InstanceID != "" && canSteerInbox(s) && checkExecution(s, locked) == nil {
+		message := PreparedMessage{
+			Text:      in.Text,
+			Payload:   map[string]any{"text": in.Text},
+			EventData: map[string]any{"source": in.Source, "senderName": in.SenderName, "envelopeId": in.ID},
+		}
+		_, changes, err = r.steerTx(ctx, tx, s, message, now)
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO aib_cp_session_inbox(session_id,id,record) VALUES($1,$2,$3)`, id, in.ID, in)
+	}
+	if err != nil {
 		return InboxEntry{}, nil, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO aib_cp_session_receipts(session_id,kind,receipt_id,payload_hash,entity_id) VALUES($1,'inbox',$2,$3,$4)`,
 		id, receipt, hash, in.ID); err != nil {
 		return InboxEntry{}, nil, err
 	}
-	return in, sessionChanges(s), nil
+	return in, changes, nil
 }
 
 func (r *Repository) Inbox(ctx context.Context, id string, limit int) ([]InboxEntry, error) {
