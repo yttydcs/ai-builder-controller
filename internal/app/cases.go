@@ -84,7 +84,10 @@ func (p *casePorts) actor(r *http.Request, h *controlhttp.Handler) (kernel.Actor
 			}
 			a.AutomationConfig = true
 		case s.CaseExecution == nil && s.AutomationScopes != nil && !slices.Contains(*s.AutomationScopes, "sessions"):
-			return messagingDenied()
+			// Interactive configuration sessions retain ordinary Case reads and handoff.
+			if s.ResidentID != "" || !slices.Equal(*s.AutomationScopes, []string{"automation_config"}) {
+				return messagingDenied()
+			}
 		}
 		if e != nil {
 			return e
@@ -213,18 +216,31 @@ func (p *casePorts) WorkspaceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, 
 }
 func (p *casePorts) SourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, id, w string) (kernel.Base, error) {
 	var b kernel.Base
-	e := tx.QueryRow(ctx, `select workspace_id,coalesce(meta#>>'{session,caseBaseCommit}',''),coalesce(meta#>>'{session,worktreeBranch}','') from aib_cp_sessions where id=$1 and owner_id=$2 and project_id=$3 and archived_at is null and workspace_id is not null for share`, id, a.UserID, projectID(s)).Scan(&b.WorkspaceID, &b.BaseCommit, &b.Branch)
+	e := tx.QueryRow(ctx, `select coalesce(workspace_id,''),coalesce(meta#>>'{session,caseBaseCommit}',''),coalesce(meta#>>'{session,worktreeBranch}','')
+ from aib_cp_sessions where id=$1 and owner_id=$2 and project_id=$3 and archived_at is null for update`, id, a.UserID, projectID(s)).Scan(&b.WorkspaceID, &b.BaseCommit, &b.Branch)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return b, pinnedAsset()
+		return b, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Choose an unarchived session you own in this scope.")
 	}
 	if e != nil {
 		return b, e
 	}
-	if w != "" && w != b.WorkspaceID || b.BaseCommit == "" {
-		return b, pinnedAsset()
+	if b.WorkspaceID == "" {
+		b.WorkspaceID = w
+	} else if w != "" && w != b.WorkspaceID {
+		return b, contract.NewProblem(422, "WORKSPACE_MISMATCH", "The workspace must match the source session.")
 	}
-	b.Repo, e = p.WorkspaceTx(ctx, tx, a, s, b.WorkspaceID)
+	if b.WorkspaceID != "" {
+		b.Repo, e = p.WorkspaceTx(ctx, tx, a, s, b.WorkspaceID)
+	}
 	return b, e
+}
+func (p *casePorts) HandoffNoticeTx(ctx context.Context, tx pgx.Tx, c kernel.Case) error {
+	data := map[string]any{"kind": "case_handoff", "caseId": c.ID, "protocolId": c.ProtocolID, "title": c.Title, "status": c.Status}
+	changes, err := p.app.control.Sessions.RecordNoticeTx(ctx, tx, c.SourceSessionID, "handoff_"+c.ID, "已交接后台事项："+c.Title, data, p.cfg.Now())
+	if err == nil {
+		p.publish(ctx, changes)
+	}
+	return err
 }
 func (p *casePorts) RegularBlob(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, in kernel.RepoImport) ([]byte, error) {
 	return nil, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Node does not provide read-only Git blob access. Supply inline JSON.")

@@ -51,6 +51,7 @@ type NotificationPort interface {
 }
 type HandoffPort interface {
 	SourceTx(context.Context, pgx.Tx, Actor, ScopeRef, string, string) (Base, error)
+	HandoffNoticeTx(context.Context, pgx.Tx, Case) error
 }
 type PlacementQuery struct {
 	Scope                                               ScopeRef

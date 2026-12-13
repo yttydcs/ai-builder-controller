@@ -377,7 +377,7 @@ func applyEvent(ctx context.Context, tx pgx.Tx, s *Session, e contract.IncomingE
 }
 
 // RecordNoticeTx appends a Controller-authored timeline event in the caller's transaction.
-func (r *Repository) RecordNoticeTx(ctx context.Context, tx pgx.Tx, session, event string, data map[string]any, now time.Time) (contract.CommittedChanges, error) {
+func (r *Repository) RecordNoticeTx(ctx context.Context, tx pgx.Tx, session, event, text string, data map[string]any, now time.Time) (contract.CommittedChanges, error) {
 	s, err := readSession(ctx, tx, session, true)
 	if err != nil {
 		return nil, err
@@ -385,7 +385,7 @@ func (r *Repository) RecordNoticeTx(ctx context.Context, tx pgx.Tx, session, eve
 	if s.ArchivedAt != nil {
 		return nil, nil
 	}
-	batch, err := prepareEvents(Ingest{Events: []contract.IncomingEvent{{EventID: event, Type: "notice", Data: data}}})
+	batch, err := prepareEvents(Ingest{Events: []contract.IncomingEvent{{EventID: event, Type: "notice", Text: text, Data: data}}})
 	if err != nil {
 		return nil, err
 	}

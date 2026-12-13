@@ -62,7 +62,7 @@ func Register(reg api.Registrar, h Handler) {
 }
 
 type create struct {
-	Scope       k.ScopeRef            `json:"scope"`
+	Scope       k.ScopeRef            `json:"scope,omitempty"`
 	ProtocolID  string                `json:"protocolId"`
 	Title       string                `json:"title"`
 	Objective   string                `json:"objective"`
@@ -289,7 +289,15 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 			}
 			if base.BaseCommit != "" {
 				out, e := s.AppendTx(ctx, tx, k.AppendEvent{CaseID: c.ID, Type: "case.base_pinned", Actor: k.ActorRef{Kind: "handoff", ID: a.UserID}, IdempotencyKey: "handoff:" + key, Payload: base})
-				return 201, out.Case.CaseCard, e
+				if e != nil {
+					return 0, nil, e
+				}
+				c = out.Case
+			}
+			if op == "handoff" {
+				if e := s.Handoff.HandoffNoticeTx(ctx, tx, c); e != nil {
+					return 0, nil, e
+				}
 			}
 			return 201, c.CaseCard, nil
 		case *child:

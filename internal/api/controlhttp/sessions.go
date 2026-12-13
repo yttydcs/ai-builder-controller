@@ -138,6 +138,7 @@ func (h *Handler) registerSessions(r api.Registrar) {
 func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, error) {
 	var in struct {
 		AutoApprove          bool              `json:"autoApprove,omitempty"`
+		AutomationScopes     []string          `json:"automationScopes,omitempty"`
 		Worktree             bool              `json:"worktree,omitempty"`
 		Cwd                  string            `json:"cwd"`
 		Title                string            `json:"title"`
@@ -154,6 +155,13 @@ func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, 
 	}
 	if err := decode(raw, &in); err != nil {
 		return 0, nil, err
+	}
+	var scopes *[]string
+	if in.AutomationScopes != nil {
+		if len(in.AutomationScopes) != 1 || in.AutomationScopes[0] != "automation_config" {
+			return 0, nil, invalid("Interactive sessions may only request automation_config.")
+		}
+		scopes = &in.AutomationScopes
 	}
 	m, err := h.Control.Fleet.Machine(r.Context(), a.Principal.UserID, in.MachineID, h.now())
 	if err != nil {
@@ -221,7 +229,7 @@ func (h *Handler) startSession(r *http.Request, a Actor, raw []byte) (int, any, 
 		}
 	}
 	result, err := h.Control.StartSession(r.Context(), a.Principal, sessions.Start{ID: id, DeferredCluster: cluster, OwnerID: a.Principal.UserID, ProjectID: in.ProjectID, MachineID: in.MachineID, HarnessID: in.HarnessID, WorkspaceID: in.WorkspaceID, Target: sessions.Instance{MachineID: m.ID, InstanceID: m.InstanceID}, Details: sessions.Details{
-		AutoApprove: in.AutoApprove, Worktree: in.Worktree, WorktreeSourceCwd: source, Cwd: in.Cwd, Title: in.Title, ModelID: in.ModelID, ConfigOptions: in.ConfigOptions,
+		AutoApprove: in.AutoApprove, AutomationScopes: scopes, Worktree: in.Worktree, WorktreeSourceCwd: source, Cwd: in.Cwd, Title: in.Title, ModelID: in.ModelID, ConfigOptions: in.ConfigOptions,
 		HandoffFromSessionID: in.HandoffFromSessionID, HandoffUpToSequence: in.HandoffUpToSequence, HandoffMode: in.HandoffMode,
 	}, OpenPayload: payload, RuntimeEndpoint: endpoint, ExpectedWorktreePath: expectedPath}, h.now())
 	return 201, result, err

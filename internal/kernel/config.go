@@ -35,7 +35,7 @@ type ChangeSet struct {
 	Remove      *Remove           `json:"remove,omitempty"`
 }
 type DraftInput struct {
-	Scope       ScopeRef  `json:"scope"`
+	Scope       ScopeRef  `json:"scope,omitempty"`
 	BaseVersion int64     `json:"baseVersion"`
 	Changes     ChangeSet `json:"changes"`
 }
