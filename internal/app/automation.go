@@ -214,7 +214,13 @@ func (s scriptNode) runtime() scripts.Runtime {
 		Touch: func(id string, _ time.Time) {
 			a.control.Publish(contract.CommittedChanges{{Kind: "machine", ID: contract.EntityID(id), MachineID: contract.EntityID(id)}})
 		},
-		Failure: func(context.Context, pgx.Tx, scripts.ScriptRun, string, string) error { return nil },
+		// The script runtime calls this hook for every terminal report, including exit 0.
+		Failure: func(ctx context.Context, tx pgx.Tx, run scripts.ScriptRun, _, _ string) error {
+			if run.TriggeredByKind != "case" {
+				return nil
+			}
+			return a.caseStore.ScriptFinishedTx(ctx, tx, run.ID)
+		},
 		Workspace: func(d scripts.ScriptDetail, run scripts.ScriptRun, machine string) (scripts.Workspace, bool) {
 			// Inline fleet scripts use the Node's private run directory. Case worktrees
 			// are resolved from the trusted execution binding by ScriptPayload.

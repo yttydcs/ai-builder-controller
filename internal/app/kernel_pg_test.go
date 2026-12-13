@@ -194,6 +194,11 @@ func TestAppPostgresCasePreparation(t *testing.T) {
 		if payload["projectId"] != project || payload["scopeCwd"] != "/workspace/project" || payload["modelId"] != "native" {
 			t.Fatal("wrong open context")
 		}
+		var autoApprove bool
+		require(t, a.state.QueryRow(ctx, `SELECT (meta#>>'{session,autoApprove}')::boolean FROM aib_cp_sessions WHERE id=$1`, open["sessionId"]).Scan(&autoApprove))
+		if !autoApprove || payload["autoApprove"] != true {
+			t.Fatal("Case session and open command must both enable autoApprove")
+		}
 		ack(open, `{"ok":true}`)
 		for i := 0; i < 2; i++ {
 			msg := waitNodeCommand(t, node, base, token, "message")
@@ -226,9 +231,7 @@ func TestAppPostgresCasePreparation(t *testing.T) {
 }
 
 func TestAppPostgresCaseScriptVersion(t *testing.T) {
-	var offset atomic.Int64
 	cfg := appTestConfig(t, testkit.Postgres(t))
-	cfg.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) }
 	a, c := serveApp(t, cfg)
 	c.signIn("bootstrap", "exec@example.test", "")
 	node, machine, token := extensionNode(t, c)
@@ -258,30 +261,36 @@ func TestAppPostgresCaseScriptVersion(t *testing.T) {
 	if attrs["casePurpose"] != "scoped_write" || attrs["machineId"] != machine || fmt.Sprint(attrs["caseMetrics"]) != "[healthy]" {
 		t.Fatal(attrs)
 	}
-	body := fmt.Sprintf(`{"scope":{"scope":"personal"},"baseVersion":0,"changes":{"protocols":[{"schemaVersion":1,"id":"probe/v1","entry":"probe","maxLoops":0,"wakeBudgetPerHour":1,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L0","nodes":{"probe":{"kind":"exec","script":{"id":%q,"version":1},"machineLabels":["os:linux"],"runOn":"fleet","timeoutSeconds":60,"next":{"ok":"$succeeded","error":"$failed"}}}}]}}`, id)
+	body := fmt.Sprintf(`{"scope":{"scope":"personal"},"baseVersion":0,"changes":{"protocols":[{"schemaVersion":1,"id":"probe/v1","entry":"probe","maxLoops":0,"wakeBudgetPerHour":1,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L0","nodes":{"probe":{"kind":"exec","script":{"id":%q,"version":2},"machineLabels":["os:linux"],"runOn":"fleet","timeoutSeconds":60,"next":{"ok":"$succeeded","error":"$failed"}}}}]}}`, id)
 	if r := c.account("/api/v1/automation/validate", strings.Replace(body, "os:linux", "os:windows", 1), 200); r["valid"] != false {
 		t.Fatal(r)
 	}
 	d := c.account("/api/v1/automation/apply", body, 202)
 	c.account("/api/v1/automation/drafts/"+d["draftId"].(string)+"/decision", fmt.Sprintf(`{"optionId":"approve","expectedVersion":0,"candidateHash":%q}`, d["candidateHash"]), 200)
-	cid := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"title":"Probe","objective":"Run","protocolId":"probe/v1"}`, 201)["id"].(string)
-	require(t, a.caseStore.Step(ctx, cid))
-	base := "/api/v1/machines/" + machine
-	start := waitNodeCommand(t, node, base, token, "script_start")
-	run := base + "/script-runs/" + start["payload"].(map[string]any)["runId"].(string)
-	_, payload := node.request("GET", run+"/payload", "", token, "", 200)
-	if payload["code"] != "echo ok" {
-		t.Fatal("wrong version")
-	}
-	node.request("POST", run+"/events", `{"seq":1,"type":"started","instanceId":"test-instance"}`, token, "", 200)
-	// Observe an unfinished run so this also covers the scheduler's deferred poll.
-	require(t, a.caseStore.RunOnce(ctx))
-	node.request("POST", run+"/events", `{"seq":2,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
-	offset.Store(int64(16 * time.Second))
-	require(t, a.caseStore.RunOnce(ctx))
-	result, e := kernel.Load(ctx, a.state, cid, false)
-	require(t, e)
-	if result.Status != "succeeded" {
-		t.Fatal(result.State)
+	for _, tc := range []struct{ stdout, status, reason string }{
+		{`{"healthy":1,"os":"Linux"}`, "succeeded", "completed"},
+		{`{"healthy":"yes"}`, "failed", "invalid_case_metric_value"},
+	} {
+		cid := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"title":"Probe","objective":"Run","protocolId":"probe/v1"}`, 201)["id"].(string)
+		require(t, a.caseStore.Step(ctx, cid))
+		base := "/api/v1/machines/" + machine
+		start := waitNodeCommand(t, node, base, token, "script_start")
+		run := base + "/script-runs/" + start["payload"].(map[string]any)["runId"].(string)
+		_, payload := node.request("GET", run+"/payload", "", token, "", 200)
+		if payload["code"] != "echo ok" {
+			t.Fatal("wrong version")
+		}
+		node.request("POST", run+"/events", `{"seq":1,"type":"started","instanceId":"test-instance"}`, token, "", 200)
+		// Observe an unfinished run so this also covers the scheduler's deferred poll.
+		require(t, a.caseStore.RunOnce(ctx))
+		node.request("POST", run+"/events", fmt.Sprintf(`{"seq":2,"type":"log","stream":"stdout","chunk":%q,"instanceId":"test-instance"}`, tc.stdout), token, "", 200)
+		node.request("POST", run+"/events", `{"seq":3,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
+		// The finish event must override the deferred poll without advancing the clock.
+		require(t, a.caseStore.RunOnce(ctx))
+		result, e := kernel.Load(ctx, a.state, cid, false)
+		require(t, e)
+		if result.Status != tc.status || result.CompletionReason != tc.reason {
+			t.Fatal(result.State)
+		}
 	}
 }

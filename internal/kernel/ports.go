@@ -116,11 +116,12 @@ type GitObservation struct {
 }
 type ScriptObservation struct {
 	// Diff comes from the trusted Git command, never from script output.
-	Diff      *GitDiff
-	Done      bool
-	Exit      *ScriptExit
-	Metrics   []Metric
-	Artifacts []Artifact
+	Diff          *GitDiff
+	Done          bool
+	FailureReason string
+	Exit          *ScriptExit
+	Metrics       []Metric
+	Artifacts     []Artifact
 }
 type FleetPort interface {
 	Candidates(context.Context, PlacementQuery) ([]MachineCandidate, error)

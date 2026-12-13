@@ -244,6 +244,8 @@ func (p *casePorts) OpenTx(ctx context.Context, tx pgx.Tx, d kernel.AgentDispatc
 		}
 	}
 	s := sessions.Start{InitialInbox: &sessions.InboxEntry{Kind: "message", Text: d.Settings.SystemPrompt + "\n" + d.Objective + "\n\n" + reportInstruction(d.ExecutionRef, c.Snapshot.Code), SenderUserID: d.RunAs}, ID: d.ExternalID, OwnerID: d.RunAs, ProjectID: projectID(d.Scope), MachineID: d.MachineID, HarnessID: v.HarnessID, WorkspaceID: d.WorkspaceID, Target: sessions.Instance{MachineID: d.MachineID, InstanceID: d.InstanceID}, RuntimeEndpoint: endpoint, Details: sessions.Details{Title: d.CaseID, Cwd: cwd, ModelID: opts.ModelID, ConfigOptions: opts.ConfigOptions, AutomationScopes: &scopes, Worktree: c.Snapshot.Code, CaseBaseCommit: d.StartCommit}, OpenPayload: map[string]any{"cwd": cwd, "title": d.CaseID}}
+	s.Details.AutoApprove = true
+	s.OpenPayload["autoApprove"] = s.Details.AutoApprove
 	if s.ProjectID != "" {
 		s.OpenPayload["projectId"], s.OpenPayload["scopeCwd"] = s.ProjectID, cwd
 	}
@@ -330,11 +332,11 @@ func scriptBinding(r kernel.ExecutionRef) scripts.ExecutionBinding {
 func (p *casePorts) Result(ctx context.Context, b kernel.ExecutionBinding) (kernel.ScriptObservation, error) {
 	var out kernel.ScriptObservation
 	x, e := p.scripts.Result(ctx, scriptBinding(b.ExecutionRef))
-	if e == nil && x.ExitCode == nil && scripts.Done(x.Status) {
-		out.Done = true
-	}
-	if e != nil || x.ExitCode == nil {
+	if e != nil {
 		return out, e
+	}
+	if x.FailureReason != "" || x.ExitCode == nil {
+		return kernel.ScriptObservation{Done: scripts.Done(x.Status), FailureReason: x.FailureReason}, nil
 	}
 	if x.Commit != "" {
 		diff, e := p.verifyCommit(ctx, b.ExecutionRef, x.Commit)

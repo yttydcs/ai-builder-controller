@@ -45,6 +45,7 @@ type ExecutionBinding struct {
 
 type ScriptObservation struct {
 	ScriptID, RunID, Status, Commit string
+	FailureReason                   string
 	Version                         int64
 	ExitCode                        *int
 	Metrics                         map[string]float64
@@ -172,46 +173,72 @@ func (s *Store) Result(ctx context.Context, b ExecutionBinding) (ScriptObservati
 	if len(r.binding.Metrics) == 0 || r.Status != "succeeded" {
 		return out, nil
 	}
-	if r.logTruncated || r.LogBytes > 65536 {
-		return out, invalid("Incomplete or oversized Case metrics.")
+	if r.logTruncated {
+		out.FailureReason = "case_metrics_truncated"
+		return out, nil
+	}
+	if r.LogBytes > 65536 {
+		out.FailureReason = "case_metrics_too_large"
+		return out, nil
 	}
 	var stdout string
 	if err = db.QueryRow(ctx, `SELECT coalesce(string_agg(chunk,'' ORDER BY seq),'') FROM aib_script_run_logs WHERE run_id=$1 AND stream='stdout'`, r.ID).Scan(&stdout); err != nil {
 		return out, err
 	}
 	out.Metrics, err = parseMetrics(stdout, r.binding.Metrics)
-	return out, err
+	if err != nil {
+		out.FailureReason = err.Error()
+	}
+	return out, nil
 }
 
-// The entire stdout must be one flat object of approved numeric metrics.
+// Accept a final JSON line after logs, or a single pretty-printed object.
+// Only declared numeric fields become facts. Never include stdout in failure reasons.
 func parseMetrics(stdout string, names []string) (map[string]float64, error) {
-	bad := errors.New("invalid or unapproved Case script metrics")
+	bad := errors.New("invalid_case_metrics")
+	stdout = strings.TrimSpace(stdout)
+	if last := strings.TrimSpace(stdout[strings.LastIndexByte(stdout, '\n')+1:]); strings.HasPrefix(last, "{") {
+		stdout = last
+	}
 	dec := json.NewDecoder(strings.NewReader(stdout))
+	dec.UseNumber()
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, bad
 	}
 	values := map[string]float64{}
+	seen := map[string]bool{}
 	for dec.More() {
 		key, err := dec.Token()
 		name, ok := key.(string)
-		if err != nil || !ok || !slices.Contains(names, name) {
+		if err != nil || !ok || seen[name] {
 			return nil, bad
 		}
-		if _, dup := values[name]; dup {
-			return nil, bad
-		}
+		seen[name] = true
 		v, err := dec.Token()
-		n, ok := v.(float64)
-		if err != nil || !ok || math.Abs(n) > 1e15 {
+		if _, nested := v.(json.Delim); err != nil || nested {
 			return nil, bad
+		}
+		if !slices.Contains(names, name) {
+			continue
+		}
+		number, ok := v.(json.Number)
+		if !ok {
+			return nil, errors.New("invalid_case_metric_value")
+		}
+		n, err := number.Float64()
+		if err != nil || math.Abs(n) > 1e15 {
+			return nil, errors.New("invalid_case_metric_value")
 		}
 		values[name] = n
 	}
-	if t, err := dec.Token(); err != nil || t != json.Delim('}') || len(values) != len(names) {
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
 		return nil, bad
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, bad
+	}
+	if len(values) != len(names) {
+		return nil, errors.New("missing_case_metrics")
 	}
 	return values, nil
 }

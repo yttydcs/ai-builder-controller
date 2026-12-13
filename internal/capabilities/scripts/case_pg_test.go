@@ -84,8 +84,24 @@ func TestCaseScriptPG(t *testing.T) {
 		t.Fatal(err)
 	}
 	obs, err := s.Result(ctx, b)
-	if err != nil || obs.ExitCode == nil || obs.Metrics["healthy"] != 1 {
+	if err != nil || obs.ExitCode == nil || obs.FailureReason != "" || obs.Metrics["healthy"] != 1 {
 		t.Fatal(obs, err)
+	}
+	for _, tc := range []struct {
+		truncated bool
+		size      int
+		reason    string
+	}{
+		{true, 100, "case_metrics_truncated"},
+		{false, 65537, "case_metrics_too_large"},
+	} {
+		if _, err = pool.Exec(ctx, `UPDATE aib_script_runs SET log_truncated=$2, log_bytes=$3 WHERE id=$1`, b.RunID, tc.truncated, tc.size); err != nil {
+			t.Fatal(err)
+		}
+		obs, err = s.Result(ctx, b)
+		if err != nil || !Done(obs.Status) || obs.ExitCode == nil || *obs.ExitCode != 0 || obs.FailureReason != tc.reason || len(obs.Metrics) != 0 {
+			t.Fatal(obs, err)
+		}
 	}
 	var used int
 	if err = pool.QueryRow(ctx, `SELECT aib_cp_occupied('m')`).Scan(&used); err != nil || used != 1 {

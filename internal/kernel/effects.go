@@ -113,6 +113,14 @@ func (s *Store) effects(ctx context.Context, tx pgx.Tx, c Case, prev State, v Ev
 	return nil
 }
 
+// Make a deferred poll due on commit. Changing status also fences an in-flight
+// pending poll so it cannot defer the finished run again.
+func (s *Store) ScriptFinishedTx(ctx context.Context, tx pgx.Tx, runID string) error {
+	_, err := tx.Exec(ctx, `UPDATE aib_case_effects SET status='bound', external_id=$1, not_before=$2
+		WHERE kind='script' AND status='pending' AND input->>'externalId'=$1`, runID, s.now())
+	return err
+}
+
 func (s *Store) Pending(ctx context.Context) ([]Effect, error) {
 	rows, e := s.Pool.Query(ctx, `select case_id,seq,kind,status,coalesce(external_id,''),input from aib_case_effects where status in ('pending','bound') and kind<>'binding' and not_before<=$1 order by not_before,case_id,seq,kind limit 64`, s.now())
 	if e != nil {
@@ -346,6 +354,15 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 
 func (s *Store) finishScript(ctx context.Context, tx pgx.Tx, c Case, o ScriptObservation) error {
 	r := c.Execution
+	finish := func(result string) error {
+		cmd := system(c.ID, "execution_finished", "run:"+r.ExternalID+":finish", Finished{NodeID: c.NodeID, Result: result, FinishedRef: r.ExternalID, Reason: o.FailureReason})
+		cmd.Execution = r
+		_, err := s.append(ctx, tx, c, cmd)
+		return err
+	}
+	if o.FailureReason != "" {
+		return finish("error")
+	}
 	if o.Diff != nil {
 		if !o.Diff.Clean || executionCommit(c) != "" && o.Diff.HeadCommit != executionCommit(c) {
 			_, err := s.append(ctx, tx, c, system(c.ID, "blocked", "run:"+r.ExternalID+":dirty", Reason{"candidate_changed"}))
@@ -398,10 +415,7 @@ func (s *Store) finishScript(ctx context.Context, tx pgx.Tx, c Case, o ScriptObs
 			return e
 		}
 	}
-	cmd := system(c.ID, "execution_finished", "run:"+r.ExternalID+":finish", Finished{NodeID: c.NodeID, Result: result, FinishedRef: r.ExternalID})
-	cmd.Execution = r
-	_, e := s.append(ctx, tx, c, cmd)
-	return e
+	return finish(result)
 }
 
 func (s *Store) integrate(ctx context.Context, tx pgx.Tx, c Case, b ExecutionBinding, g GitObservation) error {
