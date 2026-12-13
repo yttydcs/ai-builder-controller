@@ -189,13 +189,13 @@ func (s *Store) ApplyScriptEvent(ctx context.Context, rt Runtime, machine string
 		if run.WorkerMachineID != machine || run.Instance != in.InstanceID {
 			return problem(403, "SCRIPT_NODE_FORBIDDEN", "This Node instance does not own the run.")
 		}
+		if Done(run.Status) || in.Seq <= run.eventSeq {
+			return nil
+		}
 		if run.binding != nil && run.Status != "canceling" {
 			if err := currentCase(ctx, tx, run); err != nil {
 				return err
 			}
-		}
-		if Done(run.Status) || in.Seq <= run.eventSeq {
-			return nil
 		}
 		if in.Seq != run.eventSeq+1 || !scriptExecutionsActive(run.Status) {
 			return conflict("Script events must arrive in run order.")

@@ -286,7 +286,8 @@ func TestAppPostgresCaseScriptVersion(t *testing.T) {
 		require(t, a.caseStore.Step(ctx, cid))
 		base := "/api/v1/machines/" + machine
 		start := waitNodeCommand(t, node, base, token, "script_start")
-		run := base + "/script-runs/" + start["payload"].(map[string]any)["runId"].(string)
+		runID := start["payload"].(map[string]any)["runId"].(string)
+		run := base + "/script-runs/" + runID
 		_, payload := node.request("GET", run+"/payload", "", token, "", 200)
 		if payload["code"] != "echo ok" {
 			t.Fatal("wrong version")
@@ -295,7 +296,8 @@ func TestAppPostgresCaseScriptVersion(t *testing.T) {
 		// Observe an unfinished run so this also covers the scheduler's deferred poll.
 		require(t, a.caseStore.RunOnce(ctx))
 		node.request("POST", run+"/events", fmt.Sprintf(`{"seq":2,"type":"log","stream":"stdout","chunk":%q,"instanceId":"test-instance"}`, tc.stdout), token, "", 200)
-		node.request("POST", run+"/events", `{"seq":3,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
+		finished := `{"seq":3,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`
+		node.request("POST", run+"/events", finished, token, "", 200)
 		// The finish event must override the deferred poll without advancing the clock.
 		require(t, a.caseStore.RunOnce(ctx))
 		result, e := kernel.Load(ctx, a.state, cid, false)
@@ -303,5 +305,30 @@ func TestAppPostgresCaseScriptVersion(t *testing.T) {
 		if result.Status != tc.status || result.CompletionReason != tc.reason {
 			t.Fatal(result.State)
 		}
+		var placed bool
+		require(t, a.state.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_case_placement WHERE external_id=$1)`, runID).Scan(&placed))
+		if placed {
+			t.Fatal("finished Case still has a placement")
+		}
+		node.request("POST", run+"/events", finished, token, "", 200)
 	}
+	cid := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"title":"Expired","objective":"Run","protocolId":"probe/v1"}`, 201)["id"].(string)
+	require(t, a.caseStore.Step(ctx, cid))
+	base := "/api/v1/machines/" + machine
+	start := waitNodeCommand(t, node, base, token, "script_start")
+	runID := start["payload"].(map[string]any)["runId"].(string)
+	runPath := "/script-runs/" + runID
+	node.request("GET", base+runPath+"/payload", "", token, "", 200)
+	node.request("POST", base+runPath+"/events", `{"seq":1,"type":"invalid","instanceId":"test-instance"}`, token, "", 400)
+	_, err = a.state.Exec(ctx, `DELETE FROM aib_cp_case_placement WHERE external_id=$1`, runID)
+	require(t, err)
+	event := `{"seq":1,"type":"started","instanceId":"test-instance"}`
+	node.request("POST", base+runPath+"/events", event, token, "", 200)
+	var seq int
+	require(t, a.data.QueryRow(ctx, `SELECT event_seq FROM aib_script_runs WHERE id=$1`, runID).Scan(&seq))
+	if seq != 0 {
+		t.Fatal("stale event advanced the run", seq)
+	}
+	other, otherID, otherToken := extensionNode(t, c)
+	other.request("POST", "/api/v1/machines/"+otherID+runPath+"/events", event, otherToken, "", 403)
 }

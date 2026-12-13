@@ -65,6 +65,22 @@ func TestAppPostgresNodeOutboxAfterRestart(t *testing.T) {
 	}
 	other, otherID, otherToken := extensionNode(t, owner)
 	other.request("POST", "/api/v1/machines/"+otherID+"/heartbeat", report, otherToken, "", 200)
+	node.request("POST", base+"/script-runs/missing/events", event, token, "", 200)
+	for _, tc := range []struct {
+		id, token string
+		status    int
+	}{{machine, token, 200}, {otherID, otherToken, 403}, {machine, otherToken, 401}} {
+		req, err := http.NewRequestWithContext(t.Context(), "POST", owner.url+"/api/v1/machines/"+tc.id+events, strings.NewReader(event))
+		require(t, err)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-AIBuilder-Node-Instance", "test-instance")
+		got := <-receiveJSON(req)
+		require(t, got.err)
+		if got.status != tc.status {
+			t.Fatalf("stale instance receipt = %d, want %d", got.status, tc.status)
+		}
+	}
 	for _, path := range []string{sessionEvents, "/sessions/session_deleted/events"} {
 		_, receipt := node.request("POST", base+path, closed, token, "", 200)
 		if receipt["ok"] != true || receipt["lastSequence"] != float64(0) {
@@ -936,6 +952,45 @@ func receiveJSON(req *http.Request) <-chan jsonResponse {
 		result <- jsonResponse{status: res.StatusCode, body: body, err: err}
 	}()
 	return result
+}
+
+func TestAppPostgresBoundWorkspacePayloads(t *testing.T) {
+	_, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	owner.signIn("bootstrap", "bound@example.test", "")
+	node, machine, token := extensionNode(t, owner)
+	base := "/api/v1/machines/" + machine
+	project := owner.account("/api/v1/projects", `{"name":"Probe"}`, 201)["id"].(string)
+	w := owner.account("/api/v1/workspaces", fmt.Sprintf(`{"name":"Probe","projectId":%q,"machineId":%q,"kind":"main","path":"/workspace"}`, project, machine), 201)
+	id := w["workspace"].(map[string]any)["id"].(string)
+	node.request("POST", base+"/commands/"+w["commandId"].(string)+"/result",
+		fmt.Sprintf(`{"ok":true,"workspaceResult":{"id":%q,"kind":"main","path":"/workspace","repos":[]}}`, id), token, "", 200)
+	for _, tc := range []struct{ kind, ack string }{
+		{"workspace_probe", `{"ok":true,"workspaceProbe":{"roots":["/workspace"],"entries":[]}}`},
+		{"workspace_files", `{"ok":true,"workspaceFiles":{"cwd":"/workspace","files":[],"truncated":false}}`},
+	} {
+		body := fmt.Sprintf(`{"workspaceId":%q,"cwd":"/workspace","query":"file","limit":42}`, id)
+		req, err := http.NewRequestWithContext(t.Context(), "POST", owner.url+base+"/"+strings.ReplaceAll(tc.kind, "_", "-"), strings.NewReader(body))
+		require(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", owner.url)
+		req.Header.Set("X-CSRF-Token", owner.csrf)
+		req.AddCookie(owner.cookie)
+		response := receiveJSON(req)
+		cmd := waitNodeCommand(t, node, base, token, tc.kind)
+		payload := cmd["payload"].(map[string]any)
+		_, query := payload["query"]
+		_, limit := payload["limit"]
+		if payload["cwd"] != "/workspace" || tc.kind == "workspace_probe" && (query || limit) ||
+			tc.kind == "workspace_files" && (payload["query"] != "file" || payload["limit"] != float64(42)) {
+			t.Error(tc.kind, payload)
+		}
+		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", tc.ack, token, "", 200)
+		got := <-response
+		require(t, got.err)
+		if got.status != 200 {
+			t.Fatal(got.status, got.body)
+		}
+	}
 }
 
 func TestAppPostgresWorkspaceProbeBeforeBinding(t *testing.T) {

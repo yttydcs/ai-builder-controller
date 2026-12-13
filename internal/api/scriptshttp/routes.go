@@ -1,6 +1,7 @@
 package scriptshttp
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/ai-builder/controller/internal/api"
@@ -48,7 +49,12 @@ func Register(r api.Registrar, c Control) {
 			api.WriteError(w, contract.NewProblem(400, "INVALID_ARGUMENT", "Invalid JSON body: "+err.Error()))
 			return
 		}
-		respond(w, 200, map[string]bool{"ok": true}, c.Events(req, event))
+		err := c.Events(req, event)
+		var p *contract.Problem
+		if errors.As(err, &p) && (p.Code == "CASE_LEASE_STALE" || p.Code == "INSTANCE_CHANGED" || p.Code == "NOT_FOUND") {
+			err = nil
+		}
+		respond(w, 200, map[string]bool{"ok": true}, err)
 	})
 }
 

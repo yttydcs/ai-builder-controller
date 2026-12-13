@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -88,19 +89,20 @@ func (a *App) automation(ctx, workers context.Context, c Config, keyring *crypto
 			return sc.ScriptPayload(req.Context(), runtime, node.MachineID, node.InstanceID, req.PathValue("runId"))
 		},
 		Events: func(req *http.Request, event scripts.NodeEvent) error {
-			node, err := h.Node(req)
-			if err != nil {
-				return err
+			node, nodeErr := h.Node(req)
+			var p *contract.Problem
+			if nodeErr != nil && (!errors.As(nodeErr, &p) || p.Code != "INSTANCE_CHANGED") {
+				return nodeErr
 			}
-			if event.InstanceID != node.InstanceID {
+			if nodeErr != nil || event.InstanceID != node.InstanceID {
 				run, err := scripts.LoadRun(req.Context(), a.data, req.PathValue("runId"), false)
 				if err != nil {
 					return err
 				}
-				if run.WorkerMachineID != node.MachineID {
+				if run.WorkerMachineID != req.PathValue("id") {
 					return messagingDenied()
 				}
-				return nil
+				return nodeErr
 			}
 			return sc.ApplyScriptEvent(req.Context(), runtime, node.MachineID, req.PathValue("runId"), event)
 		},

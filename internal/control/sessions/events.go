@@ -37,12 +37,12 @@ func prepareEvents(in Ingest) ([]proposedEvent, error) {
 	size := 0
 	for _, e := range in.Events {
 		e.Text = strings.Map(func(r rune) rune {
-			if r != 0 && unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
 				return -1
 			}
 			return r
 		}, e.Text)
-		if !contract.EntityID(e.EventID).Valid() || !utf8.ValidString(e.Text) || strings.ContainsRune(e.Text, 0) || utf8.RuneCountInString(e.Text) > 100000 {
+		if !contract.EntityID(e.EventID).Valid() || !utf8.ValidString(e.Text) || utf8.RuneCountInString(e.Text) > 100000 {
 			return nil, invalid("Each event needs a valid eventId and bounded text.")
 		}
 		if e.CreatedAt != "" {

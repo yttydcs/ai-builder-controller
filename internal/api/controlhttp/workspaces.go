@@ -297,7 +297,10 @@ func (h *Handler) workspaceTicket(kind workspaces.Kind) func(http.ResponseWriter
 				if err == nil && item.ID == "" {
 					err = missing()
 				}
-				extra["cwd"], extra["query"], extra["limit"] = in.Cwd, in.Query, in.Limit
+				extra["cwd"] = in.Cwd
+				if kind == workspaces.Files {
+					extra["query"], extra["limit"] = in.Query, in.Limit
+				}
 			}
 		}
 		if err != nil {

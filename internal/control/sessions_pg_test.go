@@ -50,6 +50,21 @@ func appendText(ctx context.Context, r *sessions.Repository, n sessions.Node, id
 	return r.Append(ctx, n, id, sessions.Ingest{ExpectedSequence: expected, Events: []contract.IncomingEvent{{EventID: event, Type: kind, Text: value}}}, now)
 }
 
+func TestSessionsPGWorktreeCleanupTarget(t *testing.T) {
+	pool := fresh(t)
+	r := sessionsFor(t, pool)
+	n := sessionNode(enroll(t, fleetFor(t, pool), "owner", "node", fleetReport("instance")))
+	s := startSession(t, pool, r, n, "cleanup", "owner", "")
+	_, err := pool.Exec(t.Context(), `UPDATE aib_cp_sessions SET status='closed',
+		meta=jsonb_set(meta,'{session}',meta->'session' || '{"worktree":true,"worktreeBranch":"aib/cleanup"}'::jsonb) WHERE id=$1`, s.ID)
+	must(t, err)
+	_, cmd, _, err := r.QueueWorktreeCleanup(t.Context(), "owner", s.ID, false, now)
+	must(t, err)
+	if cmd.SessionID != "" || cmd.Payload["targetSessionId"] != s.ID {
+		t.Fatal(cmd)
+	}
+}
+
 func TestSessionsPGCloseHibernated(t *testing.T) {
 	pool := fresh(t)
 	ctx := t.Context()

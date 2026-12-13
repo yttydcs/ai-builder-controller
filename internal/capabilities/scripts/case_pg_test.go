@@ -107,6 +107,12 @@ func TestCaseScriptPG(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT aib_cp_occupied('m')`).Scan(&used); err != nil || used != 1 {
 		t.Fatal(used, err)
 	}
+	if _, err = pool.Exec(ctx, `DELETE FROM aib_cp_case_placement WHERE reservation_id='p'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ApplyScriptEvent(ctx, rt, "m", b.RunID, NodeEvent{InstanceID: "i", Seq: 1, Type: "finished"}); err != nil {
+		t.Fatal(err)
+	}
 	b.Execution.LeaseEpoch++
 	if err = s.Cancel(ctx, b); err == nil {
 		t.Fatal("stale cancel")

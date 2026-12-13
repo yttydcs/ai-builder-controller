@@ -51,7 +51,9 @@ func (r *Repository) QueueWorktreeCleanup(ctx context.Context, owner, id string,
 			}
 		}
 		var changes contract.CommittedChanges
-		cmd, changes, err = r.QueueTx(ctx, tx, target, Command{Type: "worktree_cleanup", Payload: map[string]any{"cwd": s.Cwd, "branch": s.WorktreeBranch, "force": force}}, now)
+		cmd, changes, err = r.QueueTx(ctx, tx, target, Command{Type: "worktree_cleanup", Payload: map[string]any{
+			"targetSessionId": s.ID, "cwd": s.Cwd, "branch": s.WorktreeBranch, "force": force,
+		}}, now)
 		if err != nil {
 			return err
 		}
