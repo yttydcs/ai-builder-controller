@@ -10,6 +10,7 @@ import (
 	"github.com/ai-builder/controller/internal/capabilities/messaging"
 	"github.com/ai-builder/controller/internal/kernel"
 	"github.com/ai-builder/controller/internal/testkit"
+	"github.com/jackc/pgx/v5"
 )
 
 const reviewProtocol = `{"schemaVersion":1,"id":"review/v1","entry":"review","maxLoops":0,"wakeBudgetPerHour":1,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L0","nodes":{"review":{"kind":"gate","mode":"human","prompt":"Approve?","next":{"approve":"$succeeded","reject":"$failed"}}}}`
@@ -331,4 +332,50 @@ func TestAppPostgresCaseScriptVersion(t *testing.T) {
 	}
 	other, otherID, otherToken := extensionNode(t, c)
 	other.request("POST", "/api/v1/machines/"+otherID+runPath+"/events", event, otherToken, "", 403)
+}
+
+func TestAppPostgresCaseRetireCloseProof(t *testing.T) {
+	ctx := t.Context()
+	cfg := appTestConfig(t, testkit.Postgres(t))
+	cfg.Now = time.Now
+	a, _ := serveApp(t, cfg)
+	p := casePorts{app: a, cfg: cfg}
+	_, err := a.state.Exec(ctx, `insert into aib_cp_machines(id,instance_id,record) values('m','current','{"machine":{}}')`)
+	require(t, err)
+	for _, tc := range []struct {
+		id, status, instance string
+		sleeping             bool
+	}{
+		{"ended", "closed", "current", false},
+		{"sleeping", "idle", "current", true},
+		{"replaced", "running", "old", false},
+		{"live", "running", "current", false},
+	} {
+		r := kernel.ExecutionRef{CaseID: tc.id, NodeID: "work", MachineID: "m", InstanceID: tc.instance, ExternalID: "session_" + tc.id, Attempt: 1, LeaseEpoch: 1}
+		_, err = a.state.Exec(ctx, `insert into aib_cp_case_placement(reservation_id,machine_id,instance_id,case_id,attempt,node_id,lease_epoch,state,external_id,created_at)
+            values($1,'m',$2,$1,1,'work',1,'dispatched',$3,now())`, tc.id, tc.instance, r.ExternalID)
+		require(t, err)
+		_, err = a.state.Exec(ctx, `insert into aib_cp_sessions(id,owner_id,machine_id,instance_id,status,meta)
+            values($1,'owner','m',$2,$3,$4)`, r.ExternalID, tc.instance, tc.status, map[string]any{"hibernated": tc.sleeping, "session": map[string]any{"caseExecution": sessionRef(r)}})
+		require(t, err)
+		if tc.id == "live" {
+			for range 2 {
+				if err := p.Retire(ctx, r); err != kernel.ErrUnavailable {
+					t.Fatalf("pending close: %v", err)
+				}
+			}
+			_, err = a.state.Exec(ctx, `update aib_cp_commands set result='{"ok":true}' where session_id=$1 and kind='close'`, r.ExternalID)
+			require(t, err)
+		}
+		require(t, p.Retire(ctx, r))
+		require(t, p.Retire(ctx, r))
+		require(t, pgx.BeginFunc(ctx, a.state, func(tx pgx.Tx) error {
+			return p.ReleaseTx(ctx, tx, kernel.MachineReservation{ID: tc.id, MachineID: "m", InstanceID: tc.instance, Generation: 1})
+		}))
+	}
+	var count int
+	require(t, a.state.QueryRow(ctx, "select count(*) from aib_cp_commands where kind='close'").Scan(&count))
+	if count != 1 {
+		t.Fatal("unexpected close commands", count)
+	}
 }

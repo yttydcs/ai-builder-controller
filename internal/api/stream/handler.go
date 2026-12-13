@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/ai-builder/controller/internal/contract"
@@ -22,9 +24,10 @@ type Handler struct {
 }
 
 type inbound struct {
-	Type     string           `json:"type"`
-	Sessions map[string]int64 `json:"sessions,omitempty"`
-	Overview *bool            `json:"overview,omitempty"`
+	ShareViewTokens map[string]string `json:"shareViewTokens,omitempty"`
+	Type            string            `json:"type"`
+	Sessions        map[string]int64  `json:"sessions,omitempty"`
+	Overview        *bool             `json:"overview,omitempty"`
 }
 
 type outbound struct {
@@ -177,7 +180,10 @@ func (c *client) read() {
 			c.enqueue(outbound{body: map[string]string{"type": "pong"}})
 		case "subscribe":
 			if len(v.Sessions) > subscriptionLimit {
-				return
+				c.enqueue(outbound{body: sessionError{"session_error", "", 400, "SUBSCRIPTION_LIMIT", "Subscribe to at most 32 sessions."}})
+				for _, id := range slices.Sorted(maps.Keys(v.Sessions))[subscriptionLimit:] {
+					delete(v.Sessions, id)
+				}
 			}
 			for id, after := range v.Sessions {
 				if !contract.EntityID(id).Valid() || after < 0 {
@@ -185,7 +191,7 @@ func (c *client) read() {
 					delete(v.Sessions, id)
 				}
 			}
-			c.hub.replace(c, v.Sessions, v.Overview)
+			c.hub.replace(c, v.Sessions, v.ShareViewTokens, v.Overview)
 		default:
 			return
 		}

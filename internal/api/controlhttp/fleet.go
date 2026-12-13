@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -276,18 +277,16 @@ func (h *Handler) commands(r *http.Request, n fleet.Node, _ []byte) (int, any, e
 			}
 		}
 	}
-	out := make([]sessions.Command, 0, len(list))
 	if h.NodeExtensions != nil {
-		out, err = h.NodeExtensions.Commands(ctx, n)
+		extra, err := h.NodeExtensions.Commands(ctx, n)
 		if err != nil {
 			return 0, nil, err
 		}
+		list = append(extra, list...)
 	}
-	if out == nil {
-		out = []sessions.Command{}
-	}
+	out := newCommandBatch()
 	for _, c := range list {
-		if len(out) >= 256 {
+		if len(out.Commands) >= 256 {
 			break
 		}
 		if c.Type == "account_sync" || c.Type == "harness_sync" {
@@ -319,9 +318,46 @@ func (h *Handler) commands(r *http.Request, n fleet.Node, _ []byte) (int, any, e
 				return 0, nil, err
 			}
 		}
-		out = append(out, c)
+		full, err := out.add(c)
+		if err != nil {
+			return 0, nil, err
+		}
+		if full {
+			break
+		}
 	}
-	return 200, map[string]any{"commands": out}, nil
+	return 200, out, nil
+}
+
+type commandBatch struct {
+	Commands []json.RawMessage `json:"commands"`
+	size     int
+}
+
+func newCommandBatch() commandBatch {
+	return commandBatch{Commands: []json.RawMessage{}, size: len(`{"commands":[]}`)}
+}
+
+func (b *commandBatch) add(c sessions.Command) (bool, error) {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return false, err
+	}
+	if len(data) > 960<<10 {
+		slog.Error("Skipping oversized Node command", "commandId", c.ID, "bytes", len(data))
+		return false, nil
+	}
+	size := b.size + len(data)
+	// A single command may use the remaining headroom below the Node limit.
+	if len(b.Commands) > 0 {
+		size++ // separating comma
+		if size > 900<<10 {
+			return true, nil
+		}
+	}
+	b.Commands = append(b.Commands, data)
+	b.size = size
+	return size >= 900<<10, nil
 }
 
 func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int, any, error) {

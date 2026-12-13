@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/ai-builder/controller/internal/api/stream"
@@ -167,8 +168,10 @@ func authorizeSessionTarget(ctx context.Context, tx pgx.Tx, in sessions.Start) e
 	if err != nil {
 		return err
 	}
-	if in.ProjectID != "" {
-		// Project execution is bound to an explicit workspace on this machine.
+	// Workspace-less configuration runs under the owner's Node roots.
+	configDirectory := in.WorkspaceID == "" && in.Details.AutomationTargetScope == "project" &&
+		in.Details.AutomationScopes != nil && slices.Contains(*in.Details.AutomationScopes, "automation_config")
+	if in.ProjectID != "" && !configDirectory {
 		var cwd string
 		err = tx.QueryRow(ctx, `SELECT path FROM aib_cp_workspaces WHERE id=$1 AND project_id=$2 AND machine_id=$3
             AND status='ready' AND NOT deleted FOR SHARE`, in.WorkspaceID, in.ProjectID, in.MachineID).Scan(&cwd)

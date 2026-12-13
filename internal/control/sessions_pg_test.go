@@ -363,3 +363,64 @@ func TestSessionsPGResidentRolloverAndOutbox(t *testing.T) {
 		t.Fatal("outbox confirmation was not idempotent")
 	}
 }
+
+func TestSessionsPGFailedCloseCanRetry(t *testing.T) {
+	pool := fresh(t)
+	ctx := t.Context()
+	r := sessionsFor(t, pool)
+	n := sessionNode(enroll(t, fleetFor(t, pool), "owner", "node", fleetReport("instance")))
+	s := startSession(t, pool, r, n, "retry", "owner", "")
+	for _, ok := range []bool{false, true} {
+		_, cmd, _, err := r.RequestCommand(ctx, "owner", s.ID, "close", nil, now)
+		must(t, err)
+		result := sessions.CommandResult{OK: ok}
+		if !ok {
+			result.Error = "still alive"
+		}
+		_, err = r.Acknowledge(ctx, n, sessions.ACK{CommandID: cmd.ID, CommandResult: result}, noACK, now)
+		must(t, err)
+		got, err := r.View(ctx, verifyAs("owner"), s.ID, now)
+		must(t, err)
+		if ok && got.Status != "closed" || !ok && got.Status != "error" || got.Error != result.Error {
+			t.Fatal(got.Status, got.Error)
+		}
+	}
+}
+
+func TestSessionsPGFailedInboxTurnIsConsumed(t *testing.T) {
+	pool := fresh(t)
+	ctx := t.Context()
+	r := sessionsFor(t, pool)
+	n := sessionNode(enroll(t, fleetFor(t, pool), "owner", "node", fleetReport("instance")))
+	s := startSession(t, pool, r, n, "inbox", "owner", "")
+	var entry sessions.InboxEntry
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "update aib_cp_sessions set status='idle' where id=$1", s.ID); err != nil {
+			return err
+		}
+		var err error
+		entry, _, err = r.EnqueueInboxTx(ctx, tx, s.ID, "receipt", sessions.InboxEntry{Kind: "message", Text: "do work"}, now)
+		return err
+	}))
+	_, err := r.DeliverInbox(ctx, s.ID, []string{entry.ID}, now, nil, nil)
+	must(t, err)
+	cmds, err := r.Pending(ctx, n, 10, now)
+	must(t, err)
+	if len(cmds) != 1 || cmds[0].Type != "message" {
+		t.Fatal(cmds)
+	}
+	_, err = r.Append(ctx, n, s.ID, sessions.Ingest{Events: []contract.IncomingEvent{
+		{EventID: "progress", Type: "assistant_delta", Text: "working"},
+		{EventID: "idle", Type: "status", Data: map[string]any{"status": "idle"}},
+	}}, now)
+	must(t, err)
+	_, err = r.Acknowledge(ctx, n, sessions.ACK{CommandID: cmds[0].ID, CommandResult: sessions.CommandResult{Error: "turn failed"}}, noACK, now)
+	must(t, err)
+	ready, err := r.ReadyInboxSessions(ctx, 10)
+	must(t, err)
+	var failure string
+	must(t, pool.QueryRow(ctx, "select result->>'error' from aib_cp_commands where id=$1", cmds[0].ID).Scan(&failure))
+	if len(ready) != 0 || failure != "turn failed" {
+		t.Fatal(ready, failure)
+	}
+}

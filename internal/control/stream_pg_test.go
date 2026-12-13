@@ -27,8 +27,8 @@ type snapshotBarrier struct {
 	once    atomic.Bool
 }
 
-func (b *snapshotBarrier) ReadEvents(ctx context.Context, actor stream.Actor, id string, after int64, limit int) (contract.EventPage, error) {
-	out, err := b.Reader.ReadEvents(ctx, actor, id, after, limit)
+func (b *snapshotBarrier) ReadEvents(ctx context.Context, actor stream.Actor, id, viewToken string, after int64, limit int) (contract.EventPage, error) {
+	out, err := b.Reader.ReadEvents(ctx, actor, id, viewToken, after, limit)
 	if err == nil && id == "history" && !b.once.Swap(true) {
 		close(b.entered)
 		select {
@@ -71,6 +71,11 @@ func TestControlPGWebSocketCatchupOverviewAndRevocation(t *testing.T) {
 		_, _, err := svc.Sessions.CreateShare(ctx, owner.ID, id, sessions.Share{Scope: "project", Audience: "all", Permission: "read", ContentMode: "live"}, now)
 		must(t, err)
 	}
+	startSession(t, pool, svc.Sessions, sessionNode(node), "limited", owner.ID, project.ID)
+	_, _, err = svc.Sessions.CreateShare(ctx, owner.ID, "limited", sessions.Share{Scope: "project", Audience: "all", Permission: "read", ContentMode: "live", MaxViews: 1}, now)
+	must(t, err)
+	view, err := svc.Sessions.OpenProjectShare(ctx, sessions.Viewer{UserID: user.ID}, "limited", now)
+	must(t, err)
 	for batch := 0; batch < 2; batch++ {
 		events := make([]contract.IncomingEvent, 101)
 		for i := range events {
@@ -145,6 +150,14 @@ func TestControlPGWebSocketCatchupOverviewAndRevocation(t *testing.T) {
 	if f := read(); f.Type != "ready" {
 		t.Fatalf("first frame %#v", f)
 	}
+	must(t, socket.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","sessions":{"limited":0}}`)))
+	if f := read(); f.Type != "session_error" {
+		t.Fatal(f)
+	}
+	must(t, socket.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf(`{"type":"subscribe","sessions":{"limited":0},"shareViewTokens":{"limited":%q}}`, view))))
+	if f := read(); f.Type != "session_events" || f.SessionID != "limited" {
+		t.Fatal(f)
+	}
 	must(t, socket.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","sessions":{"history":0,"empty":0},"overview":true}`)))
 	select {
 	case <-b.entered:
@@ -215,6 +228,21 @@ wait:
 	must(t, socket.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)))
 	if f := read(); f.Type != "pong" {
 		t.Fatalf("ping frame %#v", f)
+	}
+	ids := map[string]int64{}
+	for i := range 33 {
+		ids[fmt.Sprintf("missing%d", i)] = 0
+	}
+	data, err := json.Marshal(map[string]any{"type": "subscribe", "sessions": ids})
+	must(t, err)
+	must(t, socket.Write(ctx, websocket.MessageText, data))
+	if f := read(); f.Code != "SUBSCRIPTION_LIMIT" {
+		t.Fatal(f)
+	}
+	for range 32 {
+		if f := read(); f.Type != "session_error" || f.SessionID == "" {
+			t.Fatal(f)
+		}
 	}
 	must(t, svc.RemoveMember(ctx, p, project.ID, user.ID, now))
 	select {

@@ -145,32 +145,32 @@ func (r *Repository) ValidateCaseTx(ctx context.Context, tx pgx.Tx, b ExecutionB
 	return s, checkCase(ctx, tx, s)
 }
 
-func (r *Repository) RetireTx(ctx context.Context, tx pgx.Tx, b ExecutionBinding, now time.Time) (contract.CommittedChanges, error) {
+func (r *Repository) RetireTx(ctx context.Context, tx pgx.Tx, b ExecutionBinding, now time.Time) (contract.CommittedChanges, bool, error) {
 	s, err := readSession(ctx, tx, b.SessionID, true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s.execution() != b.Instance || s.CaseExecution == nil || *s.CaseExecution != b.CaseExecution {
-		return nil, staleCase()
+		return nil, false, staleCase()
 	}
 	tag, err := tx.Exec(ctx, `UPDATE aib_cp_case_placement SET state='stopping' WHERE external_id=$1 AND case_id=$2 AND lease_epoch=$3 AND state='dispatched'`, s.ID, b.CaseID, b.LeaseEpoch)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if tag.RowsAffected() != 1 {
-		return nil, staleCase()
+		return nil, false, staleCase()
 	}
 	if _, err = tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,record=record-'runtimeCipher' WHERE session_id=$1 AND result IS NULL`, s.ID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	prior := s
 	s.Status = "interrupted"
 	s.ExecutionEpoch++
 	if err = saveSession(ctx, tx, s, now); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	added, err := queueCloseIfCurrent(ctx, tx, prior, s.ExecutionEpoch, now)
-	return append(sessionChanges(s), added...), err
+	added, queued, err := queueCloseIfCurrent(ctx, tx, prior, s.ExecutionEpoch, now)
+	return append(sessionChanges(s), added...), queued, err
 }
 
 func (r *Repository) RuntimeScopeTx(ctx context.Context, tx pgx.Tx, secret, scope string, write bool) (Session, error) {

@@ -9,13 +9,14 @@ import (
 )
 
 type subscription struct {
-	client *client
-	ctx    context.Context
-	cancel context.CancelFunc
-	id     string
-	after  int64
-	wake   chan struct{}
-	high   int64 // guarded by Hub.mu
+	client    *client
+	ctx       context.Context
+	cancel    context.CancelFunc
+	id        string
+	viewToken string
+	after     int64
+	wake      chan struct{}
+	high      int64 // guarded by Hub.mu
 }
 
 type sessionEvents struct {
@@ -45,7 +46,7 @@ func (s *subscription) run() {
 	initial := true
 	var expires *time.Time
 	for {
-		page, err := s.client.hub.reader.ReadEvents(s.ctx, s.client.actor, s.id, s.after, pageSize)
+		page, err := s.client.hub.reader.ReadEvents(s.ctx, s.client.actor, s.id, s.viewToken, s.after, pageSize)
 		if err != nil {
 			if s.ctx.Err() != nil {
 				return

@@ -94,7 +94,10 @@ func TestCaseAccountOpenPG(t *testing.T) {
 		if s.CaseBaseCommit == "" {
 			t.Fatal("unbound baseline")
 		}
-		_, err = r.RetireTx(ctx, tx, binding, now)
+		_, queued, err := r.RetireTx(ctx, tx, binding, now)
+		if err == nil && !queued {
+			t.Fatal("live session requires close")
+		}
 		return err
 	})
 	if err != nil {

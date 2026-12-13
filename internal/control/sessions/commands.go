@@ -271,6 +271,9 @@ func applyCommandOutcome(ctx context.Context, tx pgx.Tx, s *Session, c Command, 
 		case "close":
 			if ack.OK {
 				s.Status = "closed"
+			} else if s.Status == "closing" {
+				s.closeFailed = true
+				s.Status, s.Error = "error", ack.Error
 			}
 		case "reclaim":
 			if ack.OK && s.Status == "idle" {
@@ -278,15 +281,11 @@ func applyCommandOutcome(ctx context.Context, tx pgx.Tx, s *Session, c Command, 
 			}
 		}
 	}
+	// A failed turn can already have executed tools. Its result records the
+	// failure, so consume the bound envelopes on either outcome.
 	if c.Type == "message" {
-		if ack.OK || ack.AccountFailure != nil {
-			if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id=$2`, s.ID, c.ID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.Exec(ctx, `UPDATE aib_cp_session_inbox SET command_id=NULL WHERE session_id=$1 AND command_id=$2`, s.ID, c.ID); err != nil {
-				return err
-			}
+		if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id=$2`, s.ID, c.ID); err != nil {
+			return err
 		}
 	}
 	if terminal(s.Status) {

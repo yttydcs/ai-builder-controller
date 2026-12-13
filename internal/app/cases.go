@@ -102,6 +102,14 @@ func (p *casePorts) actor(r *http.Request, h *controlhttp.Handler) (kernel.Actor
 		} else if s.ResidentScope == "system" {
 			a.Scope = kernel.ScopeRef{Scope: "system"}
 		}
+		if a.AutomationConfig {
+			switch s.AutomationTargetScope {
+			case "global":
+				a.Scope = kernel.ScopeRef{Scope: "system"}
+			case "personal":
+				a.Scope = kernel.ScopeRef{Scope: "personal", ID: s.OwnerID}
+			}
+		}
 		if x := s.CaseExecution; x != nil {
 			c, e := kernel.Load(ctx, tx, x.CaseID, false)
 			if e != nil {

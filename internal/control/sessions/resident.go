@@ -215,7 +215,7 @@ func (r *Repository) RolloverTx(ctx context.Context, tx pgx.Tx, in Rollover, now
 		if err := moveInbox(ctx, tx, before, s.ID); err != nil {
 			return Rolled{}, err
 		}
-		closeChanges, err := queueCloseIfCurrent(ctx, tx, prior, old.ExecutionEpoch, now)
+		closeChanges, _, err := queueCloseIfCurrent(ctx, tx, prior, old.ExecutionEpoch, now)
 		if err != nil {
 			return Rolled{}, err
 		}

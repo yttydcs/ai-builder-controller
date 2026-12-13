@@ -21,9 +21,11 @@ func (s *Service) viewer(ctx context.Context, tx pgx.Tx, actor stream.Actor) (se
 	return sessions.Viewer{UserID: c.UserID, SiteAdmin: c.SiteAdmin}, nil
 }
 
-func (s *Service) ReadEvents(ctx context.Context, actor stream.Actor, id string, after int64, limit int) (contract.EventPage, error) {
+func (s *Service) ReadEvents(ctx context.Context, actor stream.Actor, id, viewToken string, after int64, limit int) (contract.EventPage, error) {
 	return s.Sessions.Events(ctx, func(ctx context.Context, tx pgx.Tx) (sessions.Viewer, error) {
-		return s.viewer(ctx, tx, actor)
+		v, err := s.viewer(ctx, tx, actor)
+		v.ViewToken = viewToken
+		return v, err
 	}, id, after, limit, s.now())
 }
 

@@ -145,3 +145,49 @@ func TestAppPostgresCodeHandoff(t *testing.T) {
 	require(t, err)
 	c.account("/api/v1/sessions", start[:len(start)-1]+`,"automationScopes":["automation_config"]}`, 403)
 }
+
+func TestAppPostgresAutomationTargetScope(t *testing.T) {
+	a, c := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	c.signIn("bootstrap", "target@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	project := c.account("/api/v1/projects", `{"name":"Config"}`, 201)["id"].(string)
+	base := "/api/v1/machines/" + machine
+	const path = "/api/v1/sessions"
+	start := fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace"`, machine)
+	config := start + `,"automationScopes":["automation_config"]`
+	global := config + `,"automationTargetScope":"global"}`
+	target := fmt.Sprintf(`,"automationTargetScope":"project","projectId":%q}`, project)
+	c.account(path, config+`,"automationTargetScope":"project"}`, 400)
+	c.account(path, config+`,"automationTargetScope":"other"}`, 400)
+	c.account(path, start+target, 403)
+	c.account(path, strings.Replace(config+target, "/workspace", "/outside", 1), 403)
+	open := func(body string) string {
+		t.Helper()
+		session := c.account(path, body, 201)
+		cmd := waitNodeCommand(t, node, base, token, "open")
+		if cmd["sessionId"] != session["id"] {
+			t.Fatal("unexpected session")
+		}
+		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+		return cmd["payload"].(map[string]any)["sessionToken"].(string)
+	}
+	const discover = "/api/v1/runtime/automation/discover?kind=protocols"
+	secret := open(config + target)
+	_, v := node.request("GET", discover, "", secret, "", 200)
+	scope := v["scope"].(map[string]any)
+	if scope["scope"] != "project" || scope["id"] != project {
+		t.Fatal(scope)
+	}
+	secret = open(global)
+	_, v = node.request("GET", discover, "", secret, "", 200)
+	if v["scope"].(map[string]any)["scope"] != "system" {
+		t.Fatal(v)
+	}
+	plain := open(start + `,"automationTargetScope":"global"}`)
+	node.request("GET", discover, "", plain, "", 403)
+	_, err := a.state.Exec(t.Context(), `update aib_cp_project_members set role='viewer'; update aib_cp_users set is_site_admin=false`)
+	require(t, err)
+	c.account(path, config+target, 403)
+	c.account(path, global, 403)
+	node.request("GET", discover, "", secret, "", 403)
+}

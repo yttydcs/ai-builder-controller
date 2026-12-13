@@ -146,7 +146,7 @@ func (r *Repository) StopRevokedMemberTx(ctx context.Context, tx pgx.Tx, project
 		if _, err := tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,updated_at=$2 WHERE session_id=$1 AND result IS NULL AND NOT retired`, id, now); err != nil {
 			return nil, err
 		}
-		closeChanges, err := queueCloseIfCurrent(ctx, tx, prior, s.ExecutionEpoch, now)
+		closeChanges, _, err := queueCloseIfCurrent(ctx, tx, prior, s.ExecutionEpoch, now)
 		if err != nil {
 			return nil, err
 		}

@@ -36,7 +36,7 @@ type Overview struct {
 }
 
 type Reader interface {
-	ReadEvents(context.Context, Actor, string, int64, int) (contract.EventPage, error)
+	ReadEvents(context.Context, Actor, string, string, int64, int) (contract.EventPage, error)
 	ReadOverview(context.Context, Actor, contract.CommittedChanges) (Overview, error)
 }
 
@@ -111,7 +111,7 @@ func (h *Hub) removeSubscriptionLocked(sub *subscription) {
 	sub.cancel()
 }
 
-func (h *Hub) replace(c *client, cursors map[string]int64, overview *bool) {
+func (h *Hub) replace(c *client, cursors map[string]int64, tokens map[string]string, overview *bool) {
 	created := make([]*subscription, 0, len(cursors))
 	h.mu.Lock()
 	if h.closed || c.ctx.Err() != nil {
@@ -130,7 +130,7 @@ func (h *Hub) replace(c *client, cursors map[string]int64, overview *bool) {
 	}
 	for id, after := range cursors {
 		ctx, cancel := context.WithCancel(c.ctx)
-		s := &subscription{client: c, ctx: ctx, cancel: cancel, id: id, after: after, wake: make(chan struct{}, 1)}
+		s := &subscription{client: c, ctx: ctx, cancel: cancel, id: id, viewToken: tokens[id], after: after, wake: make(chan struct{}, 1)}
 		c.sessions[id] = s
 		if h.bySession[id] == nil {
 			h.bySession[id] = map[*subscription]struct{}{}

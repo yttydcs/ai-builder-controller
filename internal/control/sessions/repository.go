@@ -55,6 +55,8 @@ type ContextUsage struct {
 }
 
 type Details struct {
+	AutomationTargetScope string `json:"automationTargetScope,omitempty"`
+
 	CaseExecution        *CaseExecution    `json:"caseExecution,omitempty"`
 	AutomationScopes     *[]string         `json:"-"`
 	WorktreeCleaned      bool              `json:"worktreeCleaned,omitempty"`
@@ -117,6 +119,7 @@ type Session struct {
 	LastSeq              int64  `json:"-"`
 	LastResultSeq        int64  `json:"-"`
 	Hibernated           bool   `json:"-"`
+	closeFailed          bool
 	turnStarted          bool
 	AllowNativeIDReset   bool   `json:"-"`
 	ExpectedWorktreePath string `json:"-"`
@@ -133,6 +136,7 @@ func (s Session) execution() Instance {
 }
 
 type sessionMeta struct {
+	CloseFailed          bool      `json:"closeFailed,omitempty"`
 	AutomationScopes     *[]string `json:"automationScopes,omitempty"`
 	Session              Details   `json:"session"`
 	Hibernated           bool      `json:"hibernated"`
@@ -154,6 +158,7 @@ func scanSession(row pgx.Row) (Session, error) {
 		&s.ResidentEpoch, &s.Status, &s.ArchiveUpdatedAt, &s.ArchivedAt, &s.UpdatedAt, &s.InstanceID, &s.WorkerMachineID, &s.Version,
 		&s.ExecutionEpoch, &s.LastSeq, &s.LastResultSeq, &meta)
 	s.Details, s.Hibernated, s.AllowNativeIDReset, s.NeedsArchiveRestore = meta.Session, meta.Hibernated, meta.AllowNativeIDReset, meta.NeedsArchiveRestore
+	s.closeFailed = meta.CloseFailed
 	s.turnStarted = meta.TurnStarted
 	s.PlatformArchived = s.ArchiveUpdatedAt != nil
 	s.ExpectedWorktreePath, s.PortableThrough = meta.ExpectedWorktreePath, meta.PortableThrough
@@ -172,6 +177,7 @@ func readSession(ctx context.Context, db pgutil.DB, id string, lock bool) (Sessi
 
 func saveSession(ctx context.Context, tx pgx.Tx, s Session, now time.Time) error {
 	meta := sessionMeta{AutomationScopes: s.Details.AutomationScopes, Session: s.Details, Hibernated: s.Hibernated, AllowNativeIDReset: s.AllowNativeIDReset, NeedsArchiveRestore: s.NeedsArchiveRestore, PortableThrough: s.PortableThrough, ExpectedWorktreePath: s.ExpectedWorktreePath}
+	meta.CloseFailed = s.closeFailed
 	meta.TurnStarted = s.turnStarted && (s.Status == "running" || s.Status == "waiting_permission")
 	if s.ArchivedAt != nil || terminal(s.Status) || s.Hibernated {
 		if err := clearDeviceGrants(ctx, tx, s.ID); err != nil {
@@ -285,22 +291,22 @@ func lockMachines(ctx context.Context, tx pgx.Tx, machines []string) error {
 	return err
 }
 
-func queueCloseIfCurrent(ctx context.Context, tx pgx.Tx, previous Session, epoch int64, now time.Time) (contract.CommittedChanges, error) {
+func queueCloseIfCurrent(ctx context.Context, tx pgx.Tx, previous Session, epoch int64, now time.Time) (contract.CommittedChanges, bool, error) {
 	if previous.Hibernated || terminal(previous.Status) || previous.InstanceID == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	target := previous.execution()
 	var online bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_machines WHERE id=$1 AND instance_id=$2 AND NOT revoked)`,
 		target.MachineID, target.InstanceID).Scan(&online)
 	if err != nil || !online {
-		return nil, err
+		return nil, false, err
 	}
 	cmd := Command{ID: newID("command_"), MachineID: target.MachineID, SessionID: previous.ID, Type: "close", Payload: map[string]any{}, CreatedAt: now}
 	if err := insertCommand(ctx, tx, target, cmd, epoch, now); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return commandChange(cmd), nil
+	return commandChange(cmd), true, nil
 }
 
 func lockTarget(ctx context.Context, tx pgx.Tx, logical string, i Instance) error {

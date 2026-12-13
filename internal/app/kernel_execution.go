@@ -278,10 +278,14 @@ func (p *casePorts) Retire(ctx context.Context, r kernel.ExecutionRef) error {
 			return nil
 		}
 		if state == "stopping" {
-			return tx.QueryRow(ctx, `select exists(select 1 from aib_cp_commands where session_id=$1 and instance_id=$2 and kind='close' and result->>'ok'='true' and not retired)`, r.ExternalID, r.InstanceID).Scan(&stopped)
+			return tx.QueryRow(ctx, `select not exists(
+                select 1 from aib_cp_commands c join aib_cp_sessions s on s.id=c.session_id and s.execution_epoch=c.session_epoch
+                join aib_cp_machines m on m.id=c.machine_id and m.instance_id=c.instance_id and not m.revoked
+                where c.session_id=$1 and c.instance_id=$2 and c.kind='close' and not c.retired and c.result->>'ok' is distinct from 'true')`, r.ExternalID, r.InstanceID).Scan(&stopped)
 		}
-		changes, e := p.app.control.Sessions.RetireTx(ctx, tx, sessions.ExecutionBinding{SessionID: r.ExternalID, Instance: sessions.Instance{MachineID: r.MachineID, InstanceID: r.InstanceID}, CaseExecution: sessionRef(r)}, p.cfg.Now())
+		changes, queued, e := p.app.control.Sessions.RetireTx(ctx, tx, sessions.ExecutionBinding{SessionID: r.ExternalID, Instance: sessions.Instance{MachineID: r.MachineID, InstanceID: r.InstanceID}, CaseExecution: sessionRef(r)}, p.cfg.Now())
 		if e == nil {
+			stopped = !queued
 			p.publish(ctx, changes)
 		}
 		return e

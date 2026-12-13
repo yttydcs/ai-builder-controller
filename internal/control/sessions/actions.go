@@ -53,8 +53,12 @@ func (r *Repository) requestCommand(ctx context.Context, owner, id, kind string,
 			return err
 		}
 		localClose := kind == "close" && (instanceErr != nil || s.Hibernated)
-		if s.ArchivedAt != nil || terminal(s.Status) || s.Status == "closing" && !localClose {
+		retryClose := kind == "close" && s.Status == "error" && s.closeFailed
+		if s.ArchivedAt != nil || terminal(s.Status) && !retryClose || s.Status == "closing" && !localClose {
 			return conflict("SESSION_CLOSED", "This session is closed or archived.")
+		}
+		if retryClose {
+			s.closeFailed, s.Error = false, ""
 		}
 		if localClose {
 			if _, err := tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,updated_at=$2
