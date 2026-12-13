@@ -56,9 +56,7 @@ func TestCaseScriptPG(t *testing.T) {
 	if err = pgx.BeginFunc(ctx, pool, enqueue); err == nil {
 		t.Fatal("unapproved script")
 	}
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		return s.ApproveCaseScriptTx(ctx, tx, "u", d.ScriptID, 1, "read_only", []string{"healthy"})
-	})
+	_, err = pool.Exec(ctx, `UPDATE aib_scripts SET case_purpose='read_only',case_metrics='{healthy}';`+versionsDDL+`UPDATE aib_scripts SET version=3,code='changed';`)
 	if err != nil {
 		t.Fatal(err)
 	}

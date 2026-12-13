@@ -89,7 +89,7 @@ func TestCaseAccountPlacementPG(t *testing.T) {
 	if _, err = r.Heartbeat(ctx, n.MachineID, n.Token, rows[0].NodeReport, now); err != nil {
 		t.Fatal(err)
 	}
-	q.Labels = []string{"gpu"}
+	q.Labels = []string{"gpu", "os:linux"}
 	rows, err = r.Candidates(ctx, q, now)
 	if err != nil || len(rows) != 1 || rows[0].ID != n.MachineID {
 		t.Fatal(rows, err)
@@ -122,9 +122,10 @@ func TestCaseAccountPlacementPG(t *testing.T) {
 		t.Fatal(count)
 	}
 	var id string
+	request := AccountRequest{HarnessID: "codex", Purpose: "default", PoolID: "pool", ExpiresAt: now.Add(time.Minute), Selection: AccountSelection{AccountID: "acct", AccountVersion: 1, Vendor: "codex", PayloadHash: strings.Repeat("a", 64), Secret: []byte("fixture")}}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		var err error
-		id, _, err = r.BindTx(ctx, tx, p, AccountRequest{HarnessID: "codex", Purpose: "default", PoolID: "pool", ExpiresAt: now.Add(time.Minute), Selection: AccountSelection{AccountID: "acct", AccountVersion: 1, Vendor: "codex", PayloadHash: strings.Repeat("a", 64), Secret: []byte("fixture")}}, now)
+		id, _, err = r.BindTx(ctx, tx, p, request, now)
 		return err
 	})
 	if err != nil {
@@ -176,7 +177,26 @@ func TestCaseAccountPlacementPG(t *testing.T) {
 		if r.ReleaseTx(ctx, tx, bad) == nil {
 			t.Error("released wrong epoch")
 		}
-		return r.ReleaseTx(ctx, tx, p)
+		if err := r.ReleaseTx(ctx, tx, p); err != nil {
+			return err
+		}
+		again, err := r.ReserveTx(ctx, tx, q, n.Instance, ExecutionRef{"case_next", "work", 1, 1}, now)
+		if err != nil {
+			return err
+		}
+		for range 2 {
+			op, changes, err := r.BindTx(ctx, tx, again, request, now)
+			if err != nil {
+				return err
+			}
+			if op != id || len(changes) != 0 {
+				t.Error("unchanged binding pushed again")
+			}
+		}
+		if _, _, err = r.CaseChoicesTx(ctx, tx, n.Instance, "codex", "m", "unsupported"); err == nil {
+			t.Error("missing effort needs explicit error")
+		}
+		return r.ReleaseTx(ctx, tx, again)
 	})
 	if err != nil {
 		t.Fatal(err)

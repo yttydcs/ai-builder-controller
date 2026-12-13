@@ -15,9 +15,9 @@ func (r *Repository) BindTx(ctx context.Context, tx pgx.Tx, p MachineReservation
 	if !contract.EntityID(q.PoolID).Valid() || q.HarnessID == "" || q.Purpose == "" || q.Selection.AccountID == "" {
 		return "", nil, invalid("Missing Case account selection.")
 	}
-	var owner string
-	err := tx.QueryRow(ctx, `SELECT m.owner_id FROM aib_cp_machines m JOIN aib_cp_case_placement p ON p.machine_id=m.id AND p.instance_id=m.instance_id
- WHERE m.id=$1 AND m.instance_id=$2 AND NOT m.revoked AND p.reservation_id=$3 AND p.case_id=$4 AND p.lease_epoch=$5 AND p.attempt=$6 AND p.node_id=$7 AND p.state='preparing' AND p.account_command IS NULL FOR UPDATE OF m,p`, p.MachineID, p.InstanceID, p.ReservationID, p.CaseID, p.LeaseEpoch, p.Attempt, p.NodeID).Scan(&owner)
+	var owner, existing string
+	err := tx.QueryRow(ctx, `SELECT m.owner_id,coalesce(p.account_command,'') FROM aib_cp_machines m JOIN aib_cp_case_placement p ON p.machine_id=m.id AND p.instance_id=m.instance_id
+ WHERE m.id=$1 AND m.instance_id=$2 AND NOT m.revoked AND p.reservation_id=$3 AND p.case_id=$4 AND p.lease_epoch=$5 AND p.attempt=$6 AND p.node_id=$7 AND p.state='preparing' FOR UPDATE OF m,p`, p.MachineID, p.InstanceID, p.ReservationID, p.CaseID, p.LeaseEpoch, p.Attempt, p.NodeID).Scan(&owner, &existing)
 	if err != nil {
 		return "", nil, missingRow(err)
 	}
@@ -36,6 +36,13 @@ func (r *Repository) BindTx(ctx context.Context, tx pgx.Tx, p MachineReservation
 			return "", nil, err
 		}
 	}
+	same := b.PoolID == q.PoolID && b.AccountID == q.Selection.AccountID && b.AccountVersion == q.Selection.AccountVersion && b.PayloadHash == q.Selection.PayloadHash
+	if existing != "" {
+		if same && existing == meta.BindingGeneration {
+			return existing, nil, nil
+		}
+		return "", nil, conflict("ACCOUNT_BUSY", "Placement already has an account command.")
+	}
 	var busy, confirmed bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_fleet_sync_intents WHERE machine_id=$1 AND harness_id=$2 AND purpose=$3 AND domain='account' AND status='pending' AND expires_at>$4)
  OR EXISTS(SELECT 1 FROM aib_cp_case_placement WHERE machine_id=$1 AND harness_id=$2 AND purpose=$3 AND state='preparing'),
@@ -48,7 +55,7 @@ func (r *Repository) BindTx(ctx context.Context, tx pgx.Tx, p MachineReservation
 	}
 	id := meta.BindingGeneration
 	var changes contract.CommittedChanges
-	if !confirmed || b.PoolID != q.PoolID || b.AccountID != q.Selection.AccountID || b.AccountVersion != q.Selection.AccountVersion || b.PayloadHash != q.Selection.PayloadHash {
+	if !confirmed || !same {
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_sessions s JOIN aib_cp_machines m ON m.id=coalesce(s.worker_machine_id,s.machine_id)
  WHERE m.id=$1 AND s.harness_id=$2 AND (s.id=ANY(m.active_sessions) OR (s.archived_at IS NULL AND s.status IN ('opening','running','idle','waiting_permission'))))`, p.MachineID, q.HarnessID).Scan(&busy)
 		if err != nil {

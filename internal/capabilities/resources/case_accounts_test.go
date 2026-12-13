@@ -79,7 +79,7 @@ func TestCaseAccountPreferencePG(t *testing.T) {
 	}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		prefs := []Preference{{HarnessID: "missing", AccountPoolID: "pool"}, {HarnessID: "installed", ModelID: "model", AccountPoolID: "pool"}}
-		sel, err := s.SelectTx(ctx, tx, "u", prefs, func(_ context.Context, _ pgx.Tx, p Preference) (string, error) {
+		sel, err := s.SelectTx(ctx, tx, "u", "", "m", prefs, func(_ context.Context, _ pgx.Tx, p Preference) (string, error) {
 			if p.HarnessID == "installed" {
 				return "codex", nil
 			}
@@ -89,6 +89,23 @@ func TestCaseAccountPreferencePG(t *testing.T) {
 			t.Error("wrong account selection")
 		}
 		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = pool.Exec(ctx, `INSERT INTO aib_cp_projects(id,owner_id,created_at,record) VALUES('p','member',now(),'{"accountPoolIds":{"codex":"pool"}}');
+ DELETE FROM aib_res_account_health;
+ INSERT INTO aib_cp_account_bindings(id,machine_id,harness_id,account_id,pool_id,record) VALUES('b','m','installed','good','pool','{}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		sel, e := s.SelectTx(ctx, tx, "member", "p", "m", []Preference{{HarnessID: "installed", AccountPoolID: "pool"}}, func(context.Context, pgx.Tx, Preference) (string, error) { return "codex", nil }, time.Now())
+		if e == nil && sel.AccountID != "good" {
+			t.Error("replaced healthy local binding")
+		}
+		return e
 	})
 	if err != nil {
 		t.Fatal(err)

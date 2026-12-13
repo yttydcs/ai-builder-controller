@@ -144,7 +144,7 @@ func TestPGPublishLedger(t *testing.T) {
 	}
 	r := *running.Execution
 	r.LeaseEpoch--
-	cmd := system(c.ID, "execution_finished", "stale", Finished{r.NodeID, "ok", r.ExternalID})
+	cmd := system(c.ID, "execution_finished", "stale", Finished{NodeID: r.NodeID, Result: "ok", FinishedRef: r.ExternalID})
 	cmd.Execution = &r
 	_, e = add(ctx, s, cmd)
 	if code(e) != "CASE_LEASE_STALE" {
@@ -303,7 +303,7 @@ func testTreeDecisions(t *testing.T, budget int) {
 	}
 	finish := func(c Case) Case {
 		c = emit(c, "claim_recorded", Claim{Summary: "done"})
-		return emit(c, "execution_finished", Finished{c.NodeID, "reported", c.Execution.ExternalID})
+		return emit(c, "execution_finished", Finished{NodeID: c.NodeID, Result: "reported", FinishedRef: c.Execution.ExternalID})
 	}
 	parent = finish(load(parent.ID))
 	if parent.QueueReason != "children" {
@@ -552,5 +552,62 @@ func TestPGDelegation(t *testing.T) {
 	b := string(raw(value))
 	if !strings.Contains(b, `"readSeq":2`) || strings.Contains(b, "objective") {
 		t.Fatal(b)
+	}
+}
+
+func TestPGNonCodeCompletion(t *testing.T) {
+	s := pgStore(t)
+	ctx := t.Context()
+	profile := fixture(t).Profiles[1]
+	profile.Defaults.Preferences[0].AccountPoolID = ""
+	agent := Node{Kind: "agent", Profile: &Ref{profile.ID, 1}, TimeoutSeconds: 60, Next: map[string]string{"reported": "review", "error": "$failed"}}
+	human := Node{Kind: "gate", Mode: "human", Prompt: "Approve?", Next: map[string]string{"approve": "$succeeded", "reject": "$failed"}}
+	exec := Node{Kind: "exec", RunOn: "fleet", Script: &Ref{"load", 1}, TimeoutSeconds: 60, Next: map[string]string{"ok": "$succeeded", "error": "$failed"}}
+	review := Protocol{SchemaVersion: 1, ID: "review/v1", Entry: "agent", Autonomy: "L0", WakeBudgetPerHour: 2, JudgePaths: []string{}, Observe: Observe{OnRegression: "fail"}, Nodes: map[string]Node{"agent": agent, "review": human}}
+	write := review
+	write.ID, write.Entry, write.Autonomy = "write/v1", "review", "L1"
+	human.Next = map[string]string{"approve": "exec", "reject": "$failed"}
+	write.Nodes = map[string]Node{"review": human, "exec": exec}
+	changes := ChangeSet{Profiles: []AgentProfile{profile}, Protocols: []Protocol{review, write}}
+	validation, e := s.Validate(ctx, user, project, changes)
+	check(t, e)
+	if !validation.Valid {
+		t.Fatal(validation.Issues)
+	}
+	check(t, approve(ctx, s, draft(t, s, 0, changes)))
+	for _, p := range changes.Protocols {
+		c := createCase(t, s, p.ID)
+		load := func() Case { v, e := Load(ctx, s.Pool, c.ID, false); check(t, e); return v }
+		if p.Entry == "agent" {
+			check(t, s.Step(ctx, c.ID))
+			c = load()
+			for _, cmd := range []AppendEvent{
+				system(c.ID, "claim_recorded", "report", Claim{Summary: "ok"}),
+				system(c.ID, "execution_finished", "complete", Finished{NodeID: c.NodeID, Result: "reported", FinishedRef: c.Execution.ExternalID}),
+			} {
+				cmd.Execution = c.Execution
+				_, e := add(ctx, s, cmd)
+				check(t, e)
+			}
+			c = load()
+		}
+		if c.Packet == nil {
+			t.Fatal(c.State)
+		}
+		check(t, pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+			_, err := s.RecordDecisionTx(ctx, tx, user, c.ID, DecisionInput{c.Packet.ID, c.Packet.ExpectedSeq, "approve", ""}, c.Packet.ID)
+			return err
+		}))
+		if p.Entry == "review" {
+			check(t, s.Step(ctx, c.ID))
+			pending, e := s.Pending(ctx)
+			check(t, e)
+			for _, x := range pending {
+				check(t, s.ProcessEffect(ctx, x))
+			}
+		}
+		if v := load(); v.Status != "succeeded" {
+			t.Fatal(v.State)
+		}
 	}
 }

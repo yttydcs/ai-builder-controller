@@ -22,6 +22,7 @@ type AgentDispatch struct {
 	Start
 	Execution         CaseExecution
 	ReservationID     string
+	LocalAccount      bool
 	CatalogGeneration int64
 }
 
@@ -78,11 +79,11 @@ func (r *Repository) OpenTx(ctx context.Context, tx pgx.Tx, d AgentDispatch, now
 		d.ID = newID("session_")
 	}
 	tag, err := tx.Exec(ctx, `UPDATE aib_cp_case_placement p SET state='dispatched',external_id=$1
- FROM aib_cp_fleet_sync_intents i,aib_cp_account_bindings b
  WHERE p.reservation_id=$2 AND p.machine_id=$3 AND p.instance_id=$4 AND p.case_id=$5 AND p.attempt=$6 AND p.lease_epoch=$7 AND p.node_id=$8 AND p.state='preparing'
- AND p.harness_id=$9 AND i.id=p.account_command AND i.instance_id=p.instance_id AND i.status='succeeded'
- AND b.machine_id=p.machine_id AND b.harness_id=p.harness_id AND b.purpose=p.purpose AND b.record->>'bindingGeneration'=i.id`,
-		d.ID, d.ReservationID, d.Target.MachineID, d.Target.InstanceID, x.CaseID, x.Attempt, x.LeaseEpoch, x.NodeID, d.HarnessID)
+ AND p.harness_id=$9 AND (($10 AND p.account_command IS NULL) OR EXISTS (
+ SELECT FROM aib_cp_fleet_sync_intents i,aib_cp_account_bindings b WHERE i.id=p.account_command AND i.instance_id=p.instance_id AND i.status='succeeded'
+ AND b.machine_id=p.machine_id AND b.harness_id=p.harness_id AND b.purpose=p.purpose AND b.record->>'bindingGeneration'=i.id))`,
+		d.ID, d.ReservationID, d.Target.MachineID, d.Target.InstanceID, x.CaseID, x.Attempt, x.LeaseEpoch, x.NodeID, d.HarnessID, d.LocalAccount)
 	if err != nil {
 		return empty, nil, err
 	}

@@ -267,6 +267,33 @@ func (h *Handler) workspaceTicket(kind workspaces.Kind) func(http.ResponseWriter
 						break
 					}
 				}
+				if err == nil && item.ID == "" && kind == workspaces.Probe && in.WorkspaceID == "" && in.ProjectID != "" && in.Cwd != "" {
+					locations, e := h.Control.Identity.Locations(r.Context(), actor.Principal, in.ProjectID, h.now())
+					if e != nil {
+						api.WriteError(w, e)
+						return
+					}
+					machine := r.PathValue("id")
+					for _, l := range locations {
+						if l.MachineID == machine && l.Cwd == in.Cwd {
+							api.WriteJSON(w, 200, map[string]any{"workspace": nil})
+							return
+						}
+					}
+					m, e := h.Control.Fleet.Machine(r.Context(), actor.Principal.UserID, machine, h.now())
+					if e != nil {
+						api.WriteError(w, e)
+						return
+					}
+					if m.OwnerID == actor.Principal.UserID {
+						for _, root := range m.Roots {
+							if contract.MachinePathWithin(in.Cwd, root, m.OS == "windows") {
+								api.WriteJSON(w, 200, map[string]any{"workspace": nil})
+								return
+							}
+						}
+					}
+				}
 				if err == nil && item.ID == "" {
 					err = missing()
 				}

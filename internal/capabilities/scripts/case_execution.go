@@ -50,43 +50,26 @@ type ScriptObservation struct {
 	Metrics                         map[string]float64
 }
 
-// ApproveCaseScriptTx pins the owner's trusted output schema to one script version.
-func (s *Store) ApproveCaseScriptTx(ctx context.Context, tx pgx.Tx, owner, id string, version int64, purpose string, metrics []string) error {
-	if purpose != "read_only" && purpose != "isolated_write" && purpose != "scoped_write" || len(metrics) > 32 {
-		return invalid("Invalid Case script policy.")
-	}
-	for i, name := range metrics {
-		if !safeID(name) || slices.Contains(metrics[:i], name) {
-			return invalid("Invalid metric name.")
-		}
-	}
-	tag, err := tx.Exec(ctx, `INSERT INTO aib_script_case_approvals(script_id,version,purpose,metrics,approved_by)
- SELECT id,version,$4,coalesce($5::text[],'{}'),owner_id FROM aib_scripts WHERE id=$1 AND version=$2 AND owner_id=$3 FOR SHARE`, id, version, owner, purpose, metrics)
-	if err == nil && tag.RowsAffected() == 0 {
-		return missing()
-	}
-	return err
-}
-
 func (s *Store) EnqueueTx(ctx context.Context, tx pgx.Tx, d ExecDispatch) (ExecutionBinding, error) {
 	var empty ExecutionBinding
-	pinned := problem(422, "PINNED_ASSET_UNAVAILABLE", "The exact approved script version is required.")
-	def, err := Load(ctx, tx, d.ScriptID, true)
-	if err != nil {
-		return empty, err
-	}
-	if def.Version != d.ScriptVersion || def.Scope != d.Scope || def.ProjectID != d.ProjectID || def.Scope == "personal" && def.OwnerID != d.RunAs || def.MachineID != "" && def.MachineID != d.MachineID {
-		return empty, pinned
-	}
-	b := caseBinding{Execution: d.Execution, MachineID: d.MachineID, InstanceID: d.InstanceID, Candidate: d.CandidateCommit}
-	err = tx.QueryRow(ctx, `SELECT purpose,metrics FROM aib_script_case_approvals WHERE script_id=$1 AND version=$2 AND approved_by=$3 FOR SHARE`, def.ID, def.Version, def.OwnerID).Scan(&b.Purpose, &b.Metrics)
+	var def ScriptDetail
+	err := tx.QueryRow(ctx, `SELECT d.id,d.scope,d.project_id,d.owner_id,d.name,d.max_parallel,d.allowed_scopes,d.milestones,
+ v.version,v.runtime,v.exec_mode,v.code,v.repo_branch,v.machine_id,v.concurrency_policy,v.timeout_seconds,v.env_vars,v.case_purpose,v.case_metrics,v.authorized_by
+ FROM aib_scripts d JOIN aib_script_versions v ON v.script_id=d.id
+ WHERE d.id=$1 AND v.version=$2 AND d.scope=$3 AND d.project_id=$4 AND ($3<>'personal' OR d.owner_id=$5) AND v.case_purpose<>'' FOR UPDATE OF d`,
+		d.ScriptID, d.ScriptVersion, d.Scope, d.ProjectID, d.RunAs).Scan(&def.ID, &def.Scope, &def.ProjectID, &def.OwnerID, &def.Name, &def.MaxParallel, &def.allowedScopes, &def.Milestones,
+		&def.Version, &def.Runtime, &def.ExecMode, &def.Code, &def.RepoBranch, &def.MachineID, &def.ConcurrencyPolicy, &def.TimeoutSeconds, &def.EnvVars, &def.CasePurpose, &def.CaseMetrics, &def.AuthorizedBy)
 	if err == pgx.ErrNoRows {
-		return empty, pinned
+		return empty, problem(422, "PINNED_ASSET_UNAVAILABLE", "Script version missing or casePurpose is empty.")
 	}
 	if err != nil {
 		return empty, err
 	}
-	if d.TimeoutSeconds < 1 || d.TimeoutSeconds > 86400 || d.RunAs == "" || b.Purpose == "scoped_write" && (!d.ApprovedInput || def.ProjectID == "") || def.ConcurrencyPolicy == "cancel_previous" {
+	if def.MachineID != "" && def.MachineID != d.MachineID {
+		return empty, problem(409, "SCRIPT_MACHINE_UNAVAILABLE", "Script requires machine "+def.MachineID)
+	}
+	b := caseBinding{Execution: d.Execution, MachineID: d.MachineID, InstanceID: d.InstanceID, Candidate: d.CandidateCommit, Purpose: def.CasePurpose, Metrics: def.CaseMetrics}
+	if d.TimeoutSeconds < 1 || d.TimeoutSeconds > 86400 || d.RunAs == "" || b.Purpose == "scoped_write" && !d.ApprovedInput || def.ConcurrencyPolicy == "cancel_previous" {
 		return empty, invalid("Invalid Case timeout, approval or concurrency policy.")
 	}
 	def.TimeoutSeconds = min(def.TimeoutSeconds, d.TimeoutSeconds)
@@ -100,7 +83,7 @@ func (s *Store) EnqueueTx(ctx context.Context, tx pgx.Tx, d ExecDispatch) (Execu
  AND instance_id=$4 AND coalesce(worker_machine_id,machine_id)=$5 AND meta#>>'{session,caseExecution,caseId}'=$6
  AND meta#>>'{session,worktreeBranch}'='aib/case-'||$6 AND meta#>>'{session,worktree}'='true' FOR SHARE`, d.WorktreeSessionID, d.WorkspaceID, d.ProjectID, d.InstanceID, d.MachineID, x.CaseID).Scan(&b.Cwd)
 		if err == pgx.ErrNoRows {
-			return empty, pinned
+			return empty, problem(409, "SCRIPT_MACHINE_UNAVAILABLE", "Worktree unavailable on selected machine.")
 		}
 		if err != nil {
 			return empty, err

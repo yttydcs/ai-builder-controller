@@ -3,10 +3,12 @@ package app
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ai-builder/controller/internal/capabilities/messaging"
+	"github.com/ai-builder/controller/internal/kernel"
 	"github.com/ai-builder/controller/internal/testkit"
 )
 
@@ -96,4 +98,190 @@ func TestAppPostgresProtocolDelivery(t *testing.T) {
 		}
 	}
 	t.Fatalf("cases=%d signals=%d wakes=%d", count, signals, wakes)
+}
+
+func TestAppPostgresCasePreparation(t *testing.T) {
+	ctx := t.Context()
+	var offset atomic.Int64
+	cfg := appTestConfig(t, testkit.Postgres(t))
+	cfg.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) }
+	a, c := serveApp(t, cfg)
+	c.signIn("bootstrap", "prepare@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	base := "/api/v1/machines/" + machine
+	_, err := a.state.Exec(ctx, `update aib_cp_machines set record=jsonb_set(record,'{machine,caseExecutionVersion}','1') where id=$1`, machine)
+	require(t, err)
+	project := c.account("/api/v1/projects", `{"name":"Case test"}`, 201)["id"].(string)
+	probe := fmt.Sprintf(`{"projectId":%q,"cwd":"/workspace/project"}`, project)
+	c.account(base+"/workspace-probe", probe, 200)
+	loc := c.account("/api/v1/projects/"+project+"/locations", fmt.Sprintf(`{"machineId":%q,"cwd":"/workspace/project"}`, machine), 201)
+	if strings.HasPrefix(loc["createdAt"].(string), "0001") {
+		t.Fatal(loc)
+	}
+	if v, ok := c.account(base+"/workspace-probe", probe, 200)["workspace"]; !ok || v != nil {
+		t.Fatal(v)
+	}
+	scope := fmt.Sprintf(`{"scope":"project","id":%q}`, project)
+	changes := fmt.Sprintf(`{"profiles":[{"schemaVersion":1,"id":"worker","name":"Worker","scope":%s,"defaults":{"systemPrompt":"Review","preferences":[{"harnessId":"codex","modelId":"native","effort":"high"}],"skills":[],"mcp":[],"allowedScripts":[],"machineLabels":["os:linux"],"canWriteCode":false,"canSpawnChild":false,"capabilities":{"messaging":"none","knowledge":"none","tables":"none","storage":"none"}}}],"protocols":[{"schemaVersion":1,"id":"agent/v1","entry":"run","maxLoops":0,"wakeBudgetPerHour":2,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L0","nodes":{"run":{"kind":"agent","profile":{"id":"worker","version":1},"timeoutSeconds":300,"next":{"reported":"$succeeded","error":"$failed"}}}}]}`, scope)
+	body := fmt.Sprintf(`{"scope":%s,"baseVersion":0,"changes":%s}`, scope, changes)
+	_, err = a.state.Exec(ctx, `INSERT INTO aib_res_account_pools(id,record) VALUES('pool','{"ownerId":"poolOwner","provider":"codex","accountIds":["one","two"]}');
+ UPDATE aib_cp_projects SET record=jsonb_set(record,'{accountPoolIds}','{"codex":"pool"}')`)
+	require(t, err)
+	if v := c.account("/api/v1/automation/validate", strings.Replace(body, `"effort":"high"`, `"effort":"high","accountPoolId":"pool"`, 1), 200); v["valid"] != true {
+		t.Fatal(v)
+	}
+	if v := c.account("/api/v1/automation/validate", strings.Replace(body, `"effort":"high"`, `"effort":"high","accountPoolId":""`, 1), 200); v["valid"] != true {
+		t.Fatal(v)
+	}
+	if v := c.account("/api/v1/automation/validate", body, 200); v["valid"] != true {
+		t.Fatal(v)
+	}
+	d := c.account("/api/v1/automation/apply", body, 202)
+	c.account("/api/v1/automation/drafts/"+d["draftId"].(string)+"/decision", fmt.Sprintf(`{"optionId":"approve","expectedVersion":0,"candidateHash":%q}`, d["candidateHash"]), 200)
+	attrs := func(kind string) map[string]any {
+		_, v := c.request("GET", "/api/v1/automation/discover?scope=project&scopeId="+project+"&kind="+kind, "", "", "", 200)
+		items := v["items"].([]any)
+		if len(items) != 1 {
+			t.Fatal(v)
+		}
+		return items[0].(map[string]any)["attributes"].(map[string]any)
+	}
+	if attrs("account_pools")["memberCount"] != float64(2) {
+		t.Fatal("project pool missing")
+	}
+	if attrs("machines")["os"] != "linux" || attrs("protocols")["requiresCode"] != false || attrs("models")["status"] != "missing" {
+		t.Fatal("unexpected discovery")
+	}
+	ports := a.caseStore.Fleet.(*casePorts)
+	create := func() string {
+		id := c.account("/api/v1/cases", fmt.Sprintf(`{"scope":%s,"title":"Review","objective":"Review","protocolId":"agent/v1"}`, scope), 201)["id"].(string)
+		require(t, a.caseStore.Step(ctx, id))
+		require(t, ports.observe(ctx))
+		return id
+	}
+	load := func(id string) kernel.Case { v, e := kernel.Load(ctx, a.state, id, false); require(t, e); return v }
+	id := create()
+	if load(id).Execution == nil {
+		t.Fatal(load(id).State)
+	}
+	inspect := waitNodeCommand(t, node, base, token, "inspect")
+	payload := inspect["payload"].(map[string]any)
+	if payload["cwd"] != "/workspace/project" || payload["scopeCwd"] != payload["cwd"] || payload["projectId"] != project || payload["modelId"] != nil || payload["forceRefresh"] != true {
+		t.Fatal(payload)
+	}
+	before := *load(id).LeaseUntil
+	offset.Store(int64(time.Minute))
+	_, err = a.state.Exec(ctx, "update aib_cp_machines set last_seen=$1", cfg.Now())
+	require(t, err)
+	require(t, ports.observe(ctx))
+	if !load(id).LeaseUntil.After(before) {
+		t.Fatal("preparing lease was not renewed")
+	}
+	ack := func(cmd map[string]any, body string) {
+		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", body, token, "", 200)
+	}
+	ack(inspect, `{"ok":true,"data":{"kind":"catalog","capabilities":{"models":true},"models":[{"id":"native","configOptions":[{"id":"reasoning_effort","options":[{"value":"high"}]}]}]}}`)
+	if v := attrs("models"); v["status"] != "ready" || !strings.Contains(fmt.Sprint(v["models"]), "high") {
+		t.Fatal(v)
+	}
+	for _, report := range []bool{false, true} {
+		if report {
+			id = create()
+		}
+		require(t, ports.observe(ctx))
+		open := waitNodeCommand(t, node, base, token, "open")
+		payload = open["payload"].(map[string]any)
+		if payload["projectId"] != project || payload["scopeCwd"] != "/workspace/project" || payload["modelId"] != "native" {
+			t.Fatal("wrong open context")
+		}
+		ack(open, `{"ok":true}`)
+		for i := 0; i < 2; i++ {
+			msg := waitNodeCommand(t, node, base, token, "message")
+			text := msg["payload"].(map[string]any)["text"].(string)
+			if !strings.Contains(text, "aib case report --summary") || !strings.Contains(text, id) {
+				t.Fatal(text)
+			}
+			ack(msg, `{"ok":true}`)
+			if report {
+				node.request("POST", "/api/v1/runtime/cases/"+id+"/report", `{"summary":"done"}`, payload["sessionToken"].(string), "31bba8d2-97ab-4bc7-8c00-000000000001", 202)
+			}
+			node.request("POST", base+"/sessions/"+open["sessionId"].(string)+"/events", fmt.Sprintf(`{"events":[{"eventId":"start%d","type":"status","data":{"status":"running"}},{"eventId":"end%d","type":"status","data":{"status":"idle"}}]}`, i, i), token, "", 200)
+			require(t, ports.observe(ctx))
+			if report {
+				break
+			}
+			if i == 0 {
+				require(t, ports.observe(ctx))
+				if load(id).Status != "running" {
+					t.Fatal("failed before reminder delivery")
+				}
+			}
+		}
+		ack(waitNodeCommand(t, node, base, token, "close"), `{"ok":true}`)
+		v := load(id)
+		if report && v.Status != "succeeded" || !report && (v.Status != "failed" || v.CompletionReason != "no_report") {
+			t.Fatal(v.State)
+		}
+	}
+}
+
+func TestAppPostgresCaseScriptVersion(t *testing.T) {
+	var offset atomic.Int64
+	cfg := appTestConfig(t, testkit.Postgres(t))
+	cfg.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) }
+	a, c := serveApp(t, cfg)
+	c.signIn("bootstrap", "exec@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	ctx := t.Context()
+	_, err := a.state.Exec(ctx, `update aib_cp_machines set record=jsonb_set(record,'{machine,caseExecutionVersion}','1') where id=$1`, machine)
+	require(t, err)
+	id := c.account("/api/v1/scripts", fmt.Sprintf(`{"name":"Probe","runtime":"shell","code":"echo ok","machineId":%q,"casePurpose":"read_only","caseMetrics":[]}`, machine), 201)["script"].(map[string]any)["id"].(string)
+	path := "/api/v1/scripts/" + id
+	edit := func(body string, version float64) {
+		v := c.account(path, body, 200)["script"].(map[string]any)
+		if v["version"] != version {
+			t.Fatal(v)
+		}
+	}
+	edit(`{"expectedVersion":1,"name":"Renamed","maxParallel":5,"code":"echo ok"}`, 1)
+	edit(`{"caseMetrics":["healthy"]}`, 2)
+	edit(`{"casePurpose":"scoped_write"}`, 3)
+	edit(`{"code":"echo changed"}`, 4)
+	for range 2 {
+		edit(`{"envVars":[{"name":"EXAMPLE","value":"fixture","isSecret":true}]}`, 5)
+	}
+	c.account(path, `{"expectedVersion":1,"name":"stale"}`, 409)
+	c.account(path, `{"caseMetrics":["bad","bad"]}`, 400)
+	c.account(path, `{"casePurpose":"unknown"}`, 400)
+	_, v := c.request("GET", "/api/v1/automation/discover?scope=personal&kind=scripts", "", "", "", 200)
+	attrs := v["items"].([]any)[0].(map[string]any)["attributes"].(map[string]any)
+	if attrs["casePurpose"] != "scoped_write" || attrs["machineId"] != machine || fmt.Sprint(attrs["caseMetrics"]) != "[healthy]" {
+		t.Fatal(attrs)
+	}
+	body := fmt.Sprintf(`{"scope":{"scope":"personal"},"baseVersion":0,"changes":{"protocols":[{"schemaVersion":1,"id":"probe/v1","entry":"probe","maxLoops":0,"wakeBudgetPerHour":1,"judgePaths":[],"observe":{"seconds":0,"onRegression":"fail"},"autonomy":"L0","nodes":{"probe":{"kind":"exec","script":{"id":%q,"version":1},"machineLabels":["os:linux"],"runOn":"fleet","timeoutSeconds":60,"next":{"ok":"$succeeded","error":"$failed"}}}}]}}`, id)
+	if r := c.account("/api/v1/automation/validate", strings.Replace(body, "os:linux", "os:windows", 1), 200); r["valid"] != false {
+		t.Fatal(r)
+	}
+	d := c.account("/api/v1/automation/apply", body, 202)
+	c.account("/api/v1/automation/drafts/"+d["draftId"].(string)+"/decision", fmt.Sprintf(`{"optionId":"approve","expectedVersion":0,"candidateHash":%q}`, d["candidateHash"]), 200)
+	cid := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"title":"Probe","objective":"Run","protocolId":"probe/v1"}`, 201)["id"].(string)
+	require(t, a.caseStore.Step(ctx, cid))
+	base := "/api/v1/machines/" + machine
+	start := waitNodeCommand(t, node, base, token, "script_start")
+	run := base + "/script-runs/" + start["payload"].(map[string]any)["runId"].(string)
+	_, payload := node.request("GET", run+"/payload", "", token, "", 200)
+	if payload["code"] != "echo ok" {
+		t.Fatal("wrong version")
+	}
+	node.request("POST", run+"/events", `{"seq":1,"type":"started","instanceId":"test-instance"}`, token, "", 200)
+	// Observe an unfinished run so this also covers the scheduler's deferred poll.
+	require(t, a.caseStore.RunOnce(ctx))
+	node.request("POST", run+"/events", `{"seq":2,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
+	offset.Store(int64(16 * time.Second))
+	require(t, a.caseStore.RunOnce(ctx))
+	result, e := kernel.Load(ctx, a.state, cid, false)
+	require(t, e)
+	if result.Status != "succeeded" {
+		t.Fatal(result.State)
+	}
 }

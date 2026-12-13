@@ -9,6 +9,7 @@ import (
 
 	"github.com/ai-builder/controller/internal/contract"
 	"github.com/ai-builder/controller/internal/control/fleet"
+	"github.com/ai-builder/controller/internal/control/sessions"
 	"github.com/ai-builder/controller/internal/control/workspaces"
 	"github.com/ai-builder/controller/internal/kernel"
 	"github.com/ai-builder/controller/internal/pgutil"
@@ -47,25 +48,25 @@ func (p *casePorts) observe(ctx context.Context) error {
 			if c.Execution == nil || !p.cfg.Now().Before(*c.LeaseUntil) {
 				return nil
 			}
-			r := *c.Execution
-			if c.Snapshot.Protocol.Nodes[c.NodeID].Kind == "agent" {
-				if !c.Dispatched {
-					return p.bindReady(ctx, tx, c)
+			now := p.cfg.Now()
+			if c.LeaseUntil.Sub(now) <= 40*time.Second && c.Deadline.After(*c.LeaseUntil) {
+				until := now.Add(85 * time.Second)
+				if until.After(*c.Deadline) {
+					until = *c.Deadline
 				}
-				if err := p.observeAgent(ctx, tx, &c); err != nil || c.Execution == nil {
+				out, err := p.store.AppendTx(ctx, tx, kernel.AppendEvent{CaseID: id, Actor: kernel.ActorRef{Kind: "node", ID: c.Execution.MachineID}, Type: "case.lease_renewed", IdempotencyKey: fmt.Sprintf("renew:%d", c.LastSeq), Execution: c.Execution, Payload: kernel.Renew{LeaseUntil: until}})
+				if err != nil {
 					return err
 				}
+				c = out.Case
 			}
-			now := p.cfg.Now()
-			if c.LeaseUntil.Sub(now) > 40*time.Second || !c.Deadline.After(*c.LeaseUntil) {
+			if c.Snapshot.Protocol.Nodes[c.NodeID].Kind != "agent" {
 				return nil
 			}
-			until := now.Add(85 * time.Second)
-			if until.After(*c.Deadline) {
-				until = *c.Deadline
+			if !c.Dispatched {
+				return p.bindReady(ctx, tx, c)
 			}
-			_, e = p.store.AppendTx(ctx, tx, kernel.AppendEvent{CaseID: id, Actor: kernel.ActorRef{Kind: "node", ID: r.MachineID}, Type: "case.lease_renewed", IdempotencyKey: fmt.Sprintf("renew:%d", c.LastSeq), Execution: &r, Payload: kernel.Renew{LeaseUntil: until}})
-			return e
+			return p.observeAgent(ctx, tx, &c)
 		})
 		if e != nil {
 			errs = append(errs, e)
@@ -75,50 +76,74 @@ func (p *casePorts) observe(ctx context.Context) error {
 }
 func (p *casePorts) bindReady(ctx context.Context, tx pgx.Tx, c kernel.Case) error {
 	var ref kernel.BindingRef
-	e := tx.QueryRow(ctx, "select input from aib_case_effects where case_id=$1 and kind='binding' and status='pending'", c.ID).Scan(&ref)
+	var probe string
+	e := tx.QueryRow(ctx, `select input,coalesce(external_id,'') from aib_case_effects where case_id=$1 and kind='binding' and status='pending'`, c.ID).Scan(&ref, &probe)
 	if e != nil {
 		return e
 	}
+	block := func(reason string) error {
+		_, err := p.store.AppendTx(ctx, tx, kernel.AppendEvent{CaseID: c.ID, Actor: kernel.ActorRef{Kind: "node", ID: c.Execution.MachineID}, Type: "case.blocked", IdempotencyKey: c.Execution.ExternalID + ":prepare", Execution: c.Execution, Payload: kernel.Reason{Reason: reason}})
+		return err
+	}
+	problem := func(err error) error {
+		var prob *contract.Problem
+		if errors.As(err, &prob) && prob.Status < 500 {
+			return block(string(prob.Code))
+		}
+		return err
+	}
+	prefs := c.Snapshot.Profiles[c.NodeID].Preferences
+	if ref.Generation < 1 || ref.Generation > int64(len(prefs)) {
+		return block("invalid_preference")
+	}
+	v := prefs[ref.Generation-1]
 	b, e := placement(ctx, tx, *c.Reservation)
 	if e != nil {
 		return e
 	}
-	now := p.cfg.Now()
-	f := p.app.control.Fleet
-	status, e := f.CaseAccountStatusTx(ctx, tx, b, now)
-	if e != nil || status == "pending" {
+	m, e := caseMachine(ctx, tx, b.Instance)
+	if e != nil {
 		return e
 	}
-	if status == "succeeded" {
-		prefs := c.Snapshot.Profiles[c.NodeID].Preferences
-		if ref.Generation < 1 || ref.Generation > int64(len(prefs)) {
-			return pinnedAsset()
-		}
-		v := prefs[ref.Generation-1]
-		_, g, e := f.CaseChoicesTx(ctx, tx, b.Instance, v.HarnessID, v.ModelID, v.Effort)
-		if e != nil {
-			return e
-		}
-		if g == 0 {
-			var pending bool
-			if e = tx.QueryRow(ctx, `select exists(select from aib_cp_operations where machine_id=$1 and instance_id=$2 and harness_id=$3 and kind='catalog' and status='pending' and expires_at>$4)`, b.MachineID, b.InstanceID, v.HarnessID, now).Scan(&pending); e != nil || pending {
-				return e
-			}
-			var cwd string
-			if c.WorkspaceID != "" {
-				if e = tx.QueryRow(ctx, "select path from aib_cp_workspaces where id=$1 and not deleted", c.WorkspaceID).Scan(&cwd); e != nil {
-					return e
-				}
-			}
-			_, _, changes, e := f.QueueInspection(ctx, c.RunAs, fleet.InspectionRequest{MachineID: b.MachineID, HarnessID: v.HarnessID, ProjectID: projectID(c.Scope), Kind: "catalog", ModelID: v.ModelID, Cwd: cwd, ExpiresAt: now.Add(time.Minute)}, now)
-			if e == nil {
-				p.publish(ctx, changes)
-			}
-			return e
-		}
-		ref.Ready = true
+	cwd, e := caseCwd(ctx, tx, c, m)
+	if e != nil {
+		return problem(e)
 	}
-	return p.store.BindingReadyTx(ctx, tx, *c.Execution, ref)
+	now := p.cfg.Now()
+	f := p.app.control.Fleet
+	if v.AccountPoolID != "" {
+		status, e := f.CaseAccountStatusTx(ctx, tx, b, now)
+		if e != nil || status == "pending" {
+			return e
+		}
+		if status != "succeeded" {
+			return block("account_" + status)
+		}
+	}
+	opts, _, e := f.CaseChoicesTx(ctx, tx, b.Instance, v.HarnessID, v.ModelID, v.Effort)
+	if e != nil {
+		return problem(e)
+	}
+	if opts.ModelID != "" {
+		ref.Ready = true
+		return p.store.BindingReadyTx(ctx, tx, *c.Execution, ref)
+	}
+	var pending bool
+	if e = tx.QueryRow(ctx, `select exists(select from aib_cp_operations where machine_id=$1 and instance_id=$2 and harness_id=$3 and kind='catalog' and model_id='' and status='pending' and expires_at>$4)`, b.MachineID, b.InstanceID, v.HarnessID, now).Scan(&pending); e != nil || pending {
+		return e
+	}
+	if probe != "" {
+		return block("catalog_refresh_failed")
+	}
+	op, _, changes, e := f.QueueCaseCatalogTx(ctx, tx, c.RunAs, fleet.InspectionRequest{MachineID: b.MachineID, HarnessID: v.HarnessID, ProjectID: projectID(c.Scope), Cwd: cwd, ExpiresAt: now.Add(2 * time.Minute)}, now)
+	if e != nil {
+		return problem(e)
+	}
+	if _, e = tx.Exec(ctx, `update aib_case_effects set external_id=$2 where case_id=$1 and kind='binding' and status='pending'`, c.ID, op.ID); e != nil {
+		return e
+	}
+	p.publish(ctx, changes)
+	return nil
 }
 func (p *casePorts) observeAgent(ctx context.Context, tx pgx.Tx, c *kernel.Case) error {
 	r := *c.Execution
@@ -131,6 +156,36 @@ func (p *casePorts) observeAgent(ctx context.Context, tx pgx.Tx, c *kernel.Case)
 		out, e := p.store.AppendTx(ctx, tx, kernel.AppendEvent{CaseID: c.ID, Actor: kernel.ActorRef{Kind: "node", ID: r.MachineID}, Type: "case." + kind, IdempotencyKey: r.ExternalID + ":" + kind, Execution: &r, Payload: value})
 		if e == nil {
 			*c = out.Case
+		}
+		return e
+	}
+	finish := func(result, reason string) error {
+		if status == "idle" && !c.Snapshot.Code {
+			// An idle Node session still occupies capacity after placement is released.
+			_, _, changes, e := p.app.control.Sessions.RequestCommand(ctx, c.RunAs, r.ExternalID, "close", nil, p.cfg.Now())
+			if e != nil {
+				return e
+			}
+			p.publish(ctx, changes)
+		}
+		return emit("execution_finished", kernel.Finished{NodeID: r.NodeID, Result: result, FinishedRef: r.ExternalID, Reason: reason})
+	}
+	if status == "error" || status == "interrupted" || status == "closed" {
+		return finish("error", "session_"+status)
+	}
+	if c.LastClaimSeq == 0 && status == "idle" {
+		const receipt = "case_report_reminder"
+		var pending, sent bool
+		if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM aib_cp_session_inbox WHERE session_id=$1),
+ EXISTS(SELECT FROM aib_cp_session_receipts WHERE session_id=$1 AND kind='inbox' AND receipt_id=$2)`, r.ExternalID, receipt).Scan(&pending, &sent); e != nil || pending {
+			return e
+		}
+		if sent {
+			return finish("error", "no_report")
+		}
+		_, changes, e := p.app.control.Sessions.EnqueueInboxTx(ctx, tx, r.ExternalID, receipt, sessions.InboxEntry{Kind: "message", Text: reportInstruction(r, c.Snapshot.Code), SenderUserID: c.RunAs}, p.cfg.Now())
+		if e == nil {
+			p.publish(ctx, changes)
 		}
 		return e
 	}
@@ -149,7 +204,7 @@ func (p *casePorts) observeAgent(ctx context.Context, tx pgx.Tx, c *kernel.Case)
 			}
 		}
 	}
-	if c.LastClaimSeq == 0 || status != "idle" && status != "closed" {
+	if c.LastClaimSeq == 0 || status != "idle" {
 		return nil
 	}
 	if c.Snapshot.Code {
@@ -193,5 +248,5 @@ func (p *casePorts) observeAgent(ctx context.Context, tx pgx.Tx, c *kernel.Case)
 			return e
 		}
 	}
-	return emit("execution_finished", kernel.Finished{NodeID: r.NodeID, Result: "reported", FinishedRef: r.ExternalID})
+	return finish("reported", "")
 }

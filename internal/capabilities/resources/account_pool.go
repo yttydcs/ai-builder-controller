@@ -85,6 +85,7 @@ func QuotaExhausted(q *AccountQuotaSummary, now time.Time) bool {
 }
 
 type PoolCandidate struct {
+	Bound bool
 	Busy  bool
 	Quota *AccountQuotaSummary
 }
@@ -96,6 +97,9 @@ func SelectPoolCandidate(pool *AccountPool, now time.Time, eligible func(string)
 		candidate, ok := eligible(id)
 		if !ok {
 			continue
+		}
+		if candidate.Bound {
+			return id
 		}
 		candidates[i] = candidate
 		if candidate.Busy {

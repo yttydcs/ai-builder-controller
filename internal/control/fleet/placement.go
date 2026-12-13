@@ -48,9 +48,9 @@ func (r *Repository) SetCaseLabels(ctx context.Context, admin, id string, expect
 }
 
 type PlacementQuery struct {
-	Scope, RunAs, ProjectID, WorkspaceID, Kind, Affinity string
-	Labels, Harnesses                                    []string
-	RequireAffinity                                      bool
+	Scope, RunAs, ProjectID, WorkspaceID, Kind, Affinity, MachineID string
+	Labels, Harnesses                                               []string
+	RequireAffinity                                                 bool
 }
 
 type MachineCandidate struct {
@@ -71,19 +71,34 @@ type MachineReservation struct {
 	ReservationID string
 }
 
-func eligible(m Machine, q PlacementQuery) bool {
-	if !m.Online || m.InstanceID == "" || m.CaseExecutionVersion < 1 || q.RequireAffinity && q.Affinity != m.ID {
-		return false
+func (m Machine) PlacementLabels() []string {
+	if m.OS == "" {
+		return m.CaseLabels
 	}
-	for _, l := range q.Labels {
-		if !slices.Contains(m.CaseLabels, l) {
+	return append(slices.Clone(m.CaseLabels), "os:"+m.OS)
+}
+
+func (m Machine) MatchesLabels(required []string) bool {
+	labels := m.PlacementLabels()
+	for _, l := range required {
+		if !slices.Contains(labels, l) {
 			return false
 		}
+	}
+	return true
+}
+
+func eligible(m Machine, q PlacementQuery) bool {
+	if q.MachineID != "" && q.MachineID != m.ID || !m.Online || m.InstanceID == "" || m.CaseExecutionVersion < 1 || q.RequireAffinity && q.Affinity != m.ID {
+		return false
+	}
+	if !m.MatchesLabels(q.Labels) {
+		return false
 	}
 	if q.Kind == "exec" {
 		return m.ScriptExecution
 	}
-	if q.Kind != "agent" || !m.AIBRuntime || !m.AccountSync {
+	if q.Kind != "agent" || !m.AIBRuntime {
 		return false
 	}
 	for _, h := range m.Harnesses {
@@ -95,9 +110,14 @@ func eligible(m Machine, q PlacementQuery) bool {
 }
 
 func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id string, now time.Time) ([]MachineCandidate, error) {
+	var cutoff *time.Time
+	if q.Kind != "" {
+		t := now.Add(-onlineTTL)
+		cutoff = &t
+	}
 	rows, err := db.Query(ctx, `SELECT `+machineColumns+`,aib_cp_occupied(m.id) FROM aib_cp_machines m
  WHERE NOT revoked AND token_hash<>'' AND (m.cluster_id IS NULL OR EXISTS(SELECT 1 FROM aib_cp_cluster_workers cw WHERE cw.machine_id=m.id AND cw.phase='ready')) AND ($1='' OR m.id=$1)
- AND last_seen >= $6 AND (
+ AND ($6::timestamptz IS NULL OR last_seen >= $6) AND (
  ($2='personal' AND $4='' AND m.owner_id=$3) OR
  ($2='system' AND $4='' AND EXISTS(SELECT 1 FROM aib_cp_users WHERE id=$3 AND is_site_admin)) OR
  ($2='project' AND EXISTS(SELECT 1 FROM aib_cp_project_members WHERE user_id=$3 AND project_id=$4 AND role<>'viewer')
@@ -105,7 +125,7 @@ func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id strin
  OR EXISTS(SELECT 1 FROM aib_cp_workspaces WHERE project_id=$4 AND NOT deleted AND machine_id IN(m.id,m.cluster_id)))))
  AND ($5='' OR EXISTS(SELECT 1 FROM aib_cp_workspaces w WHERE w.id=$5 AND NOT w.deleted AND NOT w.needs_rebuild AND w.status='ready' AND w.pending_command_id IS NULL
  AND w.machine_id IN(m.id,m.cluster_id) AND (w.worker_machine_id IS NULL OR (w.worker_machine_id=m.id AND w.worker_instance_id=m.instance_id))
- AND w.project_id=$4 AND ($4<>'' OR w.owner_id=$3)))`, id, q.Scope, q.RunAs, q.ProjectID, q.WorkspaceID, now.Add(-onlineTTL))
+ AND w.project_id=$4 AND ($4<>'' OR w.owner_id=$3)))`, id, q.Scope, q.RunAs, q.ProjectID, q.WorkspaceID, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +136,9 @@ func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id strin
 	})
 	if err != nil {
 		return nil, err
+	}
+	if q.Kind == "" {
+		return out, nil
 	}
 	out = slices.DeleteFunc(out, func(c MachineCandidate) bool { return !eligible(c.Machine, q) || c.Used >= c.Capacity })
 	sort.Slice(out, func(i, j int) bool {
@@ -134,8 +157,12 @@ func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id strin
 	return out, nil
 }
 
+func PlacementInventoryTx(ctx context.Context, tx pgx.Tx, q PlacementQuery, now time.Time) ([]MachineCandidate, error) {
+	q.Kind = ""
+	return placementRows(ctx, tx, q, q.MachineID, now)
+}
 func (r *Repository) Candidates(ctx context.Context, q PlacementQuery, now time.Time) ([]MachineCandidate, error) {
-	return placementRows(ctx, pgutil.Executor(ctx, r.pool), q, "", now)
+	return placementRows(ctx, pgutil.Executor(ctx, r.pool), q, q.MachineID, now)
 }
 
 func (r *Repository) ReserveTx(ctx context.Context, tx pgx.Tx, q PlacementQuery, i Instance, ref ExecutionRef, now time.Time) (MachineReservation, error) {

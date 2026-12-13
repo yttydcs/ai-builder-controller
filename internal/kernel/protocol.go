@@ -175,7 +175,7 @@ func graph(s ProtocolSnapshot) error {
 		}
 	}
 	type set = map[string]bool
-	incoming := map[string]set{p.Entry: {}}
+	incoming := map[string]set{p.Entry: {"$healthy": true}}
 	queue := []string{p.Entry}
 	for len(queue) > 0 {
 		id := queue[0]
@@ -187,14 +187,20 @@ func graph(s ProtocolSnapshot) error {
 				return bad("Missing dominating exec at " + id)
 			}
 		}
+		if n.RunOn == "workspace" && !in["$worktree"] {
+			return bad("Workspace exec " + id + " needs a preceding successful agent worktree in this attempt")
+		}
 		if s.Scripts[id].Purpose == "scoped_write" && !in["$approved"] {
 			return bad("Scoped write requires approval")
 		}
 		for _, edge := range sorted(n.Next) {
 			dst := n.Next[edge]
 			out := maps.Clone(in)
-			if n.Kind == "agent" || s.Scripts[id].Purpose == "scoped_write" || s.Scripts[id].Purpose == "isolated_write" {
-				out["$needsGate"] = true
+			if edge == "reported" {
+				out["$worktree"] = true
+			}
+			if edge == "reported" || edge == "ok" {
+				out["$healthy"] = true
 			}
 			if n.Kind == "agent" || n.Kind == "exec" {
 				delete(out, "$passed")
@@ -210,7 +216,9 @@ func graph(s ProtocolSnapshot) error {
 					}
 				}
 			}
-			if edge == "error" || edge == "reject" {
+			if edge == "error" || edge == "reject" || edge == "fail" {
+				delete(out, "$healthy")
+				delete(out, "$approved")
 				delete(out, "$passed")
 			}
 			if edge == "pass" {
@@ -229,33 +237,23 @@ func graph(s ProtocolSnapshot) error {
 			if edge == "retry" && !strings.HasPrefix(dst, "$") {
 				restart[dst] = true
 			}
-			if edge == "fail" {
-				delete(out, "$passed")
-			}
 			if dst == "$failed" {
 				continue
 			}
 			if dst == "$succeeded" {
-				if !out["$passed"] && (s.Code || out["$needsGate"]) || s.Code && (!out["$git"] || p.Autonomy == "L1" && !out["$approved"]) {
+				if !out["$healthy"] || s.Code && (!out["$git"] || !out["$approved"] && (p.Autonomy == "L1" || !out["$passed"])) {
 					return bad("Success bypasses required gate at " + id)
 				}
 				continue
 			}
 			if restart[dst] {
-				needs := out["$needsGate"]
 				out = set{}
-				if needs {
-					out["$needsGate"] = true
-				}
 			}
 			if old, seen := incoming[dst]; seen {
 				for k := range out {
-					if k != "$needsGate" && !old[k] {
+					if !old[k] {
 						delete(out, k)
 					}
-				}
-				if old["$needsGate"] {
-					out["$needsGate"] = true
 				}
 				if maps.Equal(old, out) {
 					continue

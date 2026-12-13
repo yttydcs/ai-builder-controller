@@ -21,7 +21,7 @@ type AccountSelection struct {
 // pool grants in the caller's transaction. Empty vendor means ineligible.
 type EligiblePreference func(context.Context, pgx.Tx, Preference) (string, error)
 
-func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner string, prefs []Preference, eligible EligiblePreference, now time.Time) (AccountSelection, error) {
+func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner, project, machine string, prefs []Preference, eligible EligiblePreference, now time.Time) (AccountSelection, error) {
 	var none AccountSelection
 	for _, p := range prefs {
 		vendor, err := eligible(ctx, tx, p)
@@ -31,8 +31,11 @@ func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner string, prefs []P
 		if vendor == "" {
 			continue
 		}
+		if p.AccountPoolID == "" {
+			return AccountSelection{Preference: p}, nil
+		}
 		var pool AccountPool
-		err = tx.QueryRow(ctx, `SELECT record FROM aib_res_account_pools WHERE id=$1 AND record->>'ownerId'=$2 FOR UPDATE`, p.AccountPoolID, owner).Scan(&pool)
+		err = tx.QueryRow(ctx, `SELECT record FROM aib_res_account_pools WHERE id=$1 AND (record->>'ownerId'=$2 OR EXISTS(SELECT FROM aib_cp_projects WHERE id=$3 AND record#>>ARRAY['accountPoolIds',$4]=$1)) FOR UPDATE`, p.AccountPoolID, owner, project, vendor).Scan(&pool)
 		if err == pgx.ErrNoRows {
 			continue
 		}
@@ -42,20 +45,21 @@ func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner string, prefs []P
 		if pool.Provider != vendor {
 			continue
 		}
-		rows, err := tx.Query(ctx, `SELECT a.record,coalesce(h.record,'{}'),EXISTS(SELECT 1 FROM aib_cp_account_bindings b WHERE b.account_id=a.id)
+		rows, err := tx.Query(ctx, `SELECT a.record,coalesce(h.record,'{}'),EXISTS(SELECT 1 FROM aib_cp_account_bindings b WHERE b.account_id=a.id),
+ EXISTS(SELECT FROM aib_cp_account_bindings b WHERE b.account_id=a.id AND b.machine_id=$3 AND b.harness_id=$4 AND b.purpose='default' AND b.pool_id=$5)
  FROM aib_res_records a LEFT JOIN aib_res_account_health h ON h.id=a.id
- WHERE a.id=ANY($1) AND a.record->>'ownerId'=$2 ORDER BY a.id FOR SHARE OF a`, pool.AccountIDs, owner)
+ WHERE a.id=ANY($1) AND a.record->>'ownerId'=$2 ORDER BY a.id FOR SHARE OF a`, pool.AccountIDs, pool.OwnerID, machine, p.HarnessID, p.AccountPoolID)
 		if err != nil {
 			return none, err
 		}
 		type candidate struct {
-			record Record
-			health AccountHealthState
-			busy   bool
+			record      Record
+			health      AccountHealthState
+			busy, bound bool
 		}
 		records, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate, error) {
 			var c candidate
-			err := row.Scan(&c.record, &c.health, &c.busy)
+			err := row.Scan(&c.record, &c.health, &c.busy, &c.bound)
 			return c, err
 		})
 		if err != nil {
@@ -73,7 +77,7 @@ func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner string, prefs []P
 			if !ok {
 				return PoolCandidate{}, false
 			}
-			return PoolCandidate{Busy: c.busy, Quota: c.record.Subscription.LastQuota}, true
+			return PoolCandidate{Bound: c.bound, Busy: c.busy, Quota: c.record.Subscription.LastQuota}, true
 		})
 		if id == "" {
 			continue
@@ -102,7 +106,7 @@ func (s *Store) SelectTx(ctx context.Context, tx pgx.Tx, owner string, prefs []P
 		if err != nil {
 			return none, err
 		}
-		if pool.Strategy == "round_robin" {
+		if pool.Strategy == "round_robin" && !available[id].bound {
 			_, err = tx.Exec(ctx, `UPDATE aib_res_account_pools SET record=jsonb_set(record,'{roundRobinCursor}',to_jsonb($2::integer)),updated_at=$3 WHERE id=$1`, p.AccountPoolID, pool.RoundRobinCursor, now)
 			if err != nil {
 				return none, err

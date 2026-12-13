@@ -314,7 +314,9 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		s.NextDueAt = s.LeaseUntil
 		s.Deadline = &deadline
 		s.Reservation = &x.Reservation
-		s.Affinity = x.MachineID
+		if p.Code && n.RunOn != "fleet" {
+			s.Affinity = x.MachineID
+		}
 		s.Execution = &ExecutionRef{s.ID, s.NodeID, x.MachineID, x.InstanceID, x.ExternalID, s.Attempt, s.LeaseEpoch}
 	case "case.lease_renewed":
 		var x Renew
@@ -397,6 +399,9 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		}
 		s.Approved = false
 		s.enter(p, n.Next[x.Result], false)
+		if x.Result == "error" && x.Reason != "" && s.Status == "failed" {
+			s.CompletionReason = x.Reason
+		}
 	case "case.lease_lost":
 		var x Lost
 		if err := read(&x); err != nil {

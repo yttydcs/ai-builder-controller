@@ -31,7 +31,7 @@ type AccessPort interface {
 }
 type AssetPort interface {
 	CheckProfileTx(context.Context, pgx.Tx, Actor, ScopeRef, Settings) error
-	ScriptTx(context.Context, pgx.Tx, Actor, ScopeRef, Ref) (ScriptInfo, error)
+	ScriptTx(context.Context, pgx.Tx, Actor, ScopeRef, Ref, []string) (ScriptInfo, error)
 	ResourceTx(context.Context, pgx.Tx, Actor, ScopeRef, string) (string, error)
 	WorkspaceTx(context.Context, pgx.Tx, Actor, ScopeRef, string) (string, error)
 	RegularBlob(context.Context, pgx.Tx, Actor, ScopeRef, RepoImport) ([]byte, error)
@@ -53,10 +53,10 @@ type HandoffPort interface {
 	SourceTx(context.Context, pgx.Tx, Actor, ScopeRef, string, string) (Base, error)
 }
 type PlacementQuery struct {
-	Scope                                    ScopeRef
-	RunAs, WorkspaceID, Repo, Kind, Affinity string
-	Labels, Harnesses                        []string
-	Pinned                                   bool
+	Scope                                               ScopeRef
+	RunAs, WorkspaceID, Repo, Kind, Affinity, MachineID string
+	Labels, Harnesses                                   []string
+	Pinned                                              bool
 }
 type CandidateIdentity struct {
 	MachineID, InstanceID string

@@ -43,13 +43,14 @@ type DryRunInput struct {
 	Outcomes    []Outcome  `json:"outcomes,omitempty"`
 }
 type Simulation struct {
-	CandidateHash string  `json:"candidateHash"`
-	Matched       int     `json:"matched"`
-	Created       int     `json:"created"`
-	Merged        int     `json:"merged"`
-	Trace         []Trace `json:"trace"`
-	Stops         []Trace `json:"stops"`
-	Simulated     bool    `json:"simulated"`
+	Summary       SummaryCard `json:"summary"`
+	CandidateHash string      `json:"candidateHash"`
+	Matched       int         `json:"matched"`
+	Created       int         `json:"created"`
+	Merged        int         `json:"merged"`
+	Trace         []Trace     `json:"trace"`
+	Stops         []Trace     `json:"stops"`
+	Simulated     bool        `json:"simulated"`
 }
 type Trace struct {
 	CaseID     string    `json:"caseId"`
@@ -85,11 +86,12 @@ func (s *Store) DryRun(ctx context.Context, a Actor, r ScopeRef, in DryRunInput)
 		if in.BaseVersion != v {
 			return configStale()
 		}
-		c, _, e := s.build(ctx, tx, a, DraftInput{r, v, in.Changes})
+		c, summary, e := s.build(ctx, tx, a, DraftInput{r, v, in.Changes})
 		if e != nil {
 			return e
 		}
 		out.CandidateHash = hash(c)
+		out.Summary = summary
 		if (in.History == nil) == (in.Simulation == nil) {
 			return bad("Choose history or simulation")
 		}
@@ -433,7 +435,7 @@ func (c *virtualCase) advance(out *Simulation, values []Outcome, until time.Time
 				result = "error"
 			}
 		}
-		if e := emit("execution_finished", Finished{c.NodeID, result, run}); e != nil {
+		if e := emit("execution_finished", Finished{NodeID: c.NodeID, Result: result, FinishedRef: run}); e != nil {
 			return e
 		}
 	}

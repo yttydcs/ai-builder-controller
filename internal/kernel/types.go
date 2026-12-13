@@ -17,7 +17,7 @@ type Preference struct {
 	HarnessID     string `json:"harnessId"`
 	ModelID       string `json:"modelId"`
 	Effort        string `json:"effort,omitempty"`
-	AccountPoolID string `json:"accountPoolId"`
+	AccountPoolID string `json:"accountPoolId,omitempty"`
 }
 type Settings struct {
 	SystemPrompt   string            `json:"systemPrompt"`
@@ -57,6 +57,7 @@ type Check struct {
 	Value  *float64 `json:"value,omitempty"`
 }
 type Node struct {
+	MachineLabels  []string          `json:"machineLabels,omitempty"`
 	Kind           string            `json:"kind"`
 	Mode           string            `json:"mode,omitempty"`
 	RunOn          string            `json:"runOn,omitempty"`
@@ -94,6 +95,9 @@ type ProtocolSnapshot struct {
 	Code        bool                  `json:"code"`
 }
 type ScriptInfo struct {
+	MachineID  string   `json:"machineId,omitempty"`
+	ExecMode   string   `json:"execMode,omitempty"`
+	Runtime    string   `json:"runtime,omitempty"`
 	Purpose    string   `json:"purpose"`
 	JudgePaths []string `json:"judgePaths,omitempty"`
 }
@@ -188,6 +192,7 @@ type Dispatched struct {
 	CommandID string `json:"commandId"`
 }
 type Finished struct {
+	Reason      string `json:"reason,omitempty"`
 	NodeID      string `json:"nodeId"`
 	Result      string `json:"result"`
 	FinishedRef string `json:"finishedRef"`

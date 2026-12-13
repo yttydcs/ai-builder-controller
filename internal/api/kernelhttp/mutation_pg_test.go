@@ -34,7 +34,7 @@ func (*access) AuthorizeEventTx(context.Context, pgx.Tx, kernel.Case, kernel.App
 
 type assets struct{ kernel.AssetPort }
 
-func (assets) ScriptTx(context.Context, pgx.Tx, kernel.Actor, kernel.ScopeRef, kernel.Ref) (kernel.ScriptInfo, error) {
+func (assets) ScriptTx(context.Context, pgx.Tx, kernel.Actor, kernel.ScopeRef, kernel.Ref, []string) (kernel.ScriptInfo, error) {
 	return kernel.ScriptInfo{Purpose: "read_only"}, nil
 }
 

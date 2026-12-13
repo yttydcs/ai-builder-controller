@@ -117,6 +117,18 @@ func (r *Repository) InvalidateCatalog(ctx context.Context, owner, machine, harn
 }
 
 func (r *Repository) QueueInspection(ctx context.Context, owner string, req InspectionRequest, now time.Time) (Inspection, Command, contract.CommittedChanges, error) {
+	return r.queueInspection(ctx, nil, owner, req, now)
+}
+
+func (r *Repository) QueueCaseCatalogTx(ctx context.Context, tx pgx.Tx, owner string, req InspectionRequest, now time.Time) (Inspection, Command, contract.CommittedChanges, error) {
+	req.Kind, req.RefreshPolicy, req.ModelID = "catalog", "force", ""
+	if req.ProjectID != "" {
+		req.ScopeCwd = req.Cwd
+	}
+	return r.queueInspection(ctx, tx, owner, req, now)
+}
+
+func (r *Repository) queueInspection(ctx context.Context, outer pgx.Tx, owner string, req InspectionRequest, now time.Time) (Inspection, Command, contract.CommittedChanges, error) {
 	switch req.Kind {
 	case "catalog", "account", "native_sessions", "native_session":
 	default:
@@ -137,21 +149,41 @@ func (r *Repository) QueueInspection(ctx context.Context, owner string, req Insp
 	}
 	op := Inspection{ID: newID("inspect_"), MachineID: req.MachineID, HarnessID: req.HarnessID, Kind: req.Kind, Status: "pending",
 		ProjectID: req.ProjectID, CreatedAt: now, ExpiresAt: req.ExpiresAt}
-	err := pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
+	queue := func(tx pgx.Tx) error {
 		m, err := scanMachine(tx.QueryRow(ctx, `SELECT `+machineColumns+` FROM aib_cp_machines m WHERE m.id=$1 AND NOT m.revoked FOR SHARE OF m`,
 			req.MachineID), now)
 		if err != nil {
 			return missingRow(err)
 		}
-		if m.OwnerID != owner {
-			if req.ProjectID == "" {
+		if m.OwnerID != owner && req.ProjectID == "" {
+			var admin bool
+			if outer != nil {
+				if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM aib_cp_users WHERE id=$1 AND is_site_admin)", owner).Scan(&admin); err != nil {
+					return err
+				}
+			}
+			if !admin {
 				return missing()
 			}
+		}
+		if m.OwnerID != owner && req.ProjectID != "" {
 			grants, err := machineGrants(ctx, tx, owner, m.ID, req.ProjectID)
 			if err != nil {
 				return err
 			}
-			root := slices.IndexFunc(grants, func(value string) bool { return contract.MachinePathWithin(req.Cwd, value, m.OS == "windows") })
+			if outer != nil && m.ClusterID != "" && !slices.Contains(grants, req.Cwd) {
+				cluster, err := machineGrants(ctx, tx, owner, m.ClusterID, req.ProjectID)
+				if err != nil {
+					return err
+				}
+				grants = append(grants, cluster...)
+			}
+			root := slices.IndexFunc(grants, func(value string) bool {
+				if outer != nil {
+					return req.Cwd == value
+				}
+				return contract.MachinePathWithin(req.Cwd, value, m.OS == "windows")
+			})
 			if root < 0 {
 				return contract.NewProblem(403, "PROJECT_DIRECTORY_DENIED", "Choose an authorized project directory.")
 			}
@@ -227,7 +259,13 @@ func (r *Repository) QueueInspection(ctx context.Context, owner string, req Insp
 			op.ID, owner, req.ProjectID, m.ID, req.HarnessID, m.InstanceID, op.Kind, op.ExpiresAt, op.Generation, op.BaseSeq,
 			op.ObservationSeq, req.ModelID, op, now)
 		return err
-	})
+	}
+	var err error
+	if outer != nil {
+		err = queue(outer)
+	} else {
+		err = pgutil.Transact(ctx, r.pool, queue)
+	}
 	if err != nil {
 		return Inspection{}, Command{}, nil, err
 	}

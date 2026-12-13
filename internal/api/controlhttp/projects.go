@@ -156,7 +156,7 @@ func (h *Handler) registerProjects(r api.Registrar) {
 }
 
 func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string, location identity.Location) (identity.Location, error) {
-	location.ProjectID, location.ID = project, newID("loc_")
+	location.ProjectID, location.ID, location.CreatedAt = project, newID("loc_"), h.now()
 	machine, err := h.Control.Fleet.Machine(req.Context(), a.Principal.UserID, location.MachineID, h.now())
 	if err != nil {
 		return location, err

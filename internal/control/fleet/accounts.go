@@ -267,6 +267,7 @@ func applyAccount(ctx context.Context, tx pgx.Tx, m Machine, v SyncIntent, raw j
 	if b.Version != desired.BindingVersion {
 		return staleACK()
 	}
+	prior := b
 	if desired.Action == "pull" {
 		var received struct {
 			AccountID      string
@@ -314,7 +315,7 @@ func applyAccount(ctx context.Context, tx pgx.Tx, m Machine, v SyncIntent, raw j
 	if err != nil {
 		return err
 	}
-	if v.Action == "push" || v.Action == "pull" || v.Action == "clear" || v.Action == "rollback" {
+	if prior.AccountID != b.AccountID || prior.AccountVersion != b.AccountVersion || prior.PoolID != b.PoolID || prior.PayloadHash != b.PayloadHash {
 		return invalidateCatalog(ctx, tx, m.ID, k.HarnessID, now)
 	}
 	return nil

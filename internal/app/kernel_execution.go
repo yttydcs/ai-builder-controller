@@ -21,13 +21,13 @@ import (
 )
 
 func placementQuery(q kernel.PlacementQuery) fleet.PlacementQuery {
-	return fleet.PlacementQuery{Scope: q.Scope.Scope, RunAs: q.RunAs, ProjectID: projectID(q.Scope), WorkspaceID: q.WorkspaceID, Kind: q.Kind, Affinity: q.Affinity, Labels: q.Labels, Harnesses: q.Harnesses, RequireAffinity: q.Pinned}
+	return fleet.PlacementQuery{Scope: q.Scope.Scope, RunAs: q.RunAs, ProjectID: projectID(q.Scope), WorkspaceID: q.WorkspaceID, Kind: q.Kind, Affinity: q.Affinity, Labels: q.Labels, Harnesses: q.Harnesses, MachineID: q.MachineID, RequireAffinity: q.Pinned}
 }
 func (p *casePorts) Candidates(ctx context.Context, q kernel.PlacementQuery) ([]kernel.MachineCandidate, error) {
 	rows, e := p.app.control.Fleet.Candidates(ctx, placementQuery(q), p.cfg.Now())
 	var out []kernel.MachineCandidate
 	for _, m := range rows {
-		v := kernel.MachineCandidate{CandidateIdentity: kernel.CandidateIdentity{MachineID: m.ID, InstanceID: m.InstanceID, Revision: m.MetadataVersion}, Online: m.Online, Workspace: true, Runner: m.ScriptExecution, CaseExecutionVersion: m.CaseExecutionVersion, Capacity: m.Capacity, Used: m.Used, Labels: m.CaseLabels}
+		v := kernel.MachineCandidate{CandidateIdentity: kernel.CandidateIdentity{MachineID: m.ID, InstanceID: m.InstanceID, Revision: m.MetadataVersion}, Online: m.Online, Workspace: true, Runner: m.ScriptExecution, CaseExecutionVersion: m.CaseExecutionVersion, Capacity: m.Capacity, Used: m.Used, Labels: m.PlacementLabels()}
 		for _, h := range m.Harnesses {
 			if h.Available {
 				v.Harnesses = append(v.Harnesses, h.ID)
@@ -41,7 +41,7 @@ func unavailableCandidate(err error) error {
 	var prob *contract.Problem
 	if errors.As(err, &prob) {
 		switch prob.Code {
-		case "NO_CAPACITY", "INSTANCE_CHANGED", "NO_ELIGIBLE_ACCOUNT", "ACCOUNT_BUSY":
+		case "SCRIPT_MACHINE_UNAVAILABLE", "NO_CAPACITY", "INSTANCE_CHANGED", "NO_ELIGIBLE_ACCOUNT", "ACCOUNT_BUSY":
 			return kernel.ErrUnavailable
 		}
 	}
@@ -52,15 +52,7 @@ func (p *casePorts) ReserveTx(ctx context.Context, tx pgx.Tx, i kernel.Candidate
 	if e != nil {
 		return kernel.MachineReservation{}, e
 	}
-	n := c.Snapshot.Protocol.Nodes[c.NodeID]
-	v := c.Snapshot.Profiles[c.NodeID]
-	q := fleet.PlacementQuery{Scope: c.Scope.Scope, RunAs: c.RunAs, ProjectID: projectID(c.Scope), WorkspaceID: c.WorkspaceID, Kind: n.Kind, Affinity: c.Affinity, Labels: v.MachineLabels, RequireAffinity: c.Snapshot.Code && c.Affinity != ""}
-	if n.RunOn == "fleet" {
-		q.WorkspaceID = ""
-	}
-	for _, pref := range v.Preferences {
-		q.Harnesses = append(q.Harnesses, pref.HarnessID)
-	}
+	q := placementQuery(kernel.Placement(c))
 	b, e := p.app.control.Fleet.ReserveTx(ctx, tx, q, fleet.Instance{MachineID: i.MachineID, InstanceID: i.InstanceID}, fleet.ExecutionRef{CaseID: r.CaseID, NodeID: r.NodeID, Attempt: r.Attempt, LeaseEpoch: r.LeaseEpoch}, p.cfg.Now())
 	return kernel.MachineReservation{ID: b.ReservationID, MachineID: b.MachineID, InstanceID: b.InstanceID, Generation: r.LeaseEpoch}, unavailableCandidate(e)
 }
@@ -91,24 +83,55 @@ func (p *casePorts) SelectTx(ctx context.Context, tx pgx.Tx, m kernel.MachineRes
 	if e != nil {
 		return out, e
 	}
-	var machine fleet.Machine
-	if e = tx.QueryRow(ctx, "select record->'machine' from aib_cp_machines where id=$1", m.MachineID).Scan(&machine); e != nil {
+	machine, e := caseMachine(ctx, tx, b.Instance)
+	if e != nil {
 		return out, e
 	}
-	var list []resources.Preference
-	for _, v := range prefs {
-		list = append(list, resources.Preference(v))
+	// Reject an unauthorized directory before sending any account credentials.
+	if _, e = caseCwd(ctx, tx, c, machine); e != nil {
+		return out, e
 	}
 	f := p.app.control.Fleet
-	sel, e := p.app.resources.SelectTx(ctx, tx, c.RunAs, list, func(ctx context.Context, tx pgx.Tx, v resources.Preference) (string, error) {
-		_, g, e := f.CaseChoicesTx(ctx, tx, b.Instance, v.HarnessID, v.ModelID, v.Effort)
-		if e != nil || g == 0 {
-			return "", e
+	var list []resources.Preference
+	for _, v := range prefs {
+		// A pool switch can replace the catalog. Only filter known local mismatches here.
+		if v.AccountPoolID == "" && len(prefs) > 1 {
+			_, _, err := f.CaseChoicesTx(ctx, tx, b.Instance, v.HarnessID, v.ModelID, v.Effort)
+			var prob *contract.Problem
+			if errors.As(err, &prob) && prob.Code == "MODEL_UNAVAILABLE" {
+				continue
+			}
+			if err != nil {
+				return out, err
+			}
+		}
+		list = append(list, resources.Preference(v))
+	}
+	if len(list) == 0 {
+		return out, contract.NewProblem(422, "MODEL_UNAVAILABLE", "No requested model or effort is in the current catalog.")
+	}
+	sel, e := p.app.resources.SelectTx(ctx, tx, c.RunAs, projectID(c.Scope), m.MachineID, list, func(ctx context.Context, tx pgx.Tx, v resources.Preference) (string, error) {
+		if v.AccountPoolID == "" {
+			return "local", nil
+		}
+		if !machine.AccountSync {
+			return "", nil
 		}
 		return fleet.AccountVendor(machine, v.HarnessID), nil
 	}, p.cfg.Now())
 	if e != nil {
 		return out, unavailableCandidate(e)
+	}
+	if sel.AccountPoolID == "" {
+		tag, err := tx.Exec(ctx, `UPDATE aib_cp_case_placement SET harness_id=$2,purpose='default' WHERE reservation_id=$1
+ AND NOT EXISTS(SELECT FROM aib_cp_fleet_sync_intents WHERE machine_id=$3 AND harness_id=$2 AND domain='account' AND purpose='default' AND status='pending' AND expires_at>$4)`, m.ID, sel.HarnessID, m.MachineID, p.cfg.Now())
+		if err != nil {
+			return out, err
+		}
+		if tag.RowsAffected() == 0 {
+			return out, kernel.ErrUnavailable
+		}
+		return kernel.AccountSelection{ID: m.ID, Preference: kernel.Preference(sel.Preference)}, nil
 	}
 	id, changes, e := f.BindTx(ctx, tx, b, fleet.AccountRequest{HarnessID: sel.HarnessID, PoolID: sel.AccountPoolID, Purpose: "default", ExpiresAt: p.cfg.Now().Add(time.Minute), Selection: fleet.AccountSelection{AccountID: sel.AccountID, AccountVersion: sel.AccountVersion, Vendor: sel.Vendor, PayloadHash: sel.PayloadHash, Secret: sel.Secret}}, p.cfg.Now())
 	if e != nil {
@@ -136,6 +159,48 @@ func (p *casePorts) BindTx(ctx context.Context, tx pgx.Tx, s kernel.AccountSelec
 	}
 	return kernel.BindingRef{ID: s.ID, Generation: int64(idx)}, nil
 }
+func caseMachine(ctx context.Context, tx pgx.Tx, i fleet.Instance) (fleet.Machine, error) {
+	var m fleet.Machine
+	var cluster string
+	err := tx.QueryRow(ctx, `SELECT record->'machine',coalesce(cluster_id,'') FROM aib_cp_machines WHERE id=$1 AND instance_id=$2 AND NOT revoked FOR UPDATE`, i.MachineID, i.InstanceID).Scan(&m, &cluster)
+	m.ID, m.InstanceID, m.ClusterID = i.MachineID, i.InstanceID, cluster
+	return m, err
+}
+func caseCwd(ctx context.Context, tx pgx.Tx, c kernel.Case, m fleet.Machine) (string, error) {
+	var cwd string
+	var err error
+	switch {
+	case c.WorkspaceID != "":
+		err = tx.QueryRow(ctx, `SELECT path FROM aib_cp_workspaces WHERE id=$1 AND machine_id IN ($2,NULLIF($3,'')) AND project_id=$4 AND ($4<>'' OR owner_id=$5)
+ AND NOT deleted AND NOT needs_rebuild AND status='ready' AND pending_command_id IS NULL
+ AND (worker_machine_id IS NULL OR (worker_machine_id=$2 AND worker_instance_id=$6)) FOR SHARE`, c.WorkspaceID, m.ID, m.ClusterID, projectID(c.Scope), c.RunAs, m.InstanceID).Scan(&cwd)
+	case c.Scope.Scope == "project":
+		err = tx.QueryRow(ctx, `SELECT record->>'cwd' FROM aib_cp_locations WHERE project_id=$1 AND machine_id IN ($2,NULLIF($3,'')) AND record->>'cwd'<>''
+ ORDER BY machine_id=$2 DESC,id LIMIT 1 FOR SHARE`, c.Scope.ID, m.ID, m.ClusterID).Scan(&cwd)
+	case len(m.Roots) > 0:
+		cwd = m.Roots[0]
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	for _, root := range m.Roots {
+		if contract.MachinePathWithin(cwd, root, m.OS == "windows") {
+			return cwd, nil
+		}
+	}
+	return "", contract.NewProblem(422, "no_authorized_cwd", "No authorized workspace, project location or machine root.")
+}
+func reportInstruction(r kernel.ExecutionRef, code bool) string {
+	cmd := `aib case report --summary "<简明结论>"`
+	if code {
+		cmd += " --commit <sha>"
+	}
+	text := fmt.Sprintf("caseId=%s nodeId=%s。", r.CaseID, r.NodeID)
+	if code {
+		text += "请先提交候选 commit。"
+	}
+	return text + "任务完成后必须执行 " + cmd + " 向平台提交结构化报告，再结束回合。"
+}
 func sessionRef(r kernel.ExecutionRef) sessions.CaseExecution {
 	return sessions.CaseExecution{CaseID: r.CaseID, NodeID: r.NodeID, Attempt: r.Attempt, LeaseEpoch: r.LeaseEpoch}
 }
@@ -153,24 +218,20 @@ func (p *casePorts) OpenTx(ctx context.Context, tx pgx.Tx, d kernel.AgentDispatc
 	if e != nil {
 		return out, e
 	}
-	if g == 0 {
+	if opts.ModelID == "" {
 		return out, kernel.ErrUnavailable
 	}
-	var m fleet.Machine
-	if e = tx.QueryRow(ctx, "select record->'machine' from aib_cp_machines where id=$1", d.MachineID).Scan(&m); e != nil {
+	c, e := kernel.Load(ctx, tx, d.CaseID, false)
+	if e != nil {
 		return out, e
 	}
-	var cwd string
-	if d.WorkspaceID != "" {
-		e = tx.QueryRow(ctx, "select path from aib_cp_workspaces where id=$1 and not deleted and status='ready'", d.WorkspaceID).Scan(&cwd)
-		if e != nil {
-			return out, e
-		}
-	} else if len(m.Roots) > 0 {
-		cwd = m.Roots[0]
+	m, e := caseMachine(ctx, tx, b.Instance)
+	if e != nil {
+		return out, e
 	}
-	if cwd == "" {
-		return out, pinnedAsset()
+	cwd, e := caseCwd(ctx, tx, c, m)
+	if e != nil {
+		return out, e
 	}
 	endpoint := m.ControllerURL
 	if endpoint == "" {
@@ -182,7 +243,10 @@ func (p *casePorts) OpenTx(ctx context.Context, tx pgx.Tx, d kernel.AgentDispatc
 			scopes = append(scopes, name)
 		}
 	}
-	s := sessions.Start{InitialInbox: &sessions.InboxEntry{Kind: "message", Text: d.Settings.SystemPrompt + "\n" + d.Objective, SenderUserID: d.RunAs}, ID: d.ExternalID, OwnerID: d.RunAs, ProjectID: projectID(d.Scope), MachineID: d.MachineID, HarnessID: v.HarnessID, WorkspaceID: d.WorkspaceID, Target: sessions.Instance{MachineID: d.MachineID, InstanceID: d.InstanceID}, RuntimeEndpoint: endpoint, Details: sessions.Details{Title: d.CaseID, Cwd: cwd, ModelID: opts.ModelID, ConfigOptions: opts.ConfigOptions, AutomationScopes: &scopes, Worktree: d.Repo != "", CaseBaseCommit: d.StartCommit}, OpenPayload: map[string]any{"cwd": cwd, "title": d.CaseID}}
+	s := sessions.Start{InitialInbox: &sessions.InboxEntry{Kind: "message", Text: d.Settings.SystemPrompt + "\n" + d.Objective + "\n\n" + reportInstruction(d.ExecutionRef, c.Snapshot.Code), SenderUserID: d.RunAs}, ID: d.ExternalID, OwnerID: d.RunAs, ProjectID: projectID(d.Scope), MachineID: d.MachineID, HarnessID: v.HarnessID, WorkspaceID: d.WorkspaceID, Target: sessions.Instance{MachineID: d.MachineID, InstanceID: d.InstanceID}, RuntimeEndpoint: endpoint, Details: sessions.Details{Title: d.CaseID, Cwd: cwd, ModelID: opts.ModelID, ConfigOptions: opts.ConfigOptions, AutomationScopes: &scopes, Worktree: c.Snapshot.Code, CaseBaseCommit: d.StartCommit}, OpenPayload: map[string]any{"cwd": cwd, "title": d.CaseID}}
+	if s.ProjectID != "" {
+		s.OpenPayload["projectId"], s.OpenPayload["scopeCwd"] = s.ProjectID, cwd
+	}
 	if s.Details.Worktree {
 		s.ExpectedWorktreePath = m.WorktreePath(cwd, s.ID, false)
 		s.OpenPayload["locationMode"] = "attached"
@@ -192,7 +256,7 @@ func (p *casePorts) OpenTx(ctx context.Context, tx pgx.Tx, d kernel.AgentDispatc
 			s.OpenPayload["caseCandidate"] = d.Candidate
 		}
 	}
-	x, changes, e := p.app.control.Sessions.OpenTx(ctx, tx, sessions.AgentDispatch{Start: s, Execution: sessionRef(d.ExecutionRef), ReservationID: d.Reservation.ID, CatalogGeneration: g}, p.cfg.Now())
+	x, changes, e := p.app.control.Sessions.OpenTx(ctx, tx, sessions.AgentDispatch{Start: s, Execution: sessionRef(d.ExecutionRef), ReservationID: d.Reservation.ID, LocalAccount: v.AccountPoolID == "", CatalogGeneration: g}, p.cfg.Now())
 	if e != nil {
 		return out, e
 	}
@@ -246,13 +310,16 @@ func (p *casePorts) EnqueueTx(ctx context.Context, tx pgx.Tx, d kernel.ExecDispa
 	if n.RunOn == "workspace" {
 		x.CandidateCommit = d.Commit
 		x.WorktreeSessionID, _, e = worktree(ctx, tx, d.CaseID, d.Attempt)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return out, contract.NewProblem(422, "missing_worktree", "No Case worktree exists for this attempt.")
+		}
 		if e != nil {
 			return out, e
 		}
 	}
 	b, e := p.scripts.EnqueueTx(ctx, tx, x)
 	if e != nil {
-		return out, e
+		return out, unavailableCandidate(e)
 	}
 	pgutil.AfterCommit(ctx, p.scripts.Signal)
 	return kernel.ExecutionBinding{ExecutionRef: d.ExecutionRef, CommandID: b.RunID}, nil

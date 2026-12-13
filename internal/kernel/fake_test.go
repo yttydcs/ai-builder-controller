@@ -42,7 +42,7 @@ func (fake) ResourceTx(_ context.Context, _ pgx.Tx, _ Actor, _ ScopeRef, k strin
 	return k, nil
 }
 
-func (fake) ScriptTx(_ context.Context, _ pgx.Tx, _ Actor, _ ScopeRef, r Ref) (ScriptInfo, error) {
+func (fake) ScriptTx(_ context.Context, _ pgx.Tx, _ Actor, _ ScopeRef, r Ref, _ []string) (ScriptInfo, error) {
 	if r.ID == "load" {
 		return ScriptInfo{Purpose: "scoped_write"}, nil
 	}

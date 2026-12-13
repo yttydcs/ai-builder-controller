@@ -398,7 +398,7 @@ func (s *Store) finishScript(ctx context.Context, tx pgx.Tx, c Case, o ScriptObs
 			return e
 		}
 	}
-	cmd := system(c.ID, "execution_finished", "run:"+r.ExternalID+":finish", Finished{c.NodeID, result, r.ExternalID})
+	cmd := system(c.ID, "execution_finished", "run:"+r.ExternalID+":finish", Finished{NodeID: c.NodeID, Result: result, FinishedRef: r.ExternalID})
 	cmd.Execution = r
 	_, e := s.append(ctx, tx, c, cmd)
 	return e

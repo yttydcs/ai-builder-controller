@@ -16,7 +16,12 @@ import (
 )
 
 //go:embed scripts_schema.sql
-var scriptDDL string
+var baseDDL string
+
+//go:embed script_versions.sql
+var versionsDDL string
+
+var scriptDDL = baseDDL + versionsDDL
 
 const scriptActiveStates = "('starting','running','canceling')"
 
@@ -38,6 +43,8 @@ type Store struct {
 }
 
 type ScriptDetail struct {
+	CasePurpose       string               `json:"casePurpose"`
+	CaseMetrics       []string             `json:"caseMetrics"`
 	ID                string               `json:"id"`
 	Scope             string               `json:"scope"`
 	ProjectID         string               `json:"projectId,omitempty"`
@@ -119,7 +126,7 @@ type ScriptLogChunk struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-const scriptFields = "id,scope,project_id,owner_id,name,description,runtime,exec_mode,code,repo_branch,machine_id,concurrency_policy,max_parallel,timeout_seconds,env_vars,cron_enabled,cron_expr,cron_tz,next_fire_at,authorized_by,on_failure_source_id,version,created_at,updated_at,allowed_scopes,milestones"
+const scriptFields = "id,scope,project_id,owner_id,name,description,runtime,exec_mode,code,repo_branch,machine_id,concurrency_policy,max_parallel,timeout_seconds,env_vars,cron_enabled,cron_expr,cron_tz,next_fire_at,authorized_by,on_failure_source_id,version,created_at,updated_at,allowed_scopes,milestones,case_purpose,case_metrics"
 
 const scriptRunFields = "id,script_id,script_version,project_id,triggered_by_kind,triggered_by_user,trigger_event_id,hop_count,machine_id,worker_machine_id,machine_name,status,exit_code,error_message,commit_sha,input_payload,log_bytes,created_at,started_at,finished_at,owner_id,authorized_by,definition,requested_machine,branch,instance_id,dispatched_at,deadline_at,event_seq,cancel_ack,cancel_reason,log_truncated,payload_sent,allowed_scopes,root_event_id,progress,triggered_by_session_id,queue_priority,scope,case_binding"
 
@@ -128,7 +135,7 @@ var runMetadataFields = strings.Replace(strings.Replace(scriptRunFields, ",input
 func scanScript(row pgx.Row) (d ScriptDetail, err error) {
 	err = row.Scan(&d.ID, &d.Scope, &d.ProjectID, &d.OwnerID, &d.Name, &d.Description, &d.Runtime, &d.ExecMode, &d.Code, &d.RepoBranch, &d.MachineID,
 		&d.ConcurrencyPolicy, &d.MaxParallel, &d.TimeoutSeconds, &d.EnvVars, &d.CronEnabled, &d.CronExpr, &d.CronTZ, &d.NextFireAt, &d.AuthorizedBy,
-		&d.OnFailureSourceID, &d.Version, &d.CreatedAt, &d.UpdatedAt, &d.allowedScopes, &d.Milestones)
+		&d.OnFailureSourceID, &d.Version, &d.CreatedAt, &d.UpdatedAt, &d.allowedScopes, &d.Milestones, &d.CasePurpose, &d.CaseMetrics)
 	return
 }
 

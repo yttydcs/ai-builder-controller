@@ -14,13 +14,21 @@ import (
 
 var ErrUnavailable = errors.New("candidate no longer available")
 
-func placement(c Case) PlacementQuery {
+func Placement(c Case) PlacementQuery {
 	p := c.Snapshot
 	n := p.Protocol.Nodes[c.NodeID]
 	v := p.Profiles[c.NodeID]
-	q := PlacementQuery{c.Scope, c.RunAs, c.WorkspaceID, p.Repo, n.Kind, c.Affinity, v.MachineLabels, nil, p.Code && c.Affinity != ""}
+	q := PlacementQuery{Scope: c.Scope, RunAs: c.RunAs, WorkspaceID: c.WorkspaceID, Repo: p.Repo, Kind: n.Kind,
+		MachineID: p.Scripts[c.NodeID].MachineID, Labels: v.MachineLabels}
+	if p.Code && n.RunOn != "fleet" {
+		q.Affinity = c.Affinity
+		q.Pinned = c.Affinity != ""
+	}
 	for _, pref := range v.Preferences {
 		q.Harnesses = append(q.Harnesses, pref.HarnessID)
+	}
+	if n.Kind == "exec" {
+		q.Labels = n.MachineLabels
 	}
 	if n.RunOn == "fleet" {
 		q.WorkspaceID = ""
@@ -32,8 +40,11 @@ func placement(c Case) PlacementQuery {
 func Rank(q PlacementQuery, all []MachineCandidate) ([]MachineCandidate, string) {
 	out := []MachineCandidate{}
 	reason := "no_eligible_machine"
+	if q.Scope.Scope == "project" && len(all) == 0 {
+		reason = "no_matching_project_location_or_machine"
+	}
 	for _, m := range all {
-		if !m.Online || m.CaseExecutionVersion < 1 || m.InstanceID == "" || !subset(q.Labels, m.Labels) || q.WorkspaceID != "" && !m.Workspace || q.Pinned && q.Affinity != m.MachineID || q.Kind == "exec" && !m.Runner || q.Kind == "agent" && !slices.ContainsFunc(q.Harnesses, func(h string) bool { return slices.Contains(m.Harnesses, h) }) {
+		if q.MachineID != "" && q.MachineID != m.MachineID || !m.Online || m.CaseExecutionVersion < 1 || m.InstanceID == "" || !subset(q.Labels, m.Labels) || q.WorkspaceID != "" && !m.Workspace || q.Pinned && q.Affinity != m.MachineID || q.Kind == "exec" && !m.Runner || q.Kind == "agent" && !slices.ContainsFunc(q.Harnesses, func(h string) bool { return slices.Contains(m.Harnesses, h) }) {
 			continue
 		}
 		if m.Capacity <= m.Used {
@@ -67,7 +78,7 @@ func (s *Store) Step(ctx context.Context, id string) error {
 	}
 	var machines []MachineCandidate
 	if c.Status == "queued" && c.Snapshot.Protocol.Nodes[c.NodeID].Kind != "gate" {
-		machines, e = s.Fleet.Candidates(ctx, placement(c))
+		machines, e = s.Fleet.Candidates(ctx, Placement(c))
 		if e != nil {
 			return e
 		}
@@ -125,7 +136,7 @@ func (s *Store) StepTx(ctx context.Context, tx pgx.Tx, snapshot Case, machines [
 			return blockError(err, send)
 		}
 	} else {
-		info, err := s.Assets.ScriptTx(ctx, tx, a, c.Scope, *n.Script)
+		info, err := s.Assets.ScriptTx(ctx, tx, a, c.Scope, *n.Script, n.MachineLabels)
 		if err != nil {
 			return blockError(err, send)
 		}
@@ -133,7 +144,7 @@ func (s *Store) StepTx(ctx context.Context, tx pgx.Tx, snapshot Case, machines [
 			return send("blocked", Reason{"PINNED_ASSET_UNAVAILABLE"})
 		}
 	}
-	options, reason := Rank(placement(c), machines)
+	options, reason := Rank(Placement(c), machines)
 	for _, m := range options {
 		reason = "no_capacity"
 		err := pgx.BeginFunc(ctx, tx, func(t pgx.Tx) error {
@@ -197,7 +208,10 @@ func (s *Store) StepTx(ctx context.Context, tx pgx.Tx, snapshot Case, machines [
 			return addEffect(ctx, t, cur, "script", binding)
 		})
 		if !errors.Is(err, ErrUnavailable) {
-			return err
+			if err != nil {
+				return blockError(err, send)
+			}
+			return nil
 		}
 		if reason == "resource_busy" {
 			break

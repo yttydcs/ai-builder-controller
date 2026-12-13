@@ -153,7 +153,7 @@ func TestReduceGolden(t *testing.T) {
 						emit("candidate_pinned", Candidate{head, state.LastSeq})
 					}
 					if n.Kind == "agent" {
-						emit("execution_finished", Finished{id, "reported", id})
+						emit("execution_finished", Finished{NodeID: id, Result: "reported", FinishedRef: id})
 					} else {
 						fact("script_exit", ScriptExit{n.Script.ID, 1, id, 0})
 						if id == "probe" {
@@ -169,7 +169,7 @@ func TestReduceGolden(t *testing.T) {
 							}
 							fact("artifact", Artifact{name, "asset", 1, digest(nil), 10, id})
 						}
-						emit("execution_finished", Finished{id, "ok", id})
+						emit("execution_finished", Finished{NodeID: id, Result: "ok", FinishedRef: id})
 					}
 				}
 			}
@@ -286,5 +286,44 @@ func TestCodeObservationCompletesRoot(t *testing.T) {
 	check(t, err)
 	if done.Status != "succeeded" || done.CompletionReason != "completed" || done.Candidate != candidateHead || done.IntegrationBranch != s.IntegrationBranch || done.NextDueAt != nil {
 		t.Fatal(done)
+	}
+}
+
+func TestCaseGraphBoundaries(t *testing.T) {
+	p := Templates()[0]
+	delete(p.Nodes, "verify")
+	p.Nodes["implement"].Next["reported"] = "accept"
+	accept := p.Nodes["accept"]
+	accept.Checks = accept.Checks[1:]
+	p.Nodes["accept"] = accept
+	check(t, graph(ProtocolSnapshot{Protocol: p, Code: true}))
+	p.Nodes["review"].Next["reject"] = "$succeeded"
+	if graph(ProtocolSnapshot{Protocol: p, Code: true}) == nil {
+		t.Fatal("reject succeeded")
+	}
+	p.Nodes["review"].Next["reject"] = "$failed"
+	p.Nodes["accept"].Next["pass"] = "$succeeded"
+	delete(p.Nodes, "review")
+	if graph(ProtocolSnapshot{Protocol: p, Code: true}) == nil {
+		t.Fatal("missing approval")
+	}
+	n := Templates()[0].Nodes["verify"]
+	n.Next["ok"] = "$succeeded"
+	p.Nodes = map[string]Node{"verify": n}
+	p.Entry = "verify"
+	if ValidateProtocol(p) == nil {
+		t.Fatal("workspace without worktree")
+	}
+	n.RunOn = "fleet"
+	n.MachineLabels = []string{"os:linux"}
+	p.Nodes["verify"] = n
+	if graph(ProtocolSnapshot{Protocol: p, Scripts: map[string]ScriptInfo{"verify": {Purpose: "scoped_write"}}}) == nil {
+		t.Fatal("unapproved scoped write")
+	}
+	c := Case{Snapshot: ProtocolSnapshot{Protocol: p, Code: true, Scripts: map[string]ScriptInfo{"verify": {MachineID: "fixed"}}}}
+	c.NodeID, c.Affinity, c.WorkspaceID = "verify", "worktree", "ws"
+	q := Placement(c)
+	if q.Pinned || q.Affinity != "" || q.MachineID != "fixed" || q.WorkspaceID != "" || !slices.Equal(q.Labels, n.MachineLabels) {
+		t.Fatal(q)
 	}
 }

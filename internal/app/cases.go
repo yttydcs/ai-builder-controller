@@ -11,6 +11,7 @@ import (
 	"github.com/ai-builder/controller/internal/api/kernelhttp"
 	"github.com/ai-builder/controller/internal/capabilities/scripts"
 	"github.com/ai-builder/controller/internal/contract"
+	"github.com/ai-builder/controller/internal/control/fleet"
 	"github.com/ai-builder/controller/internal/control/sessions"
 	"github.com/ai-builder/controller/internal/kernel"
 
@@ -206,7 +207,7 @@ func (p *casePorts) WorkspaceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, 
 	var repo string
 	e := tx.QueryRow(ctx, `select id from aib_cp_workspaces where id=$1 and project_id=$2 and ($2<>'' or owner_id=$3) and not deleted and not needs_rebuild and status='ready'`, id, projectID(s), a.UserID).Scan(&repo)
 	if errors.Is(e, pgx.ErrNoRows) {
-		e = pinnedAsset()
+		e = contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Workspace "+id+" is missing, unauthorized or not ready.")
 	}
 	return repo, e
 }
@@ -231,25 +232,48 @@ func (p *casePorts) RegularBlob(ctx context.Context, tx pgx.Tx, a kernel.Actor, 
 func (p *casePorts) ResourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, key string) (string, error) {
 	return s.Scope + ":" + s.ID + ":" + key, nil
 }
-func (p *casePorts) ScriptTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, r kernel.Ref) (kernel.ScriptInfo, error) {
+func (p *casePorts) ScriptTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, r kernel.Ref, labels []string) (kernel.ScriptInfo, error) {
 	var info kernel.ScriptInfo
-	e := tx.QueryRow(ctx, `select x.purpose from aib_script_case_approvals x join aib_scripts d on d.id=x.script_id and d.version=x.version and d.owner_id=x.approved_by where d.id=$1 and d.version=$2 and d.scope=$3 and d.project_id=$4 and ($3<>'personal' or d.owner_id=$5)`, r.ID, r.Version, s.Scope, projectID(s), a.UserID).Scan(&info.Purpose)
+	var policy string
+	e := tx.QueryRow(ctx, `select x.case_purpose,x.machine_id,x.exec_mode,x.runtime,x.concurrency_policy from aib_script_versions x join aib_scripts d on d.id=x.script_id
+ where d.id=$1 and x.version=$2 and d.scope=$3 and d.project_id=$4 and ($3<>'personal' or d.owner_id=$5)`, r.ID, r.Version, s.Scope, projectID(s), a.UserID).Scan(&info.Purpose, &info.MachineID, &info.ExecMode, &info.Runtime, &policy)
 	if errors.Is(e, pgx.ErrNoRows) {
-		e = pinnedAsset()
+		return info, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Script "+r.ID+" version missing or outside this scope.")
 	}
-	return info, e
+	if e != nil {
+		return info, e
+	}
+	if info.Purpose == "" {
+		return info, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Set casePurpose on script "+r.ID+" to enable Case execution.")
+	}
+	if policy == "cancel_previous" {
+		return info, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Case scripts require queue or parallel concurrency.")
+	}
+	if info.MachineID != "" {
+		machines, err := fleet.PlacementInventoryTx(ctx, tx, fleet.PlacementQuery{Scope: s.Scope, RunAs: a.UserID, ProjectID: projectID(s), MachineID: info.MachineID}, p.cfg.Now())
+		if err != nil {
+			return info, err
+		}
+		if len(machines) == 0 || !machines[0].ScriptExecution || machines[0].CaseExecutionVersion < 1 || !machines[0].MatchesLabels(labels) {
+			return info, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Script machine "+info.MachineID+" is outside scope, lacks Case execution or does not match machineLabels.")
+		}
+	}
+	return info, nil
 }
 func (p *casePorts) CheckProfileTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, v kernel.Settings) error {
 	if len(v.Skills)+len(v.MCP) > 0 {
-		return pinnedAsset()
+		return contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Agent Case does not support skills or MCP. Remove these references.")
 	}
 	for _, pref := range v.Preferences {
+		if pref.AccountPoolID == "" {
+			continue
+		}
 		var ok bool
-		if err := tx.QueryRow(ctx, "select exists(select 1 from aib_res_account_pools where id=$1 and record->>'ownerId'=$2)", pref.AccountPoolID, a.UserID).Scan(&ok); err != nil {
+		if err := tx.QueryRow(ctx, "select exists(select 1 from aib_res_account_pools where id=$1 and (record->>'ownerId'=$2 or exists(select from aib_cp_projects p where p.id=$3 and p.record#>>ARRAY['accountPoolIds',aib_res_account_pools.record->>'provider']=$1)))", pref.AccountPoolID, a.UserID, projectID(s)).Scan(&ok); err != nil {
 			return err
 		}
 		if !ok {
-			return pinnedAsset()
+			return contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Account pool "+pref.AccountPoolID+" is missing or not authorized for this user or project.")
 		}
 	}
 	return nil

@@ -258,7 +258,7 @@ func (s *Store) compile(ctx context.Context, tx pgx.Tx, a Actor, c candidate, id
 			}
 			if p.Autonomy == "L0" {
 				for _, ref := range v.AllowedScripts {
-					info, err := s.Assets.ScriptTx(ctx, tx, a, c.Scope, ref)
+					info, err := s.Assets.ScriptTx(ctx, tx, a, c.Scope, ref, nil)
 					if err != nil {
 						return snap, err
 					}
@@ -273,15 +273,26 @@ func (s *Store) compile(ctx context.Context, tx pgx.Tx, a Actor, c candidate, id
 			if strings.HasPrefix(n.Script.ID, "slot-") {
 				return snap, bad("Unbound script slot")
 			}
-			info, e := s.Assets.ScriptTx(ctx, tx, a, c.Scope, *n.Script)
+			info, e := s.Assets.ScriptTx(ctx, tx, a, c.Scope, *n.Script, n.MachineLabels)
 			if e != nil {
 				return snap, e
 			}
 			if !slices.Contains([]string{"read_only", "isolated_write", "scoped_write"}, info.Purpose) || p.Autonomy == "L0" && info.Purpose != "read_only" || info.Purpose == "isolated_write" && n.RunOn != "workspace" {
 				return snap, bad("Invalid script purpose")
 			}
+			if n.RunOn == "fleet" && info.ExecMode == "repo" {
+				return snap, bad("Fleet exec " + k + " requires an inline script")
+			}
 			snap.Scripts[k] = info
 			snap.Code = snap.Code || info.Purpose == "isolated_write"
+		}
+	}
+	if !snap.Code {
+		for _, key := range sorted(p.Nodes) {
+			n := p.Nodes[key]
+			if n.RunOn == "workspace" {
+				return snap, bad("Workspace exec " + key + " requires a code worktree and candidate commit")
+			}
 		}
 	}
 	if snap.Code {
@@ -299,7 +310,7 @@ func (s *Store) compile(ctx context.Context, tx pgx.Tx, a Actor, c candidate, id
 	return snap, graph(snap)
 }
 
-func (s *Store) check(ctx context.Context, tx pgx.Tx, a Actor, c candidate) error {
+func (s *Store) check(ctx context.Context, tx pgx.Tx, a Actor, c candidate, summary *SummaryCard) error {
 	for _, v := range c.Profiles {
 		if v.Scope != c.Scope {
 			return bad("Profile scope mismatch")
@@ -308,9 +319,24 @@ func (s *Store) check(ctx context.Context, tx pgx.Tx, a Actor, c candidate) erro
 			return e
 		}
 	}
-	for id := range c.Protocols {
-		if _, e := s.compile(ctx, tx, a, c, id, nil); e != nil {
+	for _, id := range sorted(c.Protocols) {
+		snap, e := s.compile(ctx, tx, a, c, id, nil)
+		if e != nil {
 			return e
+		}
+		if summary != nil {
+			summary.Effects = append(summary.Effects, fmt.Sprintf("%s 执行级别 %s，每小时最多唤醒 %d 次，requiresCode=%t requiresWorkspace=%t", id, snap.Protocol.Autonomy, snap.Protocol.WakeBudgetPerHour, snap.Code, snap.Code))
+			for _, key := range sorted(snap.Protocol.Nodes) {
+				n := snap.Protocol.Nodes[key]
+				if n.Kind == "exec" {
+					v := snap.Scripts[key]
+					summary.Effects = append(summary.Effects, fmt.Sprintf("%s/%s %s@%d %s %s machine=%s labels=%v", id, key, n.Script.ID, n.Script.Version, v.Purpose, n.RunOn, v.MachineID, n.MachineLabels))
+				}
+				if n.Kind == "agent" {
+					v := snap.Profiles[key]
+					summary.Effects = append(summary.Effects, fmt.Sprintf("%s/%s agent labels=%v preferences=%s", id, key, v.MachineLabels, raw(v.Preferences)))
+				}
+			}
 		}
 	}
 	for _, id := range sorted(c.Manifest.Routes) {
@@ -474,12 +500,8 @@ func (s *Store) build(ctx context.Context, tx pgx.Tx, a Actor, in DraftInput) (c
 		c.Manifest.Routes[route.ID] = v
 		sum.Triggers = append(sum.Triggers, fmt.Sprintf("%s，%d 个来源，%d 个目标", route.Name, len(route.Sources), len(route.Targets)))
 	}
-	if e = s.check(ctx, tx, a, c); e != nil {
+	if e = s.check(ctx, tx, a, c, &sum); e != nil {
 		return c, sum, e
-	}
-	for _, id := range slices.Sorted(maps.Keys(c.Protocols)) {
-		p := c.Protocols[id]
-		sum.Effects = append(sum.Effects, fmt.Sprintf("%s 执行级别 %s，每小时最多唤醒 %d 次", id, p.Autonomy, p.WakeBudgetPerHour))
 	}
 	return c, sum, nil
 }

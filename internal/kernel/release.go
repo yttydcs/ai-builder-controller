@@ -111,7 +111,7 @@ func (s *Store) DecideDraftTx(ctx context.Context, tx pgx.Tx, a Actor, in DraftD
 	var release *int64
 	switch in.OptionID {
 	case "approve":
-		if e = s.check(ctx, tx, a, c); e != nil {
+		if e = s.check(ctx, tx, a, c, nil); e != nil {
 			return out, e
 		}
 		out, e = s.publish(ctx, tx, a, c, nil)
@@ -155,7 +155,7 @@ func (s *Store) RollbackTx(ctx context.Context, tx pgx.Tx, a Actor, in RollbackI
 	if e != nil {
 		return out, e
 	}
-	if e = s.check(ctx, tx, a, c); e != nil {
+	if e = s.check(ctx, tx, a, c, nil); e != nil {
 		return out, e
 	}
 	c.BaseVersion = v
@@ -164,7 +164,7 @@ func (s *Store) RollbackTx(ctx context.Context, tx pgx.Tx, a Actor, in RollbackI
 
 func (s *Store) Discover(ctx context.Context, a Actor, in DiscoverInput) (Inventory, error) {
 	r := in.Scope
-	out := Inventory{Scope: r, Items: []InventoryItem{}, DisabledKinds: []string{}}
+	out := Inventory{Scope: r, Items: []InventoryItem{}, DisabledKinds: []string{"skills", "mcp"}}
 	err := s.read(ctx, func(tx pgx.Tx) error {
 		if a.Runtime && !a.AutomationConfig {
 			return forbidden()
@@ -204,9 +204,25 @@ func (s *Store) Discover(ctx context.Context, a Actor, in DiscoverInput) (Invent
 				if in.Kind == "profiles" {
 					name = c.Profiles[id].Name
 				}
-				out.Items = append(out.Items, InventoryItem{id, name, ids[id], object{}})
+				attrs := object{}
+				if in.Kind == "protocols" {
+					protocol := c.Protocols[id]
+					code := false
+					for _, n := range protocol.Nodes {
+						if n.Kind == "agent" {
+							settings, err := ResolveSettings(c.Profiles[n.Profile.ID].Defaults, n.Override)
+							if err != nil {
+								return err
+							}
+							code = code || settings.CanWriteCode
+						}
+						code = code || n.RunOn == "workspace"
+					}
+					attrs = object{"autonomy": protocol.Autonomy, "requiresCode": code, "requiresWorkspace": code}
+				}
+				out.Items = append(out.Items, InventoryItem{id, name, ids[id], attrs})
 			}
-		case "machines", "harnesses", "accountPools", "scripts", "skills", "mcp", "knowledge", "tables", "storage", "channels", "projects", "":
+		case "machines", "harnesses", "models", "workspaces", "account_pools", "accountPools", "scripts", "skills", "mcp", "knowledge", "tables", "storage", "channels", "projects", "":
 			out, e = s.Inventory.DiscoverTx(ctx, tx, a, in)
 		default:
 			return invalid("Unknown discovery kind")

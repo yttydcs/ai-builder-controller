@@ -3,11 +3,13 @@ package scripts
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -36,6 +38,8 @@ type scriptEnvInput struct {
 }
 
 type Input struct {
+	CasePurpose       *string               `json:"casePurpose,omitempty"`
+	CaseMetrics       *[]string             `json:"caseMetrics,omitempty"`
 	Scope             string                `json:"scope,omitempty"`
 	ProjectID         string                `json:"projectId,omitempty"`
 	Name              *string               `json:"name,omitempty"`
@@ -129,6 +133,18 @@ func (s *Store) scriptEnvironment(owner string, existing []Env, entries []script
 		if entry.IsSecret {
 			item.Value = nil
 			if entry.Value != nil && *entry.Value != "" {
+				// Reuse identical secret ciphertext so a fresh nonce cannot bump the version.
+				prior := old[entry.Name]
+				if prior.SecretOwner == owner && len(prior.SecretValueSealed) > 0 {
+					value, err := s.control.Unseal(prior.SecretValueSealed)
+					if err != nil {
+						return nil, err
+					}
+					if subtle.ConstantTimeCompare(value, []byte(*entry.Value)) == 1 {
+						result = append(result, prior)
+						continue
+					}
+				}
 				sealed, err := s.control.Seal([]byte(*entry.Value))
 				if err != nil {
 					return nil, err
@@ -169,7 +185,7 @@ func (s *Store) saveScript(ctx context.Context, a Actor, id string, in Input) (i
 	now := s.now().UTC()
 	create := id == ""
 	d := ScriptDetail{OwnerID: a.UserID, ProjectID: in.ProjectID, AuthorizedBy: a.UserID, ExecMode: "inline", ConcurrencyPolicy: "queue",
-		MaxParallel: 4, TimeoutSeconds: 300, EnvVars: []Env{}, Milestones: []ScriptMilestoneDef{}, CronTZ: "Asia/Shanghai", Version: 1, CreatedAt: now}
+		MaxParallel: 4, TimeoutSeconds: 300, CaseMetrics: []string{}, EnvVars: []Env{}, Milestones: []ScriptMilestoneDef{}, CronTZ: "Asia/Shanghai", Version: 1, CreatedAt: now}
 	if create {
 		d.Scope, err = messageScope(in.Scope, in.ProjectID)
 		if err != nil {
@@ -199,13 +215,28 @@ func (s *Store) saveScript(ctx context.Context, a Actor, id string, in Input) (i
 		if in.ExpectedVersion != nil && *in.ExpectedVersion != d.Version {
 			return 0, nil, problem(409, "SCRIPT_CHANGED", "Reload the script before editing it.")
 		}
-		d.Version++
 	}
-	executionEdit := create || in.Runtime != nil || in.ExecMode != nil || in.Code != nil || in.MachineID != nil || in.EnvVars != nil ||
+	prior := d
+	executionEdit := create || in.CasePurpose != nil || in.CaseMetrics != nil || in.Runtime != nil || in.ExecMode != nil || in.Code != nil || in.MachineID != nil || in.EnvVars != nil ||
 		in.RepoBranch != nil || in.TimeoutSeconds != nil || in.ConcurrencyPolicy != nil || in.MaxParallel != nil
 	scheduleEdit := in.CronEnabled != nil || in.CronExpr != nil || in.CronTZ != nil || in.OnFailureSourceID != nil
 	if !create && (executionEdit || scheduleEdit) && !a.Edit(d) {
 		return 0, nil, scriptForbidden()
+	}
+	AssignScriptField(&d.CasePurpose, in.CasePurpose)
+	if !slices.Contains([]string{"", "read_only", "isolated_write", "scoped_write"}, d.CasePurpose) {
+		return 0, nil, invalid("Invalid casePurpose.")
+	}
+	if in.CaseMetrics != nil {
+		d.CaseMetrics = *in.CaseMetrics
+		if len(d.CaseMetrics) > 32 {
+			return 0, nil, invalid("At most 32 caseMetrics are allowed.")
+		}
+		for i, name := range d.CaseMetrics {
+			if !safeID(name) || slices.Contains(d.CaseMetrics[:i], name) {
+				return 0, nil, invalid("Use distinct valid metric IDs.")
+			}
+		}
 	}
 	AssignScriptField(&d.Name, in.Name)
 	AssignScriptField(&d.Description, in.Description)
@@ -280,18 +311,29 @@ func (s *Store) saveScript(ctx context.Context, a Actor, id string, in Input) (i
 	if !d.CronEnabled {
 		d.NextFireAt = nil
 	}
+	changed := create || prior.Runtime != d.Runtime || prior.ExecMode != d.ExecMode || prior.Code != d.Code ||
+		prior.RepoBranch != d.RepoBranch || prior.MachineID != d.MachineID || prior.ConcurrencyPolicy != d.ConcurrencyPolicy ||
+		prior.TimeoutSeconds != d.TimeoutSeconds || !reflect.DeepEqual(prior.EnvVars, d.EnvVars) ||
+		prior.CasePurpose != d.CasePurpose || !slices.Equal(prior.CaseMetrics, d.CaseMetrics)
+	if changed && !create {
+		d.Version++
+	}
 	d.UpdatedAt = now
 	_, err = tx.Exec(ctx, `INSERT INTO aib_scripts (`+scriptFields+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,runtime=excluded.runtime,
 		exec_mode=excluded.exec_mode,code=excluded.code,repo_branch=excluded.repo_branch,machine_id=excluded.machine_id,
 		concurrency_policy=excluded.concurrency_policy,max_parallel=excluded.max_parallel,timeout_seconds=excluded.timeout_seconds,
 		env_vars=excluded.env_vars,cron_enabled=excluded.cron_enabled,cron_expr=excluded.cron_expr,cron_tz=excluded.cron_tz,
 		next_fire_at=excluded.next_fire_at,authorized_by=excluded.authorized_by,on_failure_source_id=excluded.on_failure_source_id,
-		version=excluded.version,updated_at=excluded.updated_at,allowed_scopes=excluded.allowed_scopes,milestones=excluded.milestones`,
+		version=excluded.version,updated_at=excluded.updated_at,allowed_scopes=excluded.allowed_scopes,milestones=excluded.milestones,case_purpose=excluded.case_purpose,case_metrics=excluded.case_metrics`,
 		d.ID, d.Scope, d.ProjectID, d.OwnerID, d.Name, d.Description, d.Runtime, d.ExecMode, d.Code, d.RepoBranch, d.MachineID,
 		d.ConcurrencyPolicy, d.MaxParallel, d.TimeoutSeconds, d.EnvVars, d.CronEnabled, d.CronExpr, d.CronTZ, d.NextFireAt, d.AuthorizedBy,
-		d.OnFailureSourceID, d.Version, d.CreatedAt, d.UpdatedAt, d.allowedScopes, d.Milestones)
+		d.OnFailureSourceID, d.Version, d.CreatedAt, d.UpdatedAt, d.allowedScopes, d.Milestones, d.CasePurpose, d.CaseMetrics)
+	if err == nil && changed {
+		_, err = tx.Exec(ctx, `INSERT INTO aib_script_versions(script_id,version,runtime,exec_mode,code,repo_branch,machine_id,concurrency_policy,timeout_seconds,env_vars,case_purpose,case_metrics,authorized_by,created_at)
+ SELECT id,version,runtime,exec_mode,code,repo_branch,machine_id,concurrency_policy,timeout_seconds,env_vars,case_purpose,case_metrics,authorized_by,updated_at FROM aib_scripts WHERE id=$1`, d.ID)
+	}
 	if err != nil {
 		return 0, nil, err
 	}

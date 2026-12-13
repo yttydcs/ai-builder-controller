@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS aib_scripts (
     repo_branch TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT '',
     concurrency_policy TEXT NOT NULL DEFAULT 'queue', max_parallel INT NOT NULL DEFAULT 4,
     timeout_seconds INT NOT NULL DEFAULT 300, env_vars JSONB NOT NULL DEFAULT '[]',
+    case_purpose TEXT NOT NULL DEFAULT '', case_metrics TEXT[] NOT NULL DEFAULT '{}',
     cron_enabled BOOLEAN NOT NULL DEFAULT FALSE, cron_expr TEXT NOT NULL DEFAULT '',
     cron_tz TEXT NOT NULL DEFAULT 'Asia/Shanghai', next_fire_at TIMESTAMPTZ,
     authorized_by TEXT NOT NULL, on_failure_source_id TEXT NOT NULL DEFAULT '',
@@ -42,9 +43,3 @@ CREATE TABLE IF NOT EXISTS aib_script_run_logs (
 CREATE INDEX IF NOT EXISTS aib_script_runs_queued_priority ON aib_script_runs(script_id,queue_priority DESC,enqueue_seq) WHERE status='queued';
 
 ALTER TABLE aib_script_runs ADD COLUMN IF NOT EXISTS case_binding jsonb;
-CREATE TABLE IF NOT EXISTS aib_script_case_approvals (
- script_id text NOT NULL, version bigint NOT NULL CHECK(version>0),
- purpose text NOT NULL CHECK(purpose IN ('read_only','isolated_write','scoped_write')),
- metrics text[] NOT NULL, approved_by text NOT NULL,
- PRIMARY KEY(script_id,version)
-);

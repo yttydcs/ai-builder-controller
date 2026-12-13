@@ -186,7 +186,14 @@ func (s *Store) AdvanceScripts(ctx context.Context, rt Runtime) error {
 		if byScript[r.ScriptID] >= limit || bulk && limit > 1 && bulkByScript[r.ScriptID] >= limit-1 {
 			continue
 		}
-		logical, worker := rt.Pick(def, r, bulk)
+		var logical, worker *Executor
+		if b := r.binding; b != nil {
+			// Case placement already selected and authorized the concrete worker.
+			worker = &Executor{ID: b.MachineID, Instance: b.InstanceID}
+			logical = worker
+		} else {
+			logical, worker = rt.Pick(def, r, bulk)
+		}
 		if logical == nil {
 			continue
 		}
@@ -200,9 +207,6 @@ func (s *Store) AdvanceScripts(ctx context.Context, rt Runtime) error {
 			continue
 		}
 		deadline := now.Add(time.Duration(def.TimeoutSeconds) * time.Second)
-		if r.binding != nil && (worker.ID != r.binding.MachineID || worker.Instance != r.binding.InstanceID) {
-			continue
-		}
 		dispatched := false
 		err := pgx.BeginFunc(ctx, d.pg, func(tx pgx.Tx) error {
 			var capacity int
@@ -316,7 +320,7 @@ func (s *Store) SettleDeletedWorkerScripts(ctx context.Context, rt Runtime, work
 func (s *Store) SuspendMemberScripts(ctx context.Context, project, user string, machines []string) error {
 	var canceled ScriptCanceledRuns
 	err := pgx.BeginFunc(ctx, s.pg, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "UPDATE aib_scripts SET cron_enabled=false,next_fire_at=NULL,version=version+1,updated_at=$3 WHERE project_id=$1 AND authorized_by=$2 AND cron_enabled", project, user, s.now().UTC()); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE aib_scripts SET cron_enabled=false,next_fire_at=NULL,updated_at=$3 WHERE project_id=$1 AND authorized_by=$2 AND cron_enabled", project, user, s.now().UTC()); err != nil {
 			return err
 		}
 		return s.CancelScripts(ctx, tx, &canceled, "project_id=$2 AND (triggered_by_user=$3 OR authorized_by=$3 OR machine_id=ANY($4) OR requested_machine=ANY($4))",
