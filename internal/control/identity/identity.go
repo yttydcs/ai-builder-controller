@@ -121,7 +121,8 @@ func (r *Repository) Register(ctx context.Context, input AccountInput, invitatio
 		if err := insertUser(ctx, tx, user, hash, now); err != nil {
 			return err
 		}
-		return acceptInvite(ctx, tx, user.ID, user.Email, tokenHash(invitationSecret), now)
+		_, err := acceptInvite(ctx, tx, user.ID, user.Email, tokenHash(invitationSecret), now)
+		return err
 	})
 	if err != nil {
 		return User{}, err

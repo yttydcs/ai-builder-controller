@@ -157,12 +157,23 @@ func scopeWrite(ctx context.Context, tx pgx.Tx, id string, authorize Authorize) 
 }
 
 func (r *Repository) Create(ctx context.Context, w Record, authorize Authorize, now time.Time) (Record, error) {
+	return r.create(ctx, w, authorize, now, "provisioning")
+}
+
+func (r *Repository) CreateLocation(ctx context.Context, w Record, authorize Authorize, now time.Time) (Record, error) {
+	if len(w.BootstrapManifest) > 0 {
+		return r.Create(ctx, w, authorize, now)
+	}
+	return r.create(ctx, w, authorize, now, "ready")
+}
+
+func (r *Repository) create(ctx context.Context, w Record, authorize Authorize, now time.Time, status string) (Record, error) {
 	if !contract.EntityID(w.ID).Valid() || !contract.EntityID(w.OwnerID).Valid() || !contract.EntityID(w.MachineID).Valid() ||
 		w.Name == "" || len(w.Name) > 128 || w.Path == "" || w.Kind != "main" && w.Kind != "branch" ||
 		w.Kind == "branch" && (w.ParentWorkspaceID == "" || !validBranch(w.BranchName)) {
 		return Record{}, invalid("Invalid workspace identity, directory or branch.")
 	}
-	w.Status, w.Version, w.IsPersonal, w.CreatedAt, w.UpdatedAt = "provisioning", 1, w.ProjectID == "", now, now
+	w.Status, w.Version, w.IsPersonal, w.CreatedAt, w.UpdatedAt = status, 1, w.ProjectID == "", now, now
 	w.Repos, w.ActiveSessions = []RepoSnapshot{}, []SessionRef{}
 	w.NeedsRebuild, w.HasGit, w.Error = false, false, ""
 	w.PendingCommandID, w.WorkerMachineID, w.WorkerInstanceID = "", "", ""

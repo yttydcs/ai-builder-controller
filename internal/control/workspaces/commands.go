@@ -62,6 +62,50 @@ func lockNode(ctx context.Context, tx pgx.Tx, node Node) (cluster string, window
 	return
 }
 
+func checkDelete(ctx context.Context, tx pgx.Tx, id string) error {
+	var inUse, hasChild bool
+	err := tx.QueryRow(ctx, `SELECT
+                EXISTS(SELECT 1 FROM aib_cp_sessions WHERE workspace_id=$1 AND archived_at IS NULL
+                    AND status NOT IN ('closed','error','interrupted')),
+                EXISTS(SELECT 1 FROM aib_cp_workspaces WHERE parent_workspace_id=$1 AND NOT deleted)`, id).
+		Scan(&inUse, &hasChild)
+	if err != nil {
+		return err
+	}
+	if hasChild {
+		return conflict("WORKSPACE_HAS_CHILDREN", "Delete child workspaces before their origin.")
+	}
+	if inUse {
+		return conflict("WORKSPACE_IN_USE", "Close active sessions before deleting the workspace.")
+	}
+	return nil
+}
+
+func (r *Repository) DeleteMain(ctx context.Context, id string, authorize Authorize, now time.Time) error {
+	return pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := scopeWrite(ctx, tx, id, authorize); err != nil {
+			return err
+		}
+		w, err := read(ctx, tx, id, true)
+		if err != nil {
+			return err
+		}
+		if w.Kind != "main" {
+			return invalid("Only main workspaces can be detached.")
+		}
+		if err := checkDelete(ctx, tx, id); err != nil {
+			return err
+		}
+		if w.PendingCommandID != "" {
+			if _, err := tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,updated_at=$2 WHERE id=$1 AND result IS NULL`, w.PendingCommandID, now); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE aib_cp_workspaces SET deleted=true,pending_command_id=NULL,version=version+1,updated_at=$2 WHERE id=$1`, id, now)
+		return err
+	})
+}
+
 func (r *Repository) Queue(ctx context.Context, req Request, authorize Authorize, now time.Time) (Command, error) {
 	var command Command
 	switch req.Kind {
@@ -95,20 +139,11 @@ func (r *Repository) Queue(ctx context.Context, req Request, authorize Authorize
 			return invalid("This command does not support the workspace kind.")
 		}
 		if req.Kind == Delete {
-			var inUse, hasChild bool
-			err := tx.QueryRow(ctx, `SELECT
-                EXISTS(SELECT 1 FROM aib_cp_sessions WHERE workspace_id=$1 AND archived_at IS NULL
-                    AND status NOT IN ('closed','error','interrupted')),
-                EXISTS(SELECT 1 FROM aib_cp_workspaces WHERE parent_workspace_id=$1 AND NOT deleted)`, w.ID).
-				Scan(&inUse, &hasChild)
-			if err != nil {
+			if w.Kind != "branch" {
+				return invalid("Only branch workspaces can be deleted on a Node.")
+			}
+			if err := checkDelete(ctx, tx, w.ID); err != nil {
 				return err
-			}
-			if hasChild {
-				return conflict("WORKSPACE_HAS_CHILDREN", "Delete child workspaces before their origin.")
-			}
-			if inUse {
-				return conflict("WORKSPACE_IN_USE", "Close active sessions before deleting the workspace.")
 			}
 		}
 		if req.DependsOn != "" {

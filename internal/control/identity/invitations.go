@@ -62,8 +62,9 @@ func (r *Repository) IssueInvitation(ctx context.Context, p Principal, i Invitat
 	return i, secret, nil
 }
 
-func (r *Repository) AcceptInvitation(ctx context.Context, p Principal, secret string, now time.Time) error {
-	return pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
+func (r *Repository) AcceptInvitation(ctx context.Context, p Principal, secret string, now time.Time) (string, error) {
+	var id string
+	err := pgutil.Transact(ctx, r.pool, func(tx pgx.Tx) error {
 		user, _, _, err := checkModule(ctx, tx, p, "", now, true)
 		if err != nil {
 			return err
@@ -72,8 +73,22 @@ func (r *Repository) AcceptInvitation(ctx context.Context, p Principal, secret s
 		if err := tx.QueryRow(ctx, `SELECT email FROM aib_cp_users WHERE id=$1`, user).Scan(&email); err != nil {
 			return err
 		}
-		return acceptInvite(ctx, tx, user, email, tokenHash(secret), now)
+		id, err = acceptInvite(ctx, tx, user, email, tokenHash(secret), now)
+		return err
 	})
+	return id, err
+}
+
+func (r *Repository) Invitations(ctx context.Context, user, project string) ([]Invitation, error) {
+	rows, err := pgutil.Executor(ctx, r.pool).Query(ctx, `SELECT i.id,i.project_id,i.role,coalesce(i.email,''),
+ (i.record#>>'{invitation,createdAt}')::timestamptz,i.expires_at,i.expires_at IS NULL,
+ coalesce(i.max_uses,0),i.max_uses IS NULL,i.used_count,i.used_at,i.revoked_at
+ FROM aib_cp_invitations i JOIN aib_cp_project_members m ON m.project_id=i.project_id
+ WHERE i.project_id=$1 AND m.user_id=$2 AND m.role IN ('owner','admin') ORDER BY i.updated_at DESC,i.id`, project, user)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Invitation])
 }
 
 func (r *Repository) RevokeInvitation(ctx context.Context, p Principal, project, id string, now time.Time) error {

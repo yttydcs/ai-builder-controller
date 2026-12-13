@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ai-builder/controller/internal/api"
 	"github.com/ai-builder/controller/internal/contract"
 	"github.com/ai-builder/controller/internal/control/identity"
+	"github.com/ai-builder/controller/internal/control/workspaces"
 )
 
 func newID(prefix string) string {
@@ -129,7 +131,12 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		if err := decode(raw, &in); err != nil {
 			return 0, nil, err
 		}
-		return 200, map[string]bool{"ok": true}, ids.AcceptInvitation(req.Context(), a.Principal, in.InviteToken, h.now())
+		id, err := ids.AcceptInvitation(req.Context(), a.Principal, in.InviteToken, h.now())
+		if err != nil {
+			return 0, nil, err
+		}
+		project, err := ids.Project(req.Context(), a.Principal, id, h.now())
+		return 200, map[string]any{"ok": true, "project": project}, err
 	})
 	h.account(r, "GET /api/v1/system-settings", Account, false, func(req *http.Request, _ Actor, _ []byte) (int, any, error) {
 		settings, err := ids.Settings(req.Context())
@@ -161,9 +168,53 @@ func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string,
 	if err != nil {
 		return location, err
 	}
+	ctx := req.Context()
+	name := location.Name
+	if name == "" {
+		name = "Main"
+	}
+	item := workspaces.Record{OwnerID: a.Principal.UserID, Workspace: workspaces.Workspace{
+		ID: newID("ws_"), Kind: "main", Name: name, ProjectID: project,
+		SourceLocationID: location.ID, MachineID: machine.ID,
+	}}
+	if location.Mode == "managed" {
+		if len(machine.Roots) == 0 || machine.Roots[0] == "" {
+			return location, invalid("Configure a machine root first.")
+		}
+		p, err := h.Control.Identity.Project(ctx, a.Principal, project, h.now())
+		if err != nil {
+			return location, err
+		}
+		if p.RepoManifest == nil {
+			return location, invalid("Configure a project repository manifest first.")
+		}
+		item.BootstrapManifest, err = json.Marshal(p.RepoManifest)
+		if err != nil {
+			return location, err
+		}
+		if location.Cwd == "" {
+			location.Cwd = strings.TrimRight(machine.Roots[0], "/\\") + "/.aib-managed/" + project + "/" + location.ID
+			if machine.OS == "windows" {
+				location.Cwd = strings.ReplaceAll(location.Cwd, "/", "\\")
+			}
+		}
+	}
 	for _, root := range machine.Roots {
 		if contract.MachinePathWithin(location.Cwd, root, machine.OS == "windows") {
-			return location, h.Control.Identity.PutLocation(req.Context(), a.Principal, location, h.now())
+			if err := h.Control.Identity.PutLocation(ctx, a.Principal, location, h.now()); err != nil {
+				return location, err
+			}
+			item.Path = location.Cwd
+			item, err = h.Control.Workspaces.CreateLocation(ctx, item, h.workspaceACL(a), h.now())
+			if err != nil {
+				return location, err
+			}
+			if location.Mode == "managed" {
+				_, err = h.workspaceQueue(req, a, item, workspaces.Prepare, nil)
+			} else {
+				h.changed(req, "workspace", item.ID)
+			}
+			return location, err
 		}
 	}
 	return location, problem(403, "ROOT_DENIED", "Use a directory within the owned Node roots.")
@@ -184,6 +235,10 @@ func (h *Handler) project(r *http.Request, a Actor, _ []byte) (int, any, error) 
 	if err != nil {
 		return 0, nil, err
 	}
+	invitations, err := ids.Invitations(ctx, a.Principal.UserID, id)
+	if err != nil {
+		return 0, nil, err
+	}
 	bindings, err := ids.DeviceBindings(ctx, a.Principal, id, h.now())
-	return 200, map[string]any{"project": project, "members": members, "locations": locations, "invitations": []any{}, "boundDevices": bindings}, err
+	return 200, map[string]any{"project": project, "members": members, "locations": locations, "invitations": invitations, "boundDevices": bindings}, err
 }

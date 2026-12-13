@@ -87,7 +87,7 @@ func (h *Handler) registerSessions(r api.Registrar) {
 		if err == nil {
 			h.changes(req, changes)
 		}
-		return 200, map[string]bool{"ok": true}, err
+		return 200, map[string]any{"ok": true, "deleted": true, "id": req.PathValue("id")}, err
 	})
 	h.account(r, "GET /api/v1/sessions/{id}/shares", Account, false, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		items, err := repo.Shares(req.Context(), a.Principal.UserID, req.PathValue("id"))

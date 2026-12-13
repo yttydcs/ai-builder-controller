@@ -11,6 +11,7 @@ import (
 	"github.com/ai-builder/controller/internal/control/workspaces"
 	"github.com/jackc/pgx/v5"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -49,6 +50,9 @@ func (h *Handler) registerWorkspaces(r api.Registrar) {
 	w := h.Control.Workspaces
 	h.account(r, "GET /api/v1/workspaces", Account, false, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		items, err := w.List(req.Context(), a.Principal.UserID, req.URL.Query().Get("projectId"))
+		if machine := req.URL.Query().Get("machineId"); machine != "" {
+			items = slices.DeleteFunc(items, func(w workspaces.Record) bool { return w.MachineID != machine })
+		}
 		return 200, map[string]any{"workspaces": items}, err
 	})
 	h.account(r, "GET /api/v1/workspaces/{id}", Account, false, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
@@ -70,16 +74,8 @@ func (h *Handler) registerWorkspaces(r api.Registrar) {
 		}
 		return 200, result, err
 	})
-	for pattern, kind := range map[string]workspaces.Kind{"DELETE /api/v1/workspaces/{id}": workspaces.Delete, "POST /api/v1/workspaces/{id}/merge-back": workspaces.MergeBack} {
-		h.account(r, pattern, Account, true, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
-			item, err := w.Get(req.Context(), req.PathValue("id"), h.workspaceACL(a))
-			if err != nil {
-				return 0, nil, err
-			}
-			cmd, err := h.workspaceQueue(req, a, item, kind, nil)
-			return 202, map[string]any{"workspace": item, "commandId": cmd.ID}, err
-		})
-	}
+	r.Handle("DELETE /api/v1/workspaces/{id}", controlJSON, h.workspaceMutation(workspaces.Delete))
+	r.Handle("POST /api/v1/workspaces/{id}/merge-back", controlJSON, h.workspaceMutation(workspaces.MergeBack))
 	h.account(r, "POST /api/v1/workspaces/{id}/rebuild", Account, true, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		item, err := w.Get(req.Context(), req.PathValue("id"), h.workspaceACL(a))
 		if err != nil {
@@ -262,6 +258,10 @@ func (h *Handler) workspaceTicket(kind workspaces.Kind) func(http.ResponseWriter
 				var candidates []workspaces.Record
 				candidates, err = h.Control.Workspaces.List(r.Context(), actor.Principal.UserID, in.ProjectID)
 				for _, c := range candidates {
+					// A location-only probe keeps its existing response unless a workspace was requested.
+					if kind == workspaces.Probe && in.WorkspaceID == "" && c.SourceLocationID != "" && in.Cwd == c.Path && c.Kind == "main" {
+						continue
+					}
 					if c.MachineID == r.PathValue("id") && (in.WorkspaceID != "" && c.ID == in.WorkspaceID || in.WorkspaceID == "" && (in.Cwd == "" || contract.MachinePathWithin(in.Cwd, c.Path, false) || contract.MachinePathWithin(in.Cwd, c.Path, true))) {
 						item = c
 						break
@@ -312,35 +312,128 @@ func (h *Handler) workspaceTicket(kind workspaces.Kind) func(http.ResponseWriter
 			api.WriteError(w, err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		for {
-			wake, release := h.Control.Runtime.Watch(control.WakeKey{Kind: "operation", ID: cmd.ID})
-			value, err := h.Control.Workspaces.Outcome(ctx, cmd.ID, h.workspaceACL(actor))
-			if err == nil {
-				release()
-				if !value.OK {
-					api.WriteError(w, problem(409, "WORKSPACE_COMMAND_FAILED", value.Error))
-					return
+		value, err := h.waitWorkspace(r, actor, cmd.ID, 10*time.Second)
+		respond(w, 200, value, err)
+	}
+}
+
+func workspaceOptions(r *http.Request, raw []byte, kind workspaces.Kind) (map[string]any, error) {
+	if kind == workspaces.Delete {
+		var in struct {
+			Force bool `json:"force"`
+		}
+		if err := decode(raw, &in); err != nil {
+			return nil, err
+		}
+		return map[string]any{"force": in.Force || r.URL.Query().Get("force") == "true"}, nil
+	}
+	var in struct {
+		Strategy      string `json:"strategy"`
+		IncludeNonGit bool   `json:"includeNonGit"`
+	}
+	if err := decode(raw, &in); err != nil {
+		return nil, err
+	}
+	if in.Strategy == "" {
+		in.Strategy = "ff-only"
+	}
+	if in.Strategy != "ff-only" && in.Strategy != "merge" {
+		return nil, invalid("Use ff-only or merge as the merge strategy.")
+	}
+	return map[string]any{"strategy": in.Strategy, "includeNonGit": in.IncludeNonGit}, nil
+}
+
+func (h *Handler) workspaceMutation(kind workspaces.Kind) func(http.ResponseWriter, *http.Request, []byte) {
+	return func(w http.ResponseWriter, r *http.Request, raw []byte) {
+		a, err := h.Actor(r, "")
+		if err != nil {
+			api.WriteError(w, err)
+			return
+		}
+		id := r.PathValue("id")
+		// Commit the command before waiting so the Node can see it and retries reuse it.
+		res, err := h.mutation.Execute(r.Context(), r, a.Principal.UserID, raw, h.now(), func(ctx context.Context, tx pgx.Tx) error {
+			return h.requireScope(ctx, tx, r, a, Account, raw)
+		}, func(ctx context.Context) (int, any, error) {
+			payload, err := workspaceOptions(r, raw, kind)
+			if err != nil {
+				return 0, nil, err
+			}
+			item, err := h.Control.Workspaces.Get(ctx, id, h.workspaceACL(a))
+			if err != nil {
+				return 0, nil, err
+			}
+			if kind == workspaces.Delete && item.Kind == "main" {
+				err = h.Control.Workspaces.DeleteMain(ctx, id, h.workspaceACL(a), h.now())
+				if err == nil {
+					h.changed(r.WithContext(ctx), "workspace", id)
 				}
-				api.WriteJSON(w, 200, value.Value)
-				return
+				return 200, map[string]string{"commandId": ""}, err
 			}
-			var p *contract.Problem
-			if !errors.As(err, &p) || p.Code != "WORKSPACE_OPERATION_PENDING" {
-				release()
-				api.WriteError(w, err)
-				return
+			cmd, err := h.workspaceQueue(r.WithContext(ctx), a, item, kind, payload)
+			return 200, map[string]string{"commandId": cmd.ID}, err
+		})
+		if err != nil {
+			api.WriteError(w, err)
+			return
+		}
+		var receipt struct {
+			CommandID string `json:"commandId"`
+		}
+		if err := json.Unmarshal(res.Body, &receipt); err != nil {
+			api.WriteError(w, err)
+			return
+		}
+		if receipt.CommandID != "" {
+			timeout := 30 * time.Second
+			if kind == workspaces.MergeBack {
+				timeout = 60 * time.Second
 			}
-			select {
-			case <-ctx.Done():
-				release()
-				api.WriteError(w, problem(504, "WORKSPACE_TIMEOUT", "The Node did not answer in time."))
+			// Allow the timeout response to outlive the server's 30-second write deadline.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+			value, err := h.waitWorkspace(r, a, receipt.CommandID, timeout)
+			if err != nil || kind == workspaces.MergeBack {
+				respond(w, 200, value, err)
 				return
-			case <-wake:
-				release()
 			}
 		}
+		respond(w, 200, map[string]any{"ok": true, "deleted": true, "id": id}, nil)
+	}
+}
+
+func (h *Handler) waitWorkspace(r *http.Request, actor Actor, id string, timeout time.Duration) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	for {
+		wake, release := h.Control.Runtime.Watch(control.WakeKey{Kind: "operation", ID: id})
+		value, err := h.Control.Workspaces.Outcome(ctx, id, h.workspaceACL(actor))
+		var p *contract.Problem
+		if errors.As(err, &p) && p.Code == "WORKSPACE_OPERATION_PENDING" {
+			select {
+			case <-ctx.Done():
+			case <-wake:
+				release()
+				continue
+			}
+		}
+		release()
+		if ctx.Err() != nil {
+			return nil, problem(504, "WORKSPACE_TIMEOUT", "The Node did not answer in time.")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if value.OK {
+			return value.Value, nil
+		}
+		var failure struct {
+			Code    contract.ErrorCode `json:"code"`
+			Details json.RawMessage    `json:"details"`
+		}
+		if json.Unmarshal(value.Value, &failure) == nil && failure.Code != "" {
+			return nil, &contract.Problem{Status: 409, Code: failure.Code, Message: value.Error, Details: map[string]any{"details": failure.Details}}
+		}
+		return nil, problem(409, "WORKSPACE_COMMAND_FAILED", value.Error)
 	}
 }
 
@@ -363,6 +456,24 @@ func (h *Handler) locationWorkspace(req *http.Request, a Actor) (workspaces.Reco
 	for _, w := range rows {
 		if w.ProjectID == project && w.SourceLocationID == id && w.Kind == "main" {
 			return w, nil
+		}
+	}
+	locations, err := h.Control.Identity.Locations(req.Context(), a.Principal, project, h.now())
+	if err != nil {
+		return workspaces.Record{}, err
+	}
+	for _, loc := range locations {
+		if loc.ID != id {
+			continue
+		}
+		windows := len(loc.Cwd) > 1 && loc.Cwd[1] == ':'
+		path, ok := contract.MachinePath(loc.Cwd, windows)
+		for _, w := range rows {
+			if w.ProjectID == project && w.Kind == "main" && w.MachineID == loc.MachineID {
+				if candidate, valid := contract.MachinePath(w.Path, windows); ok && valid && candidate == path {
+					return w, nil
+				}
+			}
 		}
 	}
 	return workspaces.Record{}, missing()

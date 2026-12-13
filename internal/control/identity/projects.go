@@ -97,12 +97,13 @@ func (r *Repository) CreateProject(ctx context.Context, p Principal, config Proj
 }
 
 func (r *Repository) Project(ctx context.Context, p Principal, id string, now time.Time) (Project, error) {
-	user, _, _, err := checkModule(ctx, r.pool, p, "", now, false)
+	db := pgutil.Executor(ctx, r.pool)
+	user, _, _, err := checkModule(ctx, db, p, "", now, false)
 	if err != nil {
 		return Project{}, err
 	}
 	var project Project
-	err = r.pool.QueryRow(ctx, `SELECT p.id,p.owner_id,p.record,p.created_at,p.updated_at,m.role
+	err = db.QueryRow(ctx, `SELECT p.id,p.owner_id,p.record,p.created_at,p.updated_at,m.role
         FROM aib_cp_projects p JOIN aib_cp_project_members m ON m.project_id=p.id
         WHERE p.id=$1 AND m.user_id=$2`, id, user).Scan(&project.ID, &project.OwnerID, &project.ProjectConfig, &project.CreatedAt, &project.UpdatedAt, &project.MyRole)
 	return project, notFound(err)
@@ -387,54 +388,54 @@ func invalidInvite() error {
 	return contract.NewProblem(400, "INVITATION_INVALID", "This invitation is invalid, expired, revoked or already used.")
 }
 
-func acceptInvite(ctx context.Context, tx pgx.Tx, user, email, hash string, now time.Time) error {
+func acceptInvite(ctx context.Context, tx pgx.Tx, user, email, hash string, now time.Time) (string, error) {
 	var project string
 	err := tx.QueryRow(ctx, `SELECT project_id FROM aib_cp_invitations WHERE token_hash=$1`, hash).Scan(&project)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return invalidInvite()
+		return "", invalidInvite()
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := lockProject(ctx, tx, project); err != nil {
-		return err
+		return "", err
 	}
 	var role Role
 	var restricted *string
 	err = tx.QueryRow(ctx, `SELECT role,email FROM aib_cp_invitations WHERE token_hash=$1 AND project_id=$2
         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$3)`, hash, project, now).Scan(&role, &restricted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return invalidInvite()
+		return "", invalidInvite()
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if restricted != nil && *restricted != email {
-		return contract.NewProblem(403, "INVITATION_EMAIL", "This invitation is restricted to a different local email address.")
+		return "", contract.NewProblem(403, "INVITATION_EMAIL", "This invitation is restricted to a different local email address.")
 	}
 	current, err := roleFor(ctx, tx, user, project)
 	var problem *contract.Problem
 	if err != nil && !(errors.As(err, &problem) && problem.Status == 404) {
-		return err
+		return "", err
 	}
 	if rank(current) >= rank(role) {
-		return nil
+		return project, nil
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO aib_cp_project_members(project_id,user_id,role,joined_at) VALUES($1,$2,$3,$4)
         ON CONFLICT(project_id,user_id) DO UPDATE SET role=excluded.role`, project, user, role, now)
 	if err != nil {
-		return err
+		return "", err
 	}
 	tag, err = tx.Exec(ctx, `UPDATE aib_cp_invitations SET used_count=used_count+1,used_at=$2,updated_at=$2
         WHERE token_hash=$1 AND (max_uses IS NULL OR used_count<max_uses)`, hash, now)
 	if err == nil && tag.RowsAffected() == 0 {
-		return invalidInvite()
+		return "", invalidInvite()
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = tx.Exec(ctx, `UPDATE aib_cp_projects SET updated_at=$2 WHERE id=$1`, project, now)
-	return err
+	return project, err
 }
 
 func (r *Repository) GitPushPolicy(ctx context.Context, user, project string) (string, error) {

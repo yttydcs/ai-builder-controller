@@ -9,8 +9,10 @@ import (
 
 func (r *Repository) List(ctx context.Context, user, project string) ([]Record, error) {
 	rows, err := pgutil.Executor(ctx, r.pool).Query(ctx, `SELECT `+workspaceColumns+` FROM aib_cp_workspaces w WHERE NOT deleted
- AND ($2='' OR project_id=$2) AND (project_id='' AND owner_id=$1 OR EXISTS
- (SELECT 1 FROM aib_cp_project_members p WHERE p.project_id=w.project_id AND p.user_id=$1)) ORDER BY updated_at DESC,id`, user, project)
+ AND ($2='' OR project_id=CASE WHEN $2='personal' THEN '' ELSE $2 END)
+ AND (project_id='' AND owner_id=$1 OR EXISTS
+ (SELECT 1 FROM aib_cp_project_members p WHERE p.project_id=w.project_id AND p.user_id=$1))
+ ORDER BY updated_at DESC,id`, user, project)
 	if err != nil {
 		return nil, err
 	}
