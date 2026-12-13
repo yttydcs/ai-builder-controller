@@ -149,3 +149,49 @@ func (r *Repository) EnqueueMessageTx(ctx context.Context, tx pgx.Tx, previous S
 	}
 	return entry, changes, err
 }
+
+type InboxItem struct {
+	ID         string    `json:"id"`
+	Kind       string    `json:"kind"`
+	Text       string    `json:"text"`
+	Source     string    `json:"source"`
+	SenderName string    `json:"senderName"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+func (r *Repository) InboxItemsTx(ctx context.Context, tx pgx.Tx, id string) ([]InboxItem, error) {
+	rows, err := tx.Query(ctx, `SELECT id,record->>'kind',record->>'text',coalesce(record->>'source',''),
+		coalesce(record->>'senderName',''),(record->>'createdAt')::timestamptz
+		FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id IS NULL ORDER BY ord`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[InboxItem])
+}
+
+func (r *Repository) OrderInboxTx(ctx context.Context, tx pgx.Tx, id string, ids []string) error {
+	if ids == nil {
+		return invalid("Provide envelopeIds.")
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, key := range ids {
+		if !contract.EntityID(key).Valid() || seen[key] {
+			return invalid("Envelope IDs must be valid and unique.")
+		}
+		seen[key] = true
+	}
+	if _, err := readSession(ctx, tx, id, true); err != nil {
+		return err
+	}
+	// Finish at the existing maximum so future identity values stay behind the queue.
+	_, err := tx.Exec(ctx, `WITH pending AS (
+		SELECT id,ord FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id IS NULL ORDER BY ord FOR UPDATE
+	), ranked AS (
+		SELECT p.id, max(p.ord) OVER () - count(*) OVER () +
+			row_number() OVER (ORDER BY requested.pos NULLS LAST,p.ord) AS ord
+		FROM pending p LEFT JOIN unnest($2::text[]) WITH ORDINALITY AS requested(id,pos) USING(id)
+	)
+	UPDATE aib_cp_session_inbox i SET ord=r.ord FROM ranked r
+	WHERE i.session_id=$1 AND i.id=r.id AND i.ord<>r.ord`, id, ids)
+	return err
+}

@@ -49,16 +49,7 @@ func (r *Repository) DeliverInbox(ctx context.Context, id string, expected []str
 		}
 		// Authorization precedes the machine and session locks, as it does
 		// in HTTP submission. Revoking a share must not race its delivery.
-		shareRows, err := tx.Query(ctx, `SELECT e.id FROM aib_cp_session_inbox e
-			JOIN aib_cp_session_shares a ON a.id=e.record->>'senderShareId' AND a.session_id=e.session_id
-			JOIN aib_cp_project_members m ON m.project_id=a.project_id AND m.user_id=e.record->>'senderUserId'
-			WHERE e.session_id=$1 AND e.id=ANY($2) AND e.command_id IS NULL AND a.revoked_at IS NULL
-				AND a.content_mode='live' AND a.permission='write' AND (a.expires_at IS NULL OR a.expires_at>$3)
-				AND (a.audience='all' OR m.user_id=ANY(a.member_ids)) ORDER BY a.id,e.id FOR SHARE OF a,m`, id, expected, now)
-		if err != nil {
-			return err
-		}
-		shared, err := pgx.CollectRows(shareRows, pgx.RowTo[string])
+		shared, err := inboxShares(ctx, tx, id, expected, now)
 		if err != nil {
 			return err
 		}
@@ -102,24 +93,15 @@ func (r *Repository) DeliverInbox(ctx context.Context, id string, expected []str
 			if e.ID != expected[i] {
 				break
 			}
-			if e.SenderShareID != "" {
-				if !slices.Contains(shared, e.ID) {
-					if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_inbox WHERE session_id=$1 AND id=$2`, id, e.ID); err != nil {
-						return err
-					}
-					continue
-				}
-			} else if e.SenderUserID != "" && e.SenderUserID != s.OwnerID {
-				var editable bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM aib_cp_project_members WHERE project_id=$1 AND user_id=$2 AND role<>'viewer')`, s.ProjectID, e.SenderUserID).Scan(&editable); err != nil {
+			allowed, err := inboxSenderAllowed(ctx, tx, s, e, shared)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_inbox WHERE session_id=$1 AND id=$2`, id, e.ID); err != nil {
 					return err
 				}
-				if !editable {
-					if _, err := tx.Exec(ctx, `DELETE FROM aib_cp_session_inbox WHERE session_id=$1 AND id=$2`, id, e.ID); err != nil {
-						return err
-					}
-					continue
-				}
+				continue
 			}
 			message := PreparedMessage{Text: e.Text}
 			if len(e.Message) > 0 {
@@ -180,34 +162,9 @@ func (r *Repository) DeliverInbox(ctx context.Context, id string, expected []str
 				}
 			}
 		}
-		payload := prepared.Payload
-		if s.PortableThrough > 0 {
-			if err := attachPortableHistory(ctx, tx, s, payload); err != nil {
-				return err
-			}
-			s.PortableThrough = 0
-		}
-		c, committed, err := r.QueueTx(ctx, tx, target, Command{SessionID: id, Type: "message", Payload: payload}, now)
-		if err != nil {
-			return err
-		}
-		if err := r.BindInboxTx(ctx, tx, id, c.ID, ids); err != nil {
-			return err
-		}
-		s.Status = "running"
-		s.turnStarted = false
-		if hasUserMessage {
-			result, err := recordPreparedMessage(ctx, tx, &s, prepared, now)
-			changes = append(changes, committed...)
-			changes = append(changes, result.Changes...)
-			return err
-		}
-		if err := saveSession(ctx, tx, s, now); err != nil {
-			return err
-		}
+		committed, err := r.dispatchInboxTx(ctx, tx, s, ids, prepared, hasUserMessage, now)
 		changes = append(changes, committed...)
-		changes = append(changes, sessionChanges(s)...)
-		return nil
+		return err
 	})
 	return changes, err
 }
@@ -241,4 +198,57 @@ func attachPortableHistory(ctx context.Context, tx pgx.Tx, s Session, payload ma
 		payload["text"] = prefix + text
 	}
 	return nil
+}
+
+func inboxShares(ctx context.Context, tx pgx.Tx, id string, expected []string, now time.Time) ([]string, error) {
+	shareRows, err := tx.Query(ctx, `SELECT e.id FROM aib_cp_session_inbox e
+			JOIN aib_cp_session_shares a ON a.id=e.record->>'senderShareId' AND a.session_id=e.session_id
+			JOIN aib_cp_project_members m ON m.project_id=a.project_id AND m.user_id=e.record->>'senderUserId'
+			WHERE e.session_id=$1 AND e.id=ANY($2) AND e.command_id IS NULL AND a.revoked_at IS NULL
+				AND a.content_mode='live' AND a.permission='write' AND (a.expires_at IS NULL OR a.expires_at>$3)
+				AND (a.audience='all' OR m.user_id=ANY(a.member_ids)) ORDER BY a.id,e.id FOR SHARE OF a,m`, id, expected, now)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(shareRows, pgx.RowTo[string])
+}
+
+func inboxSenderAllowed(ctx context.Context, tx pgx.Tx, s Session, e InboxEntry, shared []string) (bool, error) {
+	if e.SenderShareID != "" {
+		return slices.Contains(shared, e.ID), nil
+	}
+	if e.SenderUserID == "" || e.SenderUserID == s.OwnerID {
+		return true, nil
+	}
+	var editable bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM aib_cp_project_members WHERE project_id=$1 AND user_id=$2 AND role<>'viewer')`, s.ProjectID, e.SenderUserID).Scan(&editable)
+	return editable, err
+}
+
+func (r *Repository) dispatchInboxTx(ctx context.Context, tx pgx.Tx, s Session, ids []string, prepared PreparedMessage, hasUserMessage bool, now time.Time) (contract.CommittedChanges, error) {
+	payload := prepared.Payload
+	if s.PortableThrough > 0 {
+		if err := attachPortableHistory(ctx, tx, s, payload); err != nil {
+			return nil, err
+		}
+		s.PortableThrough = 0
+	}
+	c, committed, err := r.QueueTx(ctx, tx, s.Target(), Command{SessionID: s.ID, Type: "message", Payload: payload}, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.BindInboxTx(ctx, tx, s.ID, c.ID, ids); err != nil {
+		return nil, err
+	}
+	s.Status = "running"
+	s.turnStarted = false
+	if hasUserMessage {
+		result, err := recordPreparedMessage(ctx, tx, &s, prepared, now)
+		committed = append(committed, sessionChanges(s)...)
+		return append(committed, result.Changes...), err
+	}
+	if err := saveSession(ctx, tx, s, now); err != nil {
+		return nil, err
+	}
+	return append(committed, sessionChanges(s)...), nil
 }

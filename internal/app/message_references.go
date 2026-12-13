@@ -394,7 +394,7 @@ func quoteDrivePath(value string) string {
 func (a *App) commandSkill(h *controlhttp.Handler, r *http.Request) (resources.CloudSkillCommandItem, error) {
 	var machine string
 	ctx, id := r.Context(), r.PathValue("commandId")
-	err := a.state.QueryRow(ctx, `SELECT machine_id FROM aib_cp_commands WHERE id=$1 AND kind='message' AND NOT retired`, id).Scan(&machine)
+	err := a.state.QueryRow(ctx, `SELECT machine_id FROM aib_cp_commands WHERE id=$1 AND kind IN ('message','steer') AND NOT retired`, id).Scan(&machine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return resources.CloudSkillCommandItem{}, referenceMissing()
 	}
@@ -411,7 +411,7 @@ func (a *App) commandSkill(h *controlhttp.Handler, r *http.Request) (resources.C
 	}
 	err = a.state.QueryRow(ctx, `SELECT c.record#>'{command,payload}' FROM aib_cp_commands c JOIN aib_cp_sessions s ON s.id=c.session_id
         JOIN aib_cp_machines m ON m.id=c.machine_id AND m.instance_id=c.instance_id AND NOT m.revoked
-        WHERE c.id=$1 AND c.machine_id=$2 AND c.instance_id=$3 AND c.kind='message' AND NOT c.retired
+        WHERE c.id=$1 AND c.machine_id=$2 AND c.instance_id=$3 AND c.kind IN ('message','steer') AND NOT c.retired
         AND s.instance_id=c.instance_id AND s.execution_epoch=c.session_epoch AND s.archived_at IS NULL
         AND s.status NOT IN('closed','closing','error','interrupted')
         AND coalesce(s.worker_machine_id,s.machine_id)=c.machine_id

@@ -47,6 +47,7 @@ type messageInput struct {
 	References    []Reference           `json:"references"`
 	AutoApprove   *bool                 `json:"autoApprove"`
 	ConfigOptions map[string]string     `json:"configOptions"`
+	Steer         bool                  `json:"steer,omitempty"`
 	QueueIfBusy   bool                  `json:"queueIfBusy"`
 }
 
@@ -189,8 +190,7 @@ func (h *Handler) messageHTTP(w http.ResponseWriter, req *http.Request, raw []by
 		if err := validateMessage(in); err != nil {
 			return 0, nil, err
 		}
-		if slices.ContainsFunc(in.References, func(ref Reference) bool { return ref.Kind == "drive_file" }) ||
-			len(in.CloudSkillIDs) > 0 || len(resources.SkillMentions(in.Text)) > 0 {
+		if in.needsPrefetch() {
 			return 0, nil, prepare
 		}
 		return apply(ctx)
@@ -205,6 +205,11 @@ func (h *Handler) messageHTTP(w http.ResponseWriter, req *http.Request, raw []by
 		out, err = execute(ctx, apply)
 	}
 	respond(w, out.Status, out.Body, err)
+}
+
+func (in messageInput) needsPrefetch() bool {
+	return slices.ContainsFunc(in.References, func(ref Reference) bool { return ref.Kind == "drive_file" }) ||
+		len(in.CloudSkillIDs) > 0 || len(resources.SkillMentions(in.Text)) > 0
 }
 
 func (h *Handler) PrefetchInboxMessage(ctx context.Context, owner, id string, raw json.RawMessage) (context.Context, error) {
@@ -254,9 +259,24 @@ func (h *Handler) submitMessage(r *http.Request, user string, session sessions.S
 		return 0, nil, err
 	}
 	waitingWorker := session.InstanceID == "" && session.Status == "opening" && m.Kind == "kubernetes_cluster"
-	if reopening || waitingWorker || in.QueueIfBusy && session.Status != "idle" {
+	steer := in.Steer && session.Status == "running"
+	if steer && !m.Online {
+		return 0, nil, problem(409, "MACHINE_OFFLINE", "The selected Node is offline.")
+	}
+	if steer || reopening || waitingWorker || in.QueueIfBusy && session.Status != "idle" {
 		receipt := digest([]byte(user + "\n" + r.Header.Get("Idempotency-Key")))
 		inbox := sessions.InboxEntry{Kind: "message", Text: in.Text, SenderUserID: user, SenderShareID: share, SenderName: senderName, Source: "web", Message: raw}
+		if steer {
+			cmd, envelope, changes, err := h.Control.Sessions.SteerMessageTx(ctx, tx, session, receipt, inbox, message, h.now())
+			if err != nil {
+				return 0, nil, err
+			}
+			h.changes(r, changes)
+			if cmd.Type == "steer" {
+				return 202, map[string]any{"commandId": cmd.ID, "mode": "steer"}, nil
+			}
+			return 202, map[string]any{"queued": true, "envelopeId": envelope, "mode": "interrupt_and_send"}, nil
+		}
 		var entry sessions.InboxEntry
 		var changes contract.CommittedChanges
 		if reopening {

@@ -25,7 +25,7 @@ func (r *Repository) AttachmentVisible(ctx context.Context, id, asset string, th
 
 func (r *Repository) AttachmentMachine(ctx context.Context, command, asset string) (string, error) {
 	var machine string
-	err := r.pool.QueryRow(ctx, `SELECT machine_id FROM aib_cp_commands WHERE id=$1 AND kind='message'
+	err := r.pool.QueryRow(ctx, `SELECT machine_id FROM aib_cp_commands WHERE id=$1 AND kind IN ('message','steer')
  AND result IS NULL AND NOT retired AND record#>'{command,payload,attachments}' @> jsonb_build_array(jsonb_build_object('assetId',$2::text))`, command, asset).Scan(&machine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", missing()

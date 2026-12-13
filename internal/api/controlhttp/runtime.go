@@ -92,6 +92,9 @@ func (h *Handler) registerRuntime(r api.Registrar) {
 	for _, action := range []string{"send", "answer", "cancel", "watch"} {
 		r.Handle("POST /api/v1/runtime/sessions/{id}/"+action, controlJSON, h.runtimeAction(action))
 	}
+	r.Handle("GET /api/v1/sessions/{id}/inbox", api.BodyPolicy{}, h.inboxHTTP)
+	r.Handle("PUT /api/v1/sessions/{id}/inbox/order", controlJSON, h.inboxHTTP)
+	r.Handle("POST /api/v1/sessions/{id}/inbox/{envelopeId}/steer", controlJSON, h.inboxHTTP)
 	h.account(r, "DELETE /api/v1/sessions/{id}/inbox/{envelopeId}", SessionOwner, true, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		err := h.Control.Sessions.RemoveInbox(req.Context(), a.Principal.UserID, req.PathValue("id"), req.PathValue("envelopeId"))
 		if err == nil {
