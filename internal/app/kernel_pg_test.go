@@ -227,6 +227,17 @@ func TestAppPostgresCasePreparation(t *testing.T) {
 		if report && v.Status != "succeeded" || !report && (v.Status != "failed" || v.CompletionReason != "no_report") {
 			t.Fatal(v.State)
 		}
+		// The Node may flush its final closed event after the Case has released its lease.
+		session := open["sessionId"].(string)
+		_, receipt := node.request("POST", base+"/sessions/"+session+"/events", `{"events":[{"eventId":"late-close","type":"status","data":{"status":"closed"}}]}`, token, "", 200)
+		if receipt["ok"] != true || receipt["lastSequence"] != float64(0) {
+			t.Fatal(receipt)
+		}
+		var persisted bool
+		require(t, a.state.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_session_events WHERE session_id=$1 AND event_id='late-close')`, session).Scan(&persisted))
+		if persisted || load(id).LastSeq != v.LastSeq {
+			t.Fatal("late close mutated the retired session or Case")
+		}
 	}
 }
 

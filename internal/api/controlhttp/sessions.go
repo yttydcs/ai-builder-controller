@@ -43,6 +43,9 @@ func (h *Handler) registerSessions(r api.Registrar) {
 			return 0, nil, err
 		}
 		result, err := h.Control.AppendEvents(req.Context(), n, req.PathValue("sessionId"), b, h.now())
+		if staleOutboxReceipt(err) {
+			return 200, map[string]any{"ok": true, "lastSequence": 0}, nil
+		}
 		return 200, map[string]any{"ok": true, "lastSequence": result.LastSeq}, err
 	})
 	r.Handle("POST /api/v1/sessions/{id}/messages", controlJSON, h.messageHTTP)

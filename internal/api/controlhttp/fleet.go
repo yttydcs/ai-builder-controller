@@ -326,12 +326,6 @@ func (h *Handler) commands(r *http.Request, n fleet.Node, _ []byte) (int, any, e
 
 func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int, any, error) {
 	ctx, id := r.Context(), r.PathValue("commandId")
-	if h.NodeExtensions != nil {
-		claimed, err := h.NodeExtensions.Result(ctx, n, id, raw)
-		if claimed || err != nil {
-			return 200, map[string]bool{"ok": true}, err
-		}
-	}
 	var b struct {
 		OK                *bool                     `json:"ok"`
 		Error             string                    `json:"error"`
@@ -358,6 +352,12 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 	}
 	if b.Failure != nil && (*b.OK || !b.Failure.Valid()) {
 		return 0, nil, invalid("Invalid structured account failure.")
+	}
+	if h.NodeExtensions != nil {
+		claimed, err := h.NodeExtensions.Result(ctx, n, id, raw)
+		if claimed || err != nil {
+			return commandResultResponse(err)
+		}
 	}
 
 	t, err := h.Control.Fleet.CommandTarget(ctx, n, id, h.now())
@@ -430,10 +430,15 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 	return commandResultResponse(err)
 }
 
+// A retired execution can leave final receipts in the authenticated Node's durable outbox.
+func staleOutboxReceipt(err error) bool {
+	var p *contract.Problem
+	return errors.As(err, &p) && (p.Code == "CASE_LEASE_STALE" || p.Code == "INSTANCE_CHANGED" || p.Code == "NOT_FOUND")
+}
+
 func commandResultResponse(err error) (int, any, error) {
-	// Let the Node drain stale receipts from its durable outbox after a restart.
 	var problem *contract.Problem
-	if errors.As(err, &problem) && (problem.Code == "ACK_STALE" || problem.Code == "INSTANCE_CHANGED") {
+	if staleOutboxReceipt(err) || errors.As(err, &problem) && problem.Code == "ACK_STALE" {
 		err = nil
 	}
 	return 200, map[string]bool{"ok": true}, err

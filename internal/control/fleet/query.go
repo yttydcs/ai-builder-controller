@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/ai-builder/controller/internal/contract"
 	"github.com/ai-builder/controller/internal/pgutil"
 	"github.com/jackc/pgx/v5"
 )
@@ -45,12 +46,25 @@ func (r *Repository) CommandTarget(ctx context.Context, node Node, id string, no
 		if _, err := requiredNode(ctx, tx, node, now, false); err != nil {
 			return err
 		}
-		err := tx.QueryRow(ctx, `SELECT c.kind,coalesce(i.version,0),coalesce(c.workspace_id,'') FROM aib_cp_commands c
-            LEFT JOIN aib_cp_fleet_sync_intents i ON i.id=c.id WHERE c.id=$1 AND c.machine_id=$2 AND c.instance_id=$3 AND NOT c.retired`,
-			id, node.MachineID, node.InstanceID).Scan(&target.Kind, &target.Version, &target.WorkspaceID)
-		return ackRow(err)
+		var owned, current bool
+		err := tx.QueryRow(ctx, `SELECT c.machine_id=$2,c.instance_id=$3 AND NOT c.retired,c.kind,coalesce(i.version,0),coalesce(c.workspace_id,'') FROM aib_cp_commands c
+            LEFT JOIN aib_cp_fleet_sync_intents i ON i.id=c.id WHERE c.id=$1`,
+			id, node.MachineID, node.InstanceID).Scan(&owned, &current, &target.Kind, &target.Version, &target.WorkspaceID)
+		if err != nil {
+			return ackRow(err)
+		}
+		if !owned {
+			return contract.NewProblem(403, "COMMAND_FORBIDDEN", "This command belongs to another machine.")
+		}
+		if !current {
+			return staleACK()
+		}
+		return nil
 	})
-	return target, err
+	if err != nil {
+		return CommandTarget{}, err
+	}
+	return target, nil
 }
 
 func (r *Repository) Bindings(ctx context.Context, owner, machine string) ([]Binding, error) {

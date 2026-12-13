@@ -44,6 +44,9 @@ func TestAppPostgresNodeOutboxAfterRestart(t *testing.T) {
 	node.request("POST", base+events, event, token, "", 200)
 	node.request("POST", base+events, `{"seq":2,"type":"finished","status":"succeeded","exitCode":0,"instanceId":"test-instance"}`, token, "", 200)
 
+	session := owner.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace","title":"Outbox"}`, machine), 201)["id"].(string)
+	sessionEvents := "/sessions/" + session + "/events"
+	closed := `{"events":[{"eventId":"late-close","type":"status","data":{"status":"closed"}}]}`
 	owner.account(base+"/settings", `{"capacity":4,"expectedVersion":0,"expectedInstanceId":"test-instance"}`, 202)
 	op := waitNodeCommand(t, node, base, token, "machine_settings")["id"].(string)
 	report := strings.Replace(workerReport(owner.url, "restarted"), `"name":"Worker",`, "", 1)
@@ -61,6 +64,16 @@ func TestAppPostgresNodeOutboxAfterRestart(t *testing.T) {
 	}
 	other, otherID, otherToken := extensionNode(t, owner)
 	other.request("POST", "/api/v1/machines/"+otherID+"/heartbeat", report, otherToken, "", 200)
+	for _, path := range []string{sessionEvents, "/sessions/session_deleted/events"} {
+		_, receipt := node.request("POST", base+path, closed, token, "", 200)
+		if receipt["ok"] != true || receipt["lastSequence"] != float64(0) {
+			t.Fatal(receipt)
+		}
+	}
+	node.request("POST", base+sessionEvents, `{"events":false}`, token, "", 400)
+	node.request("POST", base+sessionEvents, closed, otherToken, "", 401)
+	other.request("POST", "/api/v1/machines/"+otherID+sessionEvents, closed, otherToken, "", 403)
+	other.request("POST", "/api/v1/machines/"+otherID+"/commands/"+op+"/result", `{"ok":true}`, otherToken, "", 403)
 	for path, body := range map[string]string{result: `{"ok":false,"error":"late"}`, events: event} {
 		node.request("POST", base+path, body, token, "", 200)
 		other.request("POST", "/api/v1/machines/"+otherID+path, body, otherToken, "", 403)
