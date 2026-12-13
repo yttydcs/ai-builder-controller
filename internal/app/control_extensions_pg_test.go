@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,62 @@ func TestAppPostgresAccountCaptureAndQuota(t *testing.T) {
 		t.Fatal(pools)
 	}
 
+}
+
+func TestAppPostgresWorkspaceDiffOutbox(t *testing.T) {
+	_, owner := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	owner.signIn("bootstrap", "workspace-diff@example.test", "")
+	node, machine, token := extensionNode(t, owner)
+	base := "/api/v1/machines/" + machine
+	project := owner.account("/api/v1/projects", `{"name":"Diff"}`, 201)["id"].(string)
+	w := owner.account("/api/v1/workspaces", fmt.Sprintf(`{"name":"Diff","projectId":%q,"machineId":%q,"kind":"main","path":"/workspace"}`, project, machine), 201)
+	id := w["workspace"].(map[string]any)["id"].(string)
+	node.request("POST", base+"/commands/"+w["commandId"].(string)+"/result",
+		fmt.Sprintf(`{"ok":true,"workspaceResult":{"id":%q,"kind":"main","path":"/workspace","repos":[]}}`, id), token, "", 200)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", owner.url+"/api/v1/workspaces/"+id+"/diff", nil)
+	require(t, err)
+	req.AddCookie(owner.cookie)
+	type response struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	done := make(chan response, 1)
+	go func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- response{err: err}
+			return
+		}
+		defer res.Body.Close()
+		var body map[string]any
+		err = json.NewDecoder(res.Body).Decode(&body)
+		done <- response{res.StatusCode, body, err}
+	}()
+	cmd := waitNodeCommand(t, node, base, token, "workspace_diff")
+	path := base + "/commands/" + cmd["id"].(string) + "/result"
+	diff := fmt.Sprintf(`{"workspaceId":%q,"path":"/workspace","hasGit":true,"clean":false,
+		"repos":[{"relPath":"repo","dirty":true,"ahead":1,"behind":0,"stat":"1 insertion","diff":"+hello\n"}],
+		"nonGitChanges":[{"relPath":"notes.txt","status":"modified"}],"truncated":true}`, id)
+	receipt := `{"ok":true,"workspaceResult":` + diff + `}`
+	node.request("POST", path, `{"ok":true,"gitDiff":`+diff+`}`, token, "", 400)
+	node.request("POST", path, receipt, token, "", 200)
+	got := <-done
+	require(t, got.err)
+	var want map[string]any
+	require(t, json.Unmarshal([]byte(diff), &want))
+	if got.status != 200 || !reflect.DeepEqual(got.body, want) {
+		t.Fatalf("workspace diff = %d %v, want 200 %v", got.status, got.body, want)
+	}
+	node.request("POST", path, receipt, token, "", 200)
+	other, otherID, otherToken := extensionNode(t, owner)
+	other.request("POST", "/api/v1/machines/"+otherID+"/commands/"+cmd["id"].(string)+"/result", receipt, otherToken, "", 403)
+	report := strings.Replace(workerReport(owner.url, "restarted"), `"name":"Worker",`, "", 1)
+	node.request("POST", base+"/heartbeat", report, token, "", 200)
+	node.request("POST", path, receipt, token, "", 200)
 }
 
 func TestAppPostgresSessionGitDiff(t *testing.T) {

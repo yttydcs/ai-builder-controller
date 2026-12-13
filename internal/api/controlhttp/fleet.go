@@ -405,8 +405,6 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 			switch t.Kind {
 			case "git_diff", "case_merge":
 				value = b.CaseGit
-			case "workspace_diff":
-				value = b.GitDiff
 			case "workspace_probe":
 				value = b.Probe
 			case "workspace_files":
@@ -433,7 +431,8 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 // A retired execution can leave final receipts in the authenticated Node's durable outbox.
 func staleOutboxReceipt(err error) bool {
 	var p *contract.Problem
-	return errors.As(err, &p) && (p.Code == "CASE_LEASE_STALE" || p.Code == "INSTANCE_CHANGED" || p.Code == "NOT_FOUND")
+	return errors.As(err, &p) && (p.Code == "CASE_LEASE_STALE" || p.Code == "INSTANCE_CHANGED" || p.Code == "NOT_FOUND" ||
+		p.Status == 409 && p.Code == "WORKSPACE_OPERATION_INTERRUPTED")
 }
 
 func commandResultResponse(err error) (int, any, error) {
