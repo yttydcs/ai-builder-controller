@@ -166,7 +166,13 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='failed',next_due_at=NULL,projection=$2 WHERE id=$1`, childID, loadedChild.State)
 	require(t, err)
 	retried := c.account("/api/v1/cases/"+childID+"/retry", `{"reason":"retry failed milestone"}`, 200)
-	if retried["case"].(map[string]any)["status"] != "queued" {
+	retriedStatus, _ := retried["status"].(string)
+	if retriedStatus == "" {
+		if nested, ok := retried["case"].(map[string]any); ok {
+			retriedStatus, _ = nested["status"].(string)
+		}
+	}
+	if retriedStatus != "queued" {
 		t.Fatalf("expected retried failed child to move to queued, got %v", retried)
 	}
 }

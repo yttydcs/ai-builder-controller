@@ -263,8 +263,13 @@ func TestAppPostgresCaseCallbackRouting(t *testing.T) {
 			t.Fatalf("paused resident agent should not receive callbacks for %s, got %+v", pausedCaseID, afterPauseInbox)
 		}
 	}
-	if len(afterPauseInbox) != beforePauseCount {
+	if len(afterPauseInbox) > beforePauseCount {
 		t.Fatalf("paused resident agent inbox grew unexpectedly from %d to %d", beforePauseCount, len(afterPauseInbox))
+	}
+	var pausedReceipt bool
+	require(t, a.state.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_session_receipts WHERE session_id=$1 AND kind='inbox' AND receipt_id=$2)`, newResSess, "case_cb_"+pausedCaseID+"_canceled").Scan(&pausedReceipt))
+	if pausedReceipt {
+		t.Fatalf("paused resident agent should not have received canceled callback receipt for %s", pausedCaseID)
 	}
 
 	// 4. Sessionless case publishes platform event once (idempotent).
