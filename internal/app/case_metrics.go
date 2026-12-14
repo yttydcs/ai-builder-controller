@@ -29,7 +29,7 @@ func (p *casePorts) CaseMetricsTx(ctx context.Context, tx pgx.Tx, caseID string,
 	),
 	usage AS (
 		SELECT
-			s.meta#>>'{session,caseId}' AS case_id,
+			coalesce(nullif(s.meta#>>'{session,caseId}',''), s.meta#>>'{session,caseExecution,caseId}') AS case_id,
 			count(*)::int AS session_count,
 			coalesce(sum(coalesce((s.meta#>>'{session,contextUsage,inputTokens}')::bigint, 0)), 0)::bigint AS input_tokens,
 			coalesce(sum(coalesce((s.meta#>>'{session,contextUsage,cachedTokens}')::bigint, 0)), 0)::bigint AS cached_tokens,
@@ -45,7 +45,7 @@ func (p *casePorts) CaseMetricsTx(ctx context.Context, tx pgx.Tx, caseID string,
 				END
 			), 0)::bigint AS total_tokens
 		FROM aib_cp_sessions s
-		WHERE s.meta#>>'{session,caseId}' IN (SELECT id FROM tree)
+		WHERE coalesce(nullif(s.meta#>>'{session,caseId}',''), s.meta#>>'{session,caseExecution,caseId}') IN (SELECT id FROM tree)
 		GROUP BY 1
 	)
 	SELECT t.id, t.status,

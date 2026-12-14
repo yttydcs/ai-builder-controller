@@ -34,14 +34,14 @@ func (a *App) reapCaseWorktrees(ctx context.Context, now time.Time) error {
 	}
 	rows, err := a.state.Query(ctx, `SELECT s.id, s.owner_id
 		FROM aib_cp_sessions s
-		JOIN aib_cases c ON c.id = s.meta#>>'{session,caseId}'
+		JOIN aib_cases c ON c.id = coalesce(nullif(s.meta#>>'{session,caseId}',''), s.meta#>>'{session,caseExecution,caseId}')
 		JOIN aib_cp_machines m ON m.id = coalesce(s.worker_machine_id, s.machine_id)
 		WHERE s.archived_at IS NULL
 		  AND s.status IN ('closed','error','interrupted')
 		  AND s.meta#>>'{session,worktree}' = 'true'
 		  AND coalesce(s.meta#>>'{session,worktreeCleaned}','false') = 'false'
 		  AND coalesce(s.meta#>>'{session,worktreeBranch}','') LIKE 'aib/case-%'
-		  AND NOT m.revoked AND m.instance_id <> '' AND m.instance_id = s.instance_id AND m.last_seen >= $1
+		  AND NOT m.revoked AND m.instance_id <> '' AND m.last_seen >= $1
 		  AND (
 			(coalesce(c.parent_case_id,'') <> '' AND (
 				c.status = 'succeeded'
@@ -92,7 +92,7 @@ func (a *App) reapCaseWorktrees(ctx context.Context, now time.Time) error {
 		Cwd        string
 		Branch     string
 	}
-	pRows, err := a.state.Query(ctx, `SELECT cmd.id, cmd.machine_id, cmd.instance_id, c.id, coalesce(c.projection->>'runAs', c.created_by),
+	pRows, err := a.state.Query(ctx, `SELECT cmd.id, cmd.machine_id, m.instance_id, c.id, coalesce(c.projection->>'runAs', c.created_by),
 		  CASE WHEN c.scope = 'project' THEN c.scope_id ELSE '' END,
 		  coalesce(cmd.record#>>'{command,payload,worktreePath}',''),
 		  coalesce(cmd.record#>>'{command,payload,branch}','')
@@ -105,7 +105,7 @@ func (a *App) reapCaseWorktrees(ctx context.Context, now time.Time) error {
 		  AND coalesce((cmd.record->>'worktreeCleaned')::boolean, false) = false
 		  AND coalesce(cmd.record#>>'{command,payload,worktreePath}','') <> ''
 		  AND coalesce(cmd.record#>>'{command,payload,branch}','') LIKE 'aib/case-%'
-		  AND NOT m.revoked AND m.instance_id <> '' AND m.instance_id = cmd.instance_id AND m.last_seen >= $1
+		  AND NOT m.revoked AND m.instance_id <> '' AND m.last_seen >= $1
 		  AND (
 			(coalesce(c.parent_case_id,'') <> '' AND (
 				c.status = 'succeeded'

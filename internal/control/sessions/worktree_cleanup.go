@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/ai-builder/controller/internal/contract"
@@ -19,14 +20,29 @@ func (r *Repository) QueueWorktreeCleanup(ctx context.Context, owner, id string,
 			return err
 		}
 		target := initial.Target()
-		if err := lockInstance(ctx, tx, target); err != nil {
-			return err
+		if terminal(initial.Status) || initial.Hibernated {
+			var currentInstance string
+			if err := tx.QueryRow(ctx, `SELECT instance_id FROM aib_cp_machines WHERE id=$1 AND instance_id<>'' AND NOT revoked FOR SHARE`, target.MachineID).Scan(&currentInstance); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return instanceChanged()
+				}
+				return err
+			}
+			target.InstanceID = currentInstance
+		} else {
+			if err := lockInstance(ctx, tx, target); err != nil {
+				return err
+			}
 		}
 		s, err := readSession(ctx, tx, id, true)
 		if err != nil {
 			return err
 		}
-		if err := checkExecution(s, target); err != nil {
+		if terminal(s.Status) || s.Hibernated {
+			if s.execution().MachineID != target.MachineID {
+				return contract.NewProblem(403, "SESSION_FORBIDDEN", "This session belongs to another machine.")
+			}
+		} else if err := checkExecution(s, target); err != nil {
 			return err
 		}
 		if !s.Worktree || s.WorktreeBranch == "" || s.WorktreeCleaned {

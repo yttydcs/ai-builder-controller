@@ -46,13 +46,13 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	_, rootDetailInit := c.request("GET", "/api/v1/cases/"+rootID, "", "", "", 200)
 	childID := rootDetailInit["children"].([]any)[0].(map[string]any)["id"].(string)
 
-	// Seed a closed worker session with token usage + uncleaned Case worktree on the child,
-	// and a completed case_prepare command on the root.
+	// Seed a closed worker session with token usage + uncleaned Case worktree on the child
+	// (from a prior Node instance before restart/OTA), and a completed case_prepare command on the root.
 	workerSessID := "session_gc_worker_1"
 	var ownerID string
 	require(t, a.state.QueryRow(ctx, `SELECT owner_id FROM aib_cp_machines WHERE id=$1`, machine).Scan(&ownerID))
 	_, err := a.state.Exec(ctx, `INSERT INTO aib_cp_sessions(id,owner_id,project_id,machine_id,harness_id,workspace_id,status,instance_id,updated_at,meta)
-		VALUES($1,$2,$3,$4,'codex',$5,'closed','inst-gc-1',now(),$6)`,
+		VALUES($1,$2,$3,$4,'codex',$5,'closed','inst-gc-prev',now(),$6)`,
 		workerSessID, ownerID, projID, machine, wsID, map[string]any{
 			"session": map[string]any{
 				"title":           "implement · Child M1",
@@ -72,8 +72,8 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	require(t, err)
 	prepCmdID := "prepare_" + rootID
 	_, err = a.state.Exec(ctx, `INSERT INTO aib_cp_commands(id,machine_id,instance_id,workspace_id,session_id,kind,record,result,updated_at)
-		VALUES($1,$2,'inst-gc-1',$3,'','case_prepare',$4,'{"ok":true}'::jsonb,now())
-		ON CONFLICT(id) DO UPDATE SET result='{"ok":true}'::jsonb,record=excluded.record`,
+		VALUES($1,$2,'inst-gc-prev',$3,'','case_prepare',$4,'{"ok":true}'::jsonb,now())
+		ON CONFLICT(id) DO UPDATE SET result='{"ok":true}'::jsonb,record=excluded.record,instance_id='inst-gc-prev'`,
 		prepCmdID, machine, wsID, map[string]any{
 			"command": map[string]any{
 				"id":        prepCmdID,
