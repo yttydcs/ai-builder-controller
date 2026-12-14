@@ -317,7 +317,8 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 	loaded.CandidateCommit = candidateSHA
 	loaded.Verified = true
 	loaded.Approved = true
-	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',node_id='review',integration_branch=$2,projection=$3 WHERE id=$1`, caseID, branch, loaded.State)
+	loaded.NextDueAt = nil
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',node_id='review',integration_branch=$2,next_due_at=NULL,projection=$3 WHERE id=$1`, caseID, branch, loaded.State)
 	require(t, err)
 
 	runMergeBack := func(useRuntime bool, ackBody string, wantStatus int) map[string]any {
@@ -327,6 +328,7 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 		}
 		done := make(chan resp, 1)
 		go func() {
+			defer close(done)
 			if useRuntime {
 				_, out := node.request("POST", "/api/v1/runtime/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, sessToken, "faa01021-b7d3-4e68-99bc-1f0e786dd301", wantStatus)
 				done <- resp{out}
@@ -337,7 +339,11 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 		}()
 		cmd := waitNodeCommand(t, node, base, token, "case_merge_back")
 		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", ackBody, token, "", 200)
-		return (<-done).body
+		res, ok := <-done
+		if !ok {
+			t.Fatal("merge-back request goroutine failed")
+		}
+		return res.body
 	}
 
 	// 1. ORIGIN_DIRTY -> 409.

@@ -112,13 +112,15 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	require(t, err)
 	loadedRoot.Status = "succeeded"
 	loadedRoot.Candidate = strings.Repeat("a", 40)
-	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',projection=$2 WHERE id=$1`, rootID, loadedRoot.State)
+	loadedRoot.NextDueAt = nil
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',next_due_at=NULL,projection=$2 WHERE id=$1`, rootID, loadedRoot.State)
 	require(t, err)
 
 	loadedChild, err := kernel.Load(ctx, a.state, childID, false)
 	require(t, err)
 	loadedChild.Status = "succeeded"
-	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',projection=$2 WHERE id=$1`, childID, loadedChild.State)
+	loadedChild.NextDueAt = nil
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',next_due_at=NULL,projection=$2 WHERE id=$1`, childID, loadedChild.State)
 	require(t, err)
 
 	now := time.Now().UTC()
@@ -160,7 +162,8 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	// 3. Verify user can retry a failed child Case via HTTP POST /api/v1/cases/{id}/retry.
 	loadedChild.Status = "failed"
 	loadedChild.Loops = 3
-	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='failed',projection=$2 WHERE id=$1`, childID, loadedChild.State)
+	loadedChild.NextDueAt = nil
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='failed',next_due_at=NULL,projection=$2 WHERE id=$1`, childID, loadedChild.State)
 	require(t, err)
 	retried := c.account("/api/v1/cases/"+childID+"/retry", `{"reason":"retry failed milestone"}`, 200)
 	if retried["case"].(map[string]any)["status"] != "queued" {
