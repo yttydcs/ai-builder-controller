@@ -298,9 +298,8 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 	if errObj["code"] != "MERGE_CONFLICT" {
 		t.Fatalf("expected MERGE_CONFLICT, got %v", conf)
 	}
-	details := errObj["details"].(map[string]any)
-	if len(details["conflictFiles"].([]any)) != 2 {
-		t.Fatalf("expected 2 conflictFiles, got %v", details)
+	if len(errObj["conflictFiles"].([]any)) != 2 {
+		t.Fatalf("expected 2 conflictFiles, got %v", errObj)
 	}
 
 	// 3. Success via runtime endpoint -> 200 + appends case.merged_back.
