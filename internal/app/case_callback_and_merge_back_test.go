@@ -174,11 +174,9 @@ func TestAppPostgresCaseCallbackRouting(t *testing.T) {
 	}
 
 	// 3. ResidentAgent rollover routes callback to current active session, and skips when paused.
-	resResp := c.account("/api/v1/resident-agents", fmt.Sprintf(`{"scope":"personal","machineId":%q,"name":"DutyBot","harnessId":"codex","cwd":"/workspace","enabled":true}`, machine), 201)
-	residentID := resResp["id"].(string)
-	// Trigger first session for resident agent.
-	roll1 := c.account("/api/v1/resident-agents/"+residentID+"/rollover", `{"note":"start"}`, 200)
-	oldResSess := roll1["session"].(map[string]any)["id"].(string)
+	resResp := c.account("/api/v1/resident-agents", fmt.Sprintf(`{"scope":"personal","roleKind":"router","machineId":%q,"name":"DutyBot","harnessId":"codex","cwd":"/workspace","openSession":true}`, machine), 201)
+	residentID := resResp["agent"].(map[string]any)["id"].(string)
+	oldResSess := resResp["session"].(map[string]any)["id"].(string)
 	cmd := waitNodeCommand(t, node, base, token, "open")
 	node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
 
