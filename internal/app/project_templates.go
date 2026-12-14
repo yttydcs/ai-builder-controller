@@ -272,7 +272,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 					Kind:           "agent",
 					Profile:        &kernel.Ref{ID: devProfile.ID, Version: 1},
 					TimeoutSeconds: 3600,
-					Next:           map[string]string{"reported": "accept", "error": "$failed"},
+					Next:           map[string]string{"reported": "accept", "error": "implement"},
 				},
 				"accept": {
 					Kind:   "gate",
@@ -360,7 +360,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 					Kind:           "agent",
 					Profile:        &kernel.Ref{ID: designerProfile.ID, Version: 1},
 					TimeoutSeconds: 2400,
-					Next:           map[string]string{"reported": "review", "error": "$failed"},
+					Next:           map[string]string{"reported": "review", "error": "analyze"},
 				},
 				"review": {
 					Kind:   "gate",
@@ -384,7 +384,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 					Kind:           "agent",
 					Profile:        &kernel.Ref{ID: firmwareProfile.ID, Version: 1},
 					TimeoutSeconds: 3600,
-					Next:           map[string]string{"reported": "guard", "error": "$failed"},
+					Next:           map[string]string{"reported": "guard", "error": "bringup"},
 				},
 				"guard": {
 					Kind:   "gate",
@@ -432,7 +432,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 			SchemaVersion:     1,
 			ID:                "readonly-investigate/v1",
 			Entry:             "investigate",
-			MaxLoops:          1,
+			MaxLoops:          2,
 			WakeBudgetPerHour: 6,
 			JudgePaths:        []string{},
 			Observe:           kernel.Observe{Seconds: 0, OnRegression: "fail"},
@@ -442,7 +442,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 					Kind:           "agent",
 					Profile:        &kernel.Ref{ID: analystProfile.ID, Version: 1},
 					TimeoutSeconds: 1800,
-					Next:           map[string]string{"reported": "$succeeded", "error": "$failed"},
+					Next:           map[string]string{"reported": "$succeeded", "error": "investigate"},
 				},
 			},
 		}
@@ -460,7 +460,7 @@ func BuildProjectTemplateChangeSet(templateID string, scope kernel.ScopeRef, lab
 					Kind:           "agent",
 					Profile:        &kernel.Ref{ID: opsProfile.ID, Version: 1},
 					TimeoutSeconds: 2400,
-					Next:           map[string]string{"reported": "review", "error": "$failed"},
+					Next:           map[string]string{"reported": "review", "error": "diagnose"},
 				},
 				"review": {
 					Kind:   "gate",

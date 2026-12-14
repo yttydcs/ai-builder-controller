@@ -64,7 +64,7 @@ func (r *Repository) QueueWorktreeCleanup(ctx context.Context, owner, id string,
 		}
 		out = append(out, changes...)
 		op, changes, err = r.BindOperationTx(ctx, tx, target, cmd, Operation{OwnerID: owner, ID: cmd.ID, ProjectID: s.ProjectID,
-			HarnessID: s.HarnessID, Kind: "worktree_cleanup", ExpiresAt: now.Add(10 * time.Second)}, now)
+			HarnessID: s.HarnessID, Kind: "worktree_cleanup", ExpiresAt: now.Add(time.Minute)}, now)
 		if err != nil {
 			return err
 		}
@@ -75,13 +75,61 @@ func (r *Repository) QueueWorktreeCleanup(ctx context.Context, owner, id string,
 	return op, cmd, out, err
 }
 
+func (r *Repository) QueuePreparedCaseWorktreeCleanup(ctx context.Context, target Instance, owner, projectID, caseID, cwd, branch, prepareCommandID string, now time.Time) (Operation, Command, contract.CommittedChanges, error) {
+	var op Operation
+	var cmd Command
+	var out contract.CommittedChanges
+	err := pgutil.WithTransaction(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		if err := lockInstance(ctx, tx, target); err != nil {
+			return err
+		}
+		var cleaned bool
+		if err := tx.QueryRow(ctx, `SELECT coalesce((record->>'worktreeCleaned')::boolean, false) FROM aib_cp_commands WHERE id=$1 AND kind='case_prepare' FOR UPDATE`, prepareCommandID).Scan(&cleaned); err != nil {
+			return missingRow(err)
+		}
+		if cleaned {
+			return conflict("WORKTREE_UNAVAILABLE", "Prepared Case worktree is already cleaned.")
+		}
+		var pending bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_operations WHERE kind='worktree_cleanup' AND record->>'prepareCommandId'=$1
+			AND status='pending' AND expires_at>$2)`, prepareCommandID, now).Scan(&pending); err != nil {
+			return err
+		}
+		if pending {
+			return conflict("WORKTREE_CLEANUP_PENDING", "Worktree cleanup is already pending.")
+		}
+		var changes contract.CommittedChanges
+		var err error
+		cmd, changes, err = r.QueueTx(ctx, tx, target, Command{Type: "worktree_cleanup", Payload: map[string]any{
+			"targetSessionId": caseID, "cwd": cwd, "branch": branch, "force": true,
+		}}, now)
+		if err != nil {
+			return err
+		}
+		out = append(out, changes...)
+		op, changes, err = r.BindOperationTx(ctx, tx, target, cmd, Operation{OwnerID: owner, ID: cmd.ID, ProjectID: projectID,
+			Kind: "worktree_cleanup", ExpiresAt: now.Add(2 * time.Minute)}, now)
+		if err != nil {
+			return err
+		}
+		out = append(out, changes...)
+		_, err = tx.Exec(ctx, `UPDATE aib_cp_operations SET record=record||jsonb_build_object('prepareCommandId',$2::text,'targetCaseId',$3::text) WHERE id=$1`, op.ID, prepareCommandID, caseID)
+		return err
+	})
+	return op, cmd, out, err
+}
+
 func (r *Repository) CompleteWorktreeCleanupTx(ctx context.Context, tx pgx.Tx, c Command, now time.Time) (contract.CommittedChanges, error) {
-	var session string
+	var session, prepareCmdID string
 	var epoch int64
-	err := tx.QueryRow(ctx, `SELECT record->>'targetSessionId',(record->>'targetEpoch')::bigint FROM aib_cp_operations
-		WHERE command_id=$1 AND kind='worktree_cleanup' AND status='pending' AND expires_at>$2`, c.ID, now).Scan(&session, &epoch)
+	err := tx.QueryRow(ctx, `SELECT coalesce(record->>'targetSessionId',''), coalesce((record->>'targetEpoch')::bigint,0), coalesce(record->>'prepareCommandId','') FROM aib_cp_operations
+		WHERE command_id=$1 AND kind='worktree_cleanup' AND status='pending' AND expires_at>$2`, c.ID, now).Scan(&session, &epoch, &prepareCmdID)
 	if err != nil {
 		return nil, missingRow(err)
+	}
+	if prepareCmdID != "" {
+		_, err = tx.Exec(ctx, `UPDATE aib_cp_commands SET record=record||jsonb_build_object('worktreeCleaned',true),updated_at=$2 WHERE id=$1`, prepareCmdID, now)
+		return nil, err
 	}
 	s, err := readSession(ctx, tx, session, true)
 	if err != nil {

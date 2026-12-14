@@ -40,7 +40,7 @@ func (a *App) automation(ctx, workers context.Context, c Config, keyring *crypto
 	a.shutdown = append(a.shutdown, sc.Close)
 	a.caseWake = make(chan struct{}, 1)
 	p := &casePorts{app: a, cfg: c, scripts: sc}
-	k := &kernel.Store{Pool: a.state, Clock: c.Now, Access: p, Assets: p, Delegation: p, Handoff: p, Inventory: p, Routes: p, Notifications: p, Fleet: p, Accounts: p, Sessions: p, Scripts: p, Git: caseGit{p}, MergeBack: p}
+	k := &kernel.Store{Pool: a.state, Clock: c.Now, Access: p, Assets: p, Delegation: p, Handoff: p, Inventory: p, Routes: p, Notifications: p, Fleet: p, Accounts: p, Sessions: p, Scripts: p, Git: caseGit{p}, MergeBack: p, Metrics: p}
 	p.store = k
 	a.caseStore = k
 	h.ProjectTemplates = &projectTemplateService{app: a, cfg: c}
@@ -117,6 +117,7 @@ func (a *App) automation(ctx, workers context.Context, c Config, keyring *crypto
 	sc.StartScriptScheduler(func(ctx context.Context) error { return sc.AdvanceScripts(ctx, runtime) })
 	a.start(workers, time.Second, p.wakeRoutes)
 	a.start(workers, 2*time.Second, p.observe)
+	a.start(workers, 2*time.Minute, func(ctx context.Context) error { return a.reapCaseWorktrees(ctx, c.Now()) })
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()

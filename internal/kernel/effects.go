@@ -69,7 +69,7 @@ func (s *Store) effects(ctx context.Context, tx pgx.Tx, c Case, prev State, v Ev
 			return e
 		}
 	}
-	if v.Type != "case.merge_conflicted" && c.ParentCaseID != "" && (c.terminal() || c.Status == "blocked" || c.QueueReason == "awaiting_parent_merge") && prev.Status != c.Status {
+	if v.Type != "case.merge_conflicted" && c.ParentCaseID != "" && (c.terminal() || c.Status == "blocked" || c.QueueReason == "awaiting_parent_merge" || v.Type == "case.retry_requested" && c.Status == "queued") && prev.Status != c.Status {
 		if e := add("settle", ChildSettled{nil, c.ID, c.LastSeq, c.Status, c.Candidate, c.IntegratedHead}); e != nil {
 			return e
 		}

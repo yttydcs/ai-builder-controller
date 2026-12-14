@@ -23,6 +23,7 @@ type Store struct {
 	Scripts       ScriptPort
 	Git           CaseGitPort
 	MergeBack     MergeBackPort
+	Metrics       MetricsPort
 	Notifications NotificationPort
 	Clock         func() time.Time
 }
@@ -176,6 +177,27 @@ type MergeBackDispatch struct {
 type MergeBackPort interface {
 	StartMergeBackTx(context.Context, pgx.Tx, Actor, string, MergeBackInput) (MergeBackDispatch, error)
 	FinishMergeBack(context.Context, Actor, string, string) (MergeBackResult, error)
+}
+type CaseNodeMetrics struct {
+	CaseID       string `json:"caseId"`
+	DurationMs   int64  `json:"durationMs"`
+	Active       bool   `json:"active"`
+	Attempt      int64  `json:"attempt"`
+	Loops        int    `json:"loops"`
+	MaxLoops     int    `json:"maxLoops"`
+	SessionCount int    `json:"sessionCount"`
+	InputTokens  int64  `json:"inputTokens"`
+	CachedTokens int64  `json:"cachedTokens"`
+	OutputTokens int64  `json:"outputTokens"`
+	TotalTokens  int64  `json:"totalTokens"`
+}
+type CaseTreeMetrics struct {
+	Self   CaseNodeMetrics            `json:"self"`
+	Tree   CaseNodeMetrics            `json:"tree"`
+	ByCase map[string]CaseNodeMetrics `json:"byCase,omitempty"`
+}
+type MetricsPort interface {
+	CaseMetricsTx(context.Context, pgx.Tx, string, time.Time) (CaseTreeMetrics, error)
 }
 type PersonalPrincipal struct {
 	Actor

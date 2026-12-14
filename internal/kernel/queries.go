@@ -103,6 +103,13 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 			if c.MergedBackBranch != "" {
 				m["mergedBackBranch"] = c.MergedBackBranch
 			}
+			if s.Metrics != nil {
+				metrics, err := s.Metrics.CaseMetricsTx(ctx, tx, c.ID, s.now())
+				if err != nil {
+					return err
+				}
+				m["metrics"] = metrics
+			}
 			value = m
 			return nil
 		case "draft":

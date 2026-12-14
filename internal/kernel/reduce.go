@@ -194,7 +194,8 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 	if e.LeaseEpoch != nil && e.Type != "case.lease_granted" && *e.LeaseEpoch != s.LeaseEpoch {
 		return prev, stale()
 	}
-	if p.Protocol.SchemaVersion != 1 || e.CaseID == "" || e.Seq != s.LastSeq+1 || e.Attempt != max(1, s.Attempt) || e.RecordedAt.Before(s.UpdatedAt) || e.RecordedAt.IsZero() || s.terminal() && e.Type != "case.merged_back" || s.LastSeq == 0 != (e.Type == "case.created") || s.LastSeq > 0 && e.CaseID != s.ID {
+	allowTerminal := e.Type == "case.merged_back" || (s.Status == "failed" && e.Type == "case.retry_requested" && e.Actor.Kind == "user")
+	if p.Protocol.SchemaVersion != 1 || e.CaseID == "" || e.Seq != s.LastSeq+1 || e.Attempt != max(1, s.Attempt) || e.RecordedAt.Before(s.UpdatedAt) || e.RecordedAt.IsZero() || s.terminal() && !allowTerminal || s.LastSeq == 0 != (e.Type == "case.created") || s.LastSeq > 0 && e.CaseID != s.ID {
 		return prev, conflict("Invalid event sequence, attempt or state")
 	}
 	s.Visits = maps.Clone(prev.Visits)
@@ -509,13 +510,30 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 			return prev, illegal
 		}
 		s.Children[x.ChildID] = x
-		if s.Frozen && s.Status == "waiting_dependencies" {
+		if s.Frozen && (s.Status == "waiting_dependencies" || s.Status == "waiting_human" && s.QueueReason == "child_failed") {
 			if s.allChildren() && (!p.Code || s.IntegrationHead != "") {
+				s.Packet = nil
 				s.queue("", now)
 			} else if x.Status == "failed" || x.Status == "blocked" || x.Status == "canceled" {
 				s.QueueReason = "child_failed"
 			} else if x.Status == "conflict" {
 				s.QueueReason = "merge_conflict"
+			} else if x.Status == "queued" {
+				hasBad := false
+				hasConflict := false
+				for _, ch := range s.Children {
+					if ch.Status == "failed" || ch.Status == "blocked" || ch.Status == "canceled" {
+						hasBad = true
+					} else if ch.Status == "conflict" {
+						hasConflict = true
+					}
+				}
+				if !hasBad && !hasConflict {
+					s.Packet = nil
+					s.Status = "waiting_dependencies"
+					s.QueueReason = "children"
+					s.NextDueAt = nil
+				}
 			}
 		}
 	case "case.base_pinned":
@@ -623,7 +641,7 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		case "case.blocked":
 			s.stop("blocked", x.Reason)
 		default:
-			if s.Status != "blocked" {
+			if s.Status != "blocked" && !(s.Status == "failed" && e.Actor.Kind == "user") {
 				return prev, illegal
 			}
 			if s.QueueReason == "merge_conflict" {
@@ -632,6 +650,12 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 				}
 				s.restartMerge(p)
 				break
+			}
+			if e.Actor.Kind == "user" {
+				s.Loops = 0
+				if s.ParentCaseID != "" {
+					s.IntegrationHead = ""
+				}
 			}
 			s.enter(p, p.Protocol.Entry, true)
 		}
