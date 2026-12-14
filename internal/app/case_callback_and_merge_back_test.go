@@ -454,7 +454,7 @@ func TestAppPostgresCodeCaseClosesWorkerAndReportsNoCapacity(t *testing.T) {
 	node.request("POST", base+"/sessions/"+workerSessID+"/events", `{"events":[{"eventId":"idle1","type":"status","data":{"status":"idle"}}]}`, token, "", 200)
 	require(t, ports.observe(ctx))
 
-	diffCmd := waitNodeCommand(t, node, base, token, "case_diff")
+	diffCmd := waitNodeCommand(t, node, base, token, string(workspaces.CaseDiff))
 	diffExec, err := json.Marshal(diffCmd["payload"].(map[string]any)["caseExecution"])
 	require(t, err)
 	node.request("POST", base+"/commands/"+diffCmd["id"].(string)+"/result", fmt.Sprintf(`{"ok":true,"caseGit":{"workspaceId":%q,"caseExecution":%s,"branch":%q,"baseCommit":%q,"headCommit":%q,"diffSha256":%q,"changedPaths":["main.go"],"clean":true}}`,
