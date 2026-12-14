@@ -40,9 +40,10 @@ func (a *App) automation(ctx, workers context.Context, c Config, keyring *crypto
 	a.shutdown = append(a.shutdown, sc.Close)
 	a.caseWake = make(chan struct{}, 1)
 	p := &casePorts{app: a, cfg: c, scripts: sc}
-	k := &kernel.Store{Pool: a.state, Clock: c.Now, Access: p, Assets: p, Delegation: p, Handoff: p, Inventory: p, Routes: p, Notifications: p, Fleet: p, Accounts: p, Sessions: p, Scripts: p, Git: caseGit{p}}
+	k := &kernel.Store{Pool: a.state, Clock: c.Now, Access: p, Assets: p, Delegation: p, Handoff: p, Inventory: p, Routes: p, Notifications: p, Fleet: p, Accounts: p, Sessions: p, Scripts: p, Git: caseGit{p}, MergeBack: p}
 	p.store = k
 	a.caseStore = k
+	h.ProjectTemplates = &projectTemplateService{app: a, cfg: c}
 	kernelhttp.Register(r, kernelhttp.Handler{Store: k, Mutation: api.Mutation{Pool: a.state, Cipher: cipher}, Authorize: func(req *http.Request) (kernel.Actor, error) { return p.actor(req, h) }})
 	ext := scriptNode{a, h, sc, c}
 	h.NodeExtensions = ext

@@ -59,6 +59,20 @@ type Handler struct {
 	PrefetchSkills        PrefetchSkills
 	MessageSkills         MessageSkills
 	MessageSkillsLock     func() func()
+	ProjectTemplates      ProjectTemplates
+}
+
+type ProjectTemplateSummary struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Protocols   []string `json:"protocols"`
+}
+
+type ProjectTemplates interface {
+	List() []ProjectTemplateSummary
+	Validate(templateID string) error
+	Apply(ctx context.Context, userID, projectID, templateID string) error
 }
 
 func New(c Config) *Handler {

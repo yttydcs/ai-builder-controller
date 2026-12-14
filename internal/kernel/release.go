@@ -73,6 +73,26 @@ func (s *Store) publish(ctx context.Context, tx pgx.Tx, a Actor, c candidate, ro
 	return out, e
 }
 
+func (s *Store) PublishDirectTx(ctx context.Context, tx pgx.Tx, a Actor, in DraftInput) (Release, error) {
+	var out Release
+	r := in.Scope
+	if e := s.AuthorizeTx(ctx, tx, a, r, "publish"); e != nil {
+		return out, e
+	}
+	v, e := head(ctx, tx, r, true)
+	if e != nil {
+		return out, e
+	}
+	if v != in.BaseVersion {
+		return out, configStale()
+	}
+	c, _, e := s.build(ctx, tx, a, in)
+	if e != nil {
+		return out, e
+	}
+	return s.publish(ctx, tx, a, c, nil)
+}
+
 func DraftScopeTx(ctx context.Context, tx pgx.Tx, id string) (ScopeRef, error) {
 	var r ScopeRef
 	e := tx.QueryRow(ctx, "select scope,scope_id from aib_automation_drafts where id=$1", id).Scan(&r.Scope, &r.ID)

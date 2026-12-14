@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -163,6 +164,20 @@ func (p *casePorts) AuthorizeEventTx(ctx context.Context, tx pgx.Tx, c kernel.Ca
 	user := e.Actor.ID
 	switch e.Actor.Kind {
 	case "session":
+		if e.Type == "case.merged_back" {
+			var owner, project string
+			var archived bool
+			var exec json.RawMessage
+			err := tx.QueryRow(ctx, `SELECT owner_id,project_id,archived_at IS NOT NULL,meta#>'{session,caseExecution}' FROM aib_cp_sessions WHERE id=$1`, user).Scan(&owner, &project, &archived, &exec)
+			if err != nil || archived || len(exec) > 0 && string(exec) != "null" {
+				return messagingDenied()
+			}
+			if c.Scope.Scope == "project" && project != c.Scope.ID || c.Scope.Scope == "personal" && (project != "" || owner != c.Scope.ID) {
+				return messagingDenied()
+			}
+			user = owner
+			break
+		}
 		if c.Execution == nil || c.Execution.ExternalID != user {
 			return messagingDenied()
 		}

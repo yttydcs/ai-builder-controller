@@ -89,12 +89,19 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 			}
 			if c.Candidate != "" {
 				m["candidate"] = c.Candidate
+				m["candidateCommit"] = c.Candidate
 			}
 			if c.CompletionReason != "" {
 				m["completionReason"] = c.CompletionReason
 			}
 			if c.IntegrationBranch != "" {
 				m["integrationBranch"] = c.IntegrationBranch
+			}
+			if c.MergedBackCommit != "" {
+				m["mergedBackCommit"] = c.MergedBackCommit
+			}
+			if c.MergedBackBranch != "" {
+				m["mergedBackBranch"] = c.MergedBackBranch
 			}
 			value = m
 			return nil
@@ -169,8 +176,9 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 			case "cases":
 				var card struct {
 					CaseCard
-					Protocol Protocol
-					Children map[string]json.RawMessage
+					Candidate string `json:"candidate"`
+					Protocol  Protocol
+					Children  map[string]json.RawMessage
 				}
 				if e = json.Unmarshal(data, &card); e != nil {
 					return e
@@ -179,11 +187,24 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 				if card.ProtocolNodes == nil {
 					card.ProtocolNodes = card.Protocol.summary()
 				}
+				if card.CandidateCommit == "" && card.Candidate != "" {
+					card.CandidateCommit = card.Candidate
+				}
 				items = append(items, card.CaseCard)
 			case "inbox":
 				var v entry
 				if e = json.Unmarshal(data, &v); e != nil {
 					return e
+				}
+				if v.Case.CandidateCommit == "" {
+					var legacy struct {
+						Case struct {
+							Candidate string `json:"candidate"`
+						} `json:"case"`
+					}
+					if json.Unmarshal(data, &legacy) == nil && legacy.Case.Candidate != "" {
+						v.Case.CandidateCommit = legacy.Case.Candidate
+					}
 				}
 				items = append(items, v)
 			default:

@@ -22,6 +22,7 @@ type Store struct {
 	Sessions      SessionPort
 	Scripts       ScriptPort
 	Git           CaseGitPort
+	MergeBack     MergeBackPort
 	Notifications NotificationPort
 	Clock         func() time.Time
 }
@@ -152,6 +153,29 @@ type ScriptPort interface {
 type CaseGitPort interface {
 	EnqueueTx(context.Context, pgx.Tx, GitDispatch) (ExecutionBinding, error)
 	Result(context.Context, ExecutionBinding) (GitObservation, error)
+}
+type MergeBackInput struct {
+	Strategy string `json:"strategy,omitempty"`
+}
+type MergeBackResult struct {
+	Merged          bool   `json:"merged"`
+	AlreadyMerged   bool   `json:"alreadyMerged"`
+	CaseID          string `json:"caseId"`
+	WorkspaceID     string `json:"workspaceId"`
+	Branch          string `json:"branch"`
+	TargetBranch    string `json:"targetBranch,omitempty"`
+	BeforeHead      string `json:"beforeHead,omitempty"`
+	HeadCommit      string `json:"headCommit"`
+	CandidateCommit string `json:"candidateCommit"`
+	Strategy        string `json:"strategy"`
+}
+type MergeBackDispatch struct {
+	CommandID string           `json:"commandId,omitempty"`
+	Result    *MergeBackResult `json:"result,omitempty"`
+}
+type MergeBackPort interface {
+	StartMergeBackTx(context.Context, pgx.Tx, Actor, string, MergeBackInput) (MergeBackDispatch, error)
+	FinishMergeBack(context.Context, Actor, string, string) (MergeBackResult, error)
 }
 type PersonalPrincipal struct {
 	Actor

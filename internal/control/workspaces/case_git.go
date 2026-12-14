@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	CaseDiff    Kind = "git_diff"
-	CasePrepare Kind = "case_prepare"
-	CaseMerge   Kind = "case_merge"
+	CaseDiff      Kind = "git_diff"
+	CasePrepare   Kind = "case_prepare"
+	CaseMerge     Kind = "case_merge"
+	CaseMergeBack Kind = "case_merge_back"
 )
 
 type CaseExecution struct {

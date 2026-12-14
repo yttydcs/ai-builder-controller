@@ -45,7 +45,7 @@ type OnACK func(context.Context, pgx.Tx, Command, *Session, ACK) (contract.Commi
 func machineCommand(kind string) bool {
 	switch kind {
 	case "inspect", "inspect_cancel", "account_sync", "harness_sync", "machine_settings", "self_update",
-		"repo_sync", "case_merge", "case_prepare", "git_diff", "workspace_probe", "workspace_files", "workspace_prepare", "workspace_derive",
+		"repo_sync", "case_merge", "case_prepare", "case_merge_back", "git_diff", "workspace_probe", "workspace_files", "workspace_prepare", "workspace_derive",
 		"workspace_delete", "workspace_diff", "workspace_merge_back", "worktree_cleanup", "configuration_sync", "resource_sync":
 		return true
 	}

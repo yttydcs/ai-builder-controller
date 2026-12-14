@@ -52,6 +52,11 @@ func Load(ctx context.Context, db pgutil.DB, id string, lock bool) (Case, error)
 		if c.ProtocolNodes == nil {
 			c.ProtocolNodes = c.Snapshot.Protocol.summary()
 		}
+		if c.CandidateCommit == "" && c.Candidate != "" {
+			c.CandidateCommit = c.Candidate
+		} else if c.Candidate == "" && c.CandidateCommit != "" {
+			c.Candidate = c.CandidateCommit
+		}
 	}
 	return c, e
 }
@@ -128,7 +133,7 @@ func (s *Store) AppendTx(ctx context.Context, tx pgx.Tx, cmd AppendEvent) (Appen
 	if e != nil {
 		return AppendResult{}, e
 	}
-	if cmd.Actor.Kind == "session" && cmd.Type != "case.claim_recorded" {
+	if cmd.Actor.Kind == "session" && cmd.Type != "case.claim_recorded" && cmd.Type != "case.merged_back" {
 		return AppendResult{}, forbidden()
 	}
 	return s.append(ctx, tx, c, cmd)

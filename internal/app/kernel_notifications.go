@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ai-builder/controller/internal/capabilities/messaging"
 	"github.com/ai-builder/controller/internal/contract"
+	"github.com/ai-builder/controller/internal/control/sessions"
 	"github.com/ai-builder/controller/internal/kernel"
 	"github.com/ai-builder/controller/internal/pgutil"
 
@@ -78,10 +80,276 @@ func (p *casePorts) Deliver(ctx context.Context, x kernel.Effect) error {
 				return e
 			}
 		}
+		if e = p.deliverCaseCallbackTx(ctx, tx, c, x); e != nil {
+			return e
+		}
 		p.hint(ctx, "case", c.ID, c.LastSeq)
 		return nil
 	})
 }
+
+func caseCallbackReceipt(c kernel.Case) (string, bool) {
+	if c.ParentCaseID != "" {
+		return "", false
+	}
+	switch c.Status {
+	case "succeeded", "failed", "canceled":
+		return "case_cb_" + c.ID + "_" + c.Status, true
+	case "blocked":
+		return fmt.Sprintf("case_cb_%s_blocked_%d", c.ID, c.Attempt), true
+	default:
+		return "", false
+	}
+}
+
+func caseStatusLabel(status string) string {
+	switch status {
+	case "succeeded":
+		return "已完成"
+	case "failed":
+		return "执行失败"
+	case "blocked":
+		return "已阻塞"
+	case "canceled":
+		return "已取消"
+	default:
+		return status
+	}
+}
+
+func caseChildProgress(c kernel.Case) (done, total int) {
+	total = len(c.Children)
+	for _, child := range c.Children {
+		if child.Status == "succeeded" {
+			done++
+		}
+	}
+	return done, total
+}
+
+func formatCaseCallback(c kernel.Case) string {
+	title := strings.TrimSpace(c.Title)
+	if title == "" {
+		title = c.ID
+	}
+	var lines []string
+	lines = append(lines, fmt.Sprintf("后台事项「%s」（%s）%s。", title, c.ID, caseStatusLabel(c.Status)))
+	if c.Snapshot.Code {
+		if c.IntegrationBranch != "" {
+			lines = append(lines, "集成分支："+c.IntegrationBranch)
+		}
+		if c.Candidate != "" {
+			lines = append(lines, "候选提交："+c.Candidate)
+		}
+	}
+	if done, total := caseChildProgress(c); total > 0 {
+		lines = append(lines, fmt.Sprintf("子里程碑：已完成 %d/%d", done, total))
+	}
+	reason := c.QueueReason
+	if reason == "" {
+		reason = c.CompletionReason
+	}
+	switch c.Status {
+	case "succeeded":
+		if c.Snapshot.Code && c.Candidate != "" && c.MergedBackCommit == "" {
+			branch := c.IntegrationBranch
+			if branch == "" {
+				branch = "aib/case-" + c.ID
+			}
+			lines = append(lines, fmt.Sprintf("请核对验收结果后执行 `aib case merge-back %s` 将候选提交合回目标工作区；若返回 `ORIGIN_DIRTY`，切勿覆盖未提交改动，请直接告知用户处理；若返回 `MERGE_CONFLICT`，请基于 `%s` 解决冲突、完成验证后再向用户汇报。", c.ID, branch))
+		} else {
+			lines = append(lines, "请向用户简明汇报后台事项的完成结果。")
+		}
+	case "failed", "blocked":
+		if reason != "" {
+			lines = append(lines, "原因："+reason)
+		}
+		lines = append(lines, "请向用户总结失败或阻塞原因，并说明建议的下一步处理方案。")
+	case "canceled":
+		if reason != "" {
+			lines = append(lines, "原因："+reason)
+		}
+		lines = append(lines, "请按需向用户同步后台事项已取消的状态。")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func caseCallbackAttributes(c kernel.Case) (json.RawMessage, error) {
+	attrs := map[string]any{
+		"kind":       "case_callback",
+		"caseId":     c.ID,
+		"title":      c.Title,
+		"status":     c.Status,
+		"protocolId": c.ProtocolID,
+		"attempt":    c.Attempt,
+	}
+	if c.WorkspaceID != "" {
+		attrs["workspaceId"] = c.WorkspaceID
+	}
+	if c.IntegrationBranch != "" {
+		attrs["integrationBranch"] = c.IntegrationBranch
+	}
+	if c.Candidate != "" {
+		attrs["candidateCommit"] = c.Candidate
+	}
+	if c.MergedBackCommit != "" {
+		attrs["mergedBackCommit"] = c.MergedBackCommit
+	}
+	if c.MergedBackBranch != "" {
+		attrs["mergedBackBranch"] = c.MergedBackBranch
+	}
+	if c.QueueReason != "" {
+		attrs["queueReason"] = c.QueueReason
+	}
+	if c.CompletionReason != "" {
+		attrs["completionReason"] = c.CompletionReason
+	}
+	if done, total := caseChildProgress(c); total > 0 {
+		attrs["childSucceeded"] = done
+		attrs["childTotal"] = total
+	}
+	raw, err := json.Marshal(attrs)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func sessionEndedStatus(status string) bool {
+	return status == "closed" || status == "error" || status == "interrupted" || status == "closing"
+}
+
+func (p *casePorts) deliverCaseCallbackTx(ctx context.Context, tx pgx.Tx, c kernel.Case, x kernel.Effect) error {
+	receipt, ok := caseCallbackReceipt(c)
+	if !ok {
+		return nil
+	}
+	var meta struct {
+		Type string `json:"type"`
+	}
+	if len(x.Input) > 0 && json.Unmarshal(x.Input, &meta) == nil && meta.Type == "case.merged_back" {
+		return nil
+	}
+	callbackText := formatCaseCallback(c)
+	attrsJSON, err := caseCallbackAttributes(c)
+	if err != nil {
+		return err
+	}
+
+	if c.SourceSessionID != "" {
+		targetSessionID, err := p.resolveCaseCallbackSessionTx(ctx, tx, c.SourceSessionID)
+		if err != nil || targetSessionID == "" {
+			return err
+		}
+		var delivered bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_session_receipts WHERE session_id=$1 AND kind='inbox' AND receipt_id=$2)`, targetSessionID, receipt).Scan(&delivered); err != nil {
+			return err
+		}
+		if delivered {
+			return nil
+		}
+		_, changes, err := p.app.control.Sessions.EnqueueInboxTx(ctx, tx, targetSessionID, receipt, sessions.InboxEntry{
+			Kind:         "message",
+			Text:         callbackText,
+			Source:       "case_callback",
+			SenderUserID: c.RunAs,
+			Attributes:   attrsJSON,
+		}, p.cfg.Now())
+		if err != nil {
+			var prob *contract.Problem
+			if errors.As(err, &prob) && (prob.Code == "SESSION_TERMINAL" || prob.Code == "NOT_FOUND" || prob.Code == "INBOX_CONFLICT") {
+				return nil
+			}
+			return err
+		}
+		if len(changes) > 0 {
+			p.publish(ctx, changes)
+		}
+		return nil
+	}
+
+	if p.app.messageStore == nil {
+		return nil
+	}
+	eventID := "event_" + receipt
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_events WHERE id=$1)`, eventID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	title := strings.TrimSpace(c.Title)
+	if title == "" {
+		title = c.ID
+	}
+	event := messaging.PlatformEvent{
+		ID:          eventID,
+		SourceID:    "src_case_" + c.ID,
+		SubjectKind: "case",
+		SubjectID:   c.ID,
+		Scope:       c.Scope.Scope,
+		ProjectID:   projectID(c.Scope),
+		EventType:   "case." + c.Status,
+		Summary:     callbackText,
+		RootEventID: eventID,
+		CreatedAt:   p.cfg.Now(),
+		Payload:     attrsJSON,
+	}
+	if err := p.app.messageStore.PublishCaseNotification(ctx, tx, c.RunAs, title, event, ""); err != nil {
+		return err
+	}
+	pgutil.AfterCommit(ctx, p.app.messageStore.Signal)
+	return nil
+}
+
+func (p *casePorts) resolveCaseCallbackSessionTx(ctx context.Context, tx pgx.Tx, sourceSessionID string) (string, error) {
+	var archived bool
+	var status, residentID string
+	err := tx.QueryRow(ctx, `SELECT archived_at IS NOT NULL, status, coalesce(resident_id, meta#>>'{session,residentAgentId}', '') FROM aib_cp_sessions WHERE id=$1`, sourceSessionID).Scan(&archived, &status, &residentID)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if residentID == "" {
+		err := tx.QueryRow(ctx, `SELECT id FROM aib_cp_resident_agents WHERE active_session_id=$1 LIMIT 1`, sourceSessionID).Scan(&residentID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+	}
+	if residentID != "" {
+		var activeSessionID string
+		var enabled, residentCircuitBroken bool
+		err := tx.QueryRow(ctx, `SELECT active_session_id, coalesce((record->>'enabled')::boolean, false), coalesce((record->>'circuitBroken')::boolean, false) FROM aib_cp_resident_agents WHERE id=$1`, residentID).Scan(&activeSessionID, &enabled, &residentCircuitBroken)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !enabled || residentCircuitBroken || activeSessionID == "" {
+			return "", nil
+		}
+		var targetArchived, targetCircuitBroken bool
+		var targetStatus string
+		err = tx.QueryRow(ctx, `SELECT archived_at IS NOT NULL, status, coalesce((meta#>>'{session,circuitBroken}')::boolean, false) FROM aib_cp_sessions WHERE id=$1`, activeSessionID).Scan(&targetArchived, &targetStatus, &targetCircuitBroken)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if targetArchived || targetCircuitBroken || sessionEndedStatus(targetStatus) {
+			return "", nil
+		}
+		return activeSessionID, nil
+	}
+	if !found || archived || sessionEndedStatus(status) {
+		return "", nil
+	}
+	return sourceSessionID, nil
+}
+
 func (m *messagePorts) decisionAccess(ctx context.Context, user string, item messaging.MessageInteraction) (bool, bool, error) {
 	s := kernel.ScopeRef{Scope: item.Scope, ID: item.ProjectID}
 	if item.Scope == "personal" {

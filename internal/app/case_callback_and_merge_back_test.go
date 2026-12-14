@@ -1,0 +1,341 @@
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/ai-builder/controller/internal/contract"
+	"github.com/ai-builder/controller/internal/control/sessions"
+	"github.com/ai-builder/controller/internal/control/workspaces"
+	"github.com/ai-builder/controller/internal/kernel"
+	"github.com/ai-builder/controller/internal/testkit"
+)
+
+func TestCaseCallbackFormattingAndReceipt(t *testing.T) {
+	rootCode := kernel.Case{
+		State: kernel.State{
+			CaseCard: kernel.CaseCard{
+				ID:                "case_abc123",
+				Title:             "修复登录态刷新",
+				Status:            "succeeded",
+				Attempt:           1,
+				IntegrationBranch: "aib/case-case_abc123",
+				CandidateCommit:   strings.Repeat("a", 40),
+			},
+			WorkspaceID: "ws_1",
+			Candidate:   strings.Repeat("a", 40),
+			Children: map[string]kernel.ChildSettled{
+				"case_c1": {Status: "succeeded"},
+				"case_c2": {Status: "succeeded"},
+			},
+		},
+		ProtocolID: "software-deliver/v1",
+		Snapshot:   kernel.ProtocolSnapshot{Code: true},
+	}
+
+	receipt, ok := caseCallbackReceipt(rootCode)
+	if !ok || receipt != "case_cb_case_abc123_succeeded" {
+		t.Fatalf("unexpected receipt: %q %v", receipt, ok)
+	}
+	text := formatCaseCallback(rootCode)
+	for _, want := range []string{"修复登录态刷新", "aib/case-case_abc123", "aib case merge-back case_abc123", "ORIGIN_DIRTY", "MERGE_CONFLICT", "已完成 2/2"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("callback text missing %q:\n%s", want, text)
+		}
+	}
+	rawAttrs, err := caseCallbackAttributes(rootCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attrs map[string]any
+	if err := json.Unmarshal(rawAttrs, &attrs); err != nil {
+		t.Fatal(err)
+	}
+	if attrs["kind"] != "case_callback" || attrs["caseId"] != "case_abc123" || attrs["candidateCommit"] != strings.Repeat("a", 40) || attrs["integrationBranch"] != "aib/case-case_abc123" {
+		t.Fatalf("unexpected callback attrs: %v", attrs)
+	}
+
+	// Already merged back should not tell agent to run merge-back again.
+	alreadyMerged := rootCode
+	alreadyMerged.MergedBackCommit = strings.Repeat("b", 40)
+	if strings.Contains(formatCaseCallback(alreadyMerged), "aib case merge-back") {
+		t.Fatalf("already-merged callback should not suggest merge-back: %s", formatCaseCallback(alreadyMerged))
+	}
+
+	// Blocked receipt includes attempt number.
+	blocked := rootCode
+	blocked.Status = "blocked"
+	blocked.Attempt = 2
+	blocked.QueueReason = "merge_conflict"
+	receipt, ok = caseCallbackReceipt(blocked)
+	if !ok || receipt != "case_cb_case_abc123_blocked_2" {
+		t.Fatalf("unexpected blocked receipt: %q %v", receipt, ok)
+	}
+	if !strings.Contains(formatCaseCallback(blocked), "merge_conflict") {
+		t.Fatalf("blocked callback missing reason: %s", formatCaseCallback(blocked))
+	}
+
+	// Child cases and non-terminal/non-blocked statuses produce no callback receipt.
+	child := rootCode
+	child.ParentCaseID = "case_parent"
+	if _, ok := caseCallbackReceipt(child); ok {
+		t.Fatal("child case should not produce callback receipt")
+	}
+	running := rootCode
+	running.Status = "running"
+	if _, ok := caseCallbackReceipt(running); ok {
+		t.Fatal("running case should not produce callback receipt")
+	}
+}
+
+func TestParseMergeBackFailure(t *testing.T) {
+	p := &casePorts{}
+
+	dirtyOutcome := workspaces.Result{
+		OK:    false,
+		Error: "dirty",
+		Value: json.RawMessage(`{"code":"ORIGIN_DIRTY","details":{"branch":"main"}}`),
+	}
+	err := p.parseMergeBackFailure(t.Context(), "case_1", dirtyOutcome)
+	var prob *contract.Problem
+	if !errors.As(err, &prob) || prob.Status != 409 || prob.Code != "ORIGIN_DIRTY" {
+		t.Fatalf("expected 409 ORIGIN_DIRTY, got %v", err)
+	}
+
+	conflictOutcome := workspaces.Result{
+		OK:    false,
+		Error: "conflict in main.go",
+		Value: json.RawMessage(`{"code":"MERGE_CONFLICT","details":{"conflictFiles":["cmd/main.go"],"branch":"aib/case-case_1","candidateCommit":"` + strings.Repeat("c", 40) + `"}}`),
+	}
+	err = p.parseMergeBackFailure(t.Context(), "case_1", conflictOutcome)
+	if !errors.As(err, &prob) || prob.Status != 409 || prob.Code != "MERGE_CONFLICT" {
+		t.Fatalf("expected 409 MERGE_CONFLICT, got %v", err)
+	}
+	files, ok := prob.Details["conflictFiles"].([]any)
+	if !ok || len(files) != 1 || files[0] != "cmd/main.go" {
+		t.Fatalf("expected conflictFiles=[cmd/main.go], got %v", prob.Details["conflictFiles"])
+	}
+
+	plainOutcome := workspaces.Result{OK: false, Error: "git failed"}
+	err = p.parseMergeBackFailure(t.Context(), "case_1", plainOutcome)
+	if !errors.As(err, &prob) || prob.Status != 409 || prob.Code != "WORKSPACE_COMMAND_FAILED" {
+		t.Fatalf("expected 409 WORKSPACE_COMMAND_FAILED, got %v", err)
+	}
+}
+
+func TestAppPostgresCaseCallbackRouting(t *testing.T) {
+	a, c := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	c.signIn("bootstrap", "callback@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	base := "/api/v1/machines/" + machine
+	ports := a.caseStore.Notifications.(*casePorts)
+	ctx := t.Context()
+
+	// Seed a simple review protocol in personal scope.
+	applyBody := `{"scope":{"scope":"personal"},"baseVersion":0,"changes":{"protocols":[` + reviewProtocol + `]}}`
+	draft := c.account("/api/v1/automation/apply", applyBody, 202)
+	c.account("/api/v1/automation/drafts/"+draft["draftId"].(string)+"/decision", fmt.Sprintf(`{"optionId":"approve","expectedVersion":0,"candidateHash":%q}`, draft["candidateHash"]), 200)
+
+	openSession := func(title string) string {
+		t.Helper()
+		id := c.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace","title":%q,"autoApprove":true}`, machine, title), 201)["id"].(string)
+		cmd := waitNodeCommand(t, node, base, token, "open")
+		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+		return id
+	}
+
+	// 1. Normal unarchived session receives callback once (idempotent on replay).
+	normalSess := openSession("Normal")
+	handoff := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Normal Case","objective":"Check"}`, normalSess), 201)
+	normalCaseID := handoff["id"].(string)
+	c.account("/api/v1/cases/"+normalCaseID+"/cancel", `{"reason":"done"}`, 200)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: normalCaseID, Seq: 2, Kind: "notify"}))
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: normalCaseID, Seq: 2, Kind: "notify"}))
+	inbox, err := a.control.Sessions.Inbox(ctx, normalSess, 50)
+	require(t, err)
+	if len(inbox) != 1 || inbox[0].Source != "case_callback" || !strings.Contains(inbox[0].Text, normalCaseID) {
+		t.Fatalf("expected 1 callback inbox entry for normal session, got %+v", inbox)
+	}
+
+	// 2. Archived session skips callback cleanly.
+	archivedSess := openSession("Archived")
+	archCase := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Archived Case","objective":"Check"}`, archivedSess), 201)["id"].(string)
+	node.request("POST", base+"/sessions/"+archivedSess+"/events", `{"events":[{"eventId":"close_arch","type":"status","data":{"status":"closed"}}]}`, token, "", 200)
+	c.account("/api/v1/sessions/"+archivedSess+"/archive", "{}", 200)
+	c.account("/api/v1/cases/"+archCase+"/cancel", `{"reason":"canceled"}`, 200)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: archCase, Seq: 2, Kind: "notify"}))
+	archInbox, err := a.control.Sessions.Inbox(ctx, archivedSess, 50)
+	require(t, err)
+	if len(archInbox) != 0 {
+		t.Fatalf("archived session should receive 0 callbacks, got %d", len(archInbox))
+	}
+
+	// 3. ResidentAgent rollover routes callback to current active session, and skips when paused.
+	resResp := c.account("/api/v1/resident-agents", fmt.Sprintf(`{"scope":"personal","machineId":%q,"name":"DutyBot","harnessId":"codex","cwd":"/workspace","enabled":true}`, machine), 201)
+	residentID := resResp["id"].(string)
+	// Trigger first session for resident agent.
+	roll1 := c.account("/api/v1/resident-agents/"+residentID+"/rollover", `{"note":"start"}`, 200)
+	oldResSess := roll1["session"].(map[string]any)["id"].(string)
+	cmd := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// Hand off a case from oldResSess.
+	resCaseID := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Resident Case","objective":"Check"}`, oldResSess), 201)["id"].(string)
+
+	// Rollover resident agent to a new active session.
+	roll2 := c.account("/api/v1/resident-agents/"+residentID+"/rollover", `{"note":"rotate"}`, 200)
+	newResSess := roll2["session"].(map[string]any)["id"].(string)
+	if newResSess == oldResSess {
+		t.Fatal("expected rollover to create a new session")
+	}
+	cmd2 := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+cmd2["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// Terminate the case and deliver callback -> should land in newResSess!
+	c.account("/api/v1/cases/"+resCaseID+"/cancel", `{"reason":"resident_done"}`, 200)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: resCaseID, Seq: 2, Kind: "notify"}))
+	newInbox, err := a.control.Sessions.Inbox(ctx, newResSess, 50)
+	require(t, err)
+	if len(newInbox) != 1 || newInbox[0].Source != "case_callback" || !strings.Contains(newInbox[0].Text, resCaseID) {
+		t.Fatalf("expected callback routed to new resident session %s, got %+v", newResSess, newInbox)
+	}
+
+	// Pause resident agent (enabled=false) and verify callback is skipped.
+	pausedCaseID := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Paused Case","objective":"Check"}`, newResSess), 201)["id"].(string)
+	_, err = a.state.Exec(ctx, `UPDATE aib_cp_resident_agents SET record=jsonb_set(record,'{enabled}','false'::jsonb) WHERE id=$1`, residentID)
+	require(t, err)
+	c.account("/api/v1/cases/"+pausedCaseID+"/cancel", `{"reason":"paused"}`, 200)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: pausedCaseID, Seq: 2, Kind: "notify"}))
+	afterPauseInbox, err := a.control.Sessions.Inbox(ctx, newResSess, 50)
+	require(t, err)
+	if len(afterPauseInbox) != 1 {
+		t.Fatalf("paused resident agent should not receive new callbacks, got %d", len(afterPauseInbox))
+	}
+
+	// 4. Sessionless case publishes platform event once (idempotent).
+	sessionlessID := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"protocolId":"review/v1","title":"Sessionless Case","objective":"Direct"}`, 201)["id"].(string)
+	c.account("/api/v1/cases/"+sessionlessID+"/cancel", `{"reason":"manual"}`, 200)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: sessionlessID, Seq: 2, Kind: "notify"}))
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: sessionlessID, Seq: 2, Kind: "notify"}))
+	var eventCount int
+	require(t, a.state.QueryRow(ctx, `SELECT count(*) FROM aib_events WHERE id=$1 AND event_type='case.canceled'`, "event_case_cb_"+sessionlessID+"_canceled").Scan(&eventCount))
+	if eventCount != 1 {
+		t.Fatalf("expected 1 platform event for sessionless case, got %d", eventCount)
+	}
+	_ = sessions.InboxEntry{}
+}
+
+func TestAppPostgresCaseMergeBack(t *testing.T) {
+	a, c := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	c.signIn("bootstrap", "mergeback@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	base := "/api/v1/machines/" + machine
+	ctx := t.Context()
+
+	projID := c.account("/api/v1/projects", fmt.Sprintf(`{"name":"MergeBackProj","templateId":"software","initialLocations":[{"machineId":%q,"cwd":"/workspace","mode":"attached"}]}`, machine), 201)["id"].(string)
+	w := c.account("/api/v1/workspaces", fmt.Sprintf(`{"name":"Main","kind":"main","projectId":%q,"machineId":%q,"path":"/workspace"}`, projID, machine), 201)
+	wsID := w["workspace"].(map[string]any)["id"].(string)
+	node.request("POST", base+"/commands/"+w["commandId"].(string)+"/result", fmt.Sprintf(`{"ok":true,"workspaceResult":{"id":%q,"kind":"main","path":"/workspace","repos":[]}}`, wsID), token, "", 200)
+
+	// Open a non-worker interactive session for runtime merge-back verification.
+	sessID := c.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"projectId":%q,"workspaceId":%q,"harnessId":"codex","cwd":"/workspace","title":"Owner"}`, machine, projID, wsID), 201)["id"].(string)
+	openCmd := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+openCmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+	sessToken := openCmd["payload"].(map[string]any)["sessionToken"].(string)
+
+	// Create a software-deliver/v1 case and transition its projection to succeeded code case with candidate commit.
+	created := c.account("/api/v1/cases", fmt.Sprintf(`{"scope":{"scope":"project","id":%q},"protocolId":"software-deliver/v1","workspaceId":%q,"title":"Deliver Fix","objective":"Fix bug"}`, projID, wsID), 201)
+	caseID := created["id"].(string)
+	candidateSHA := strings.Repeat("d", 40)
+	beforeSHA := strings.Repeat("a", 40)
+	mergedSHA := strings.Repeat("e", 40)
+	branch := "aib/case-" + caseID
+
+	loaded, err := kernel.Load(ctx, a.state, caseID, false)
+	require(t, err)
+	loaded.Status = "succeeded"
+	loaded.CompletionReason = "completed"
+	loaded.NodeID = "review"
+	loaded.IntegrationBranch = branch
+	loaded.BaseCommit = beforeSHA
+	loaded.Candidate = candidateSHA
+	loaded.CandidateCommit = candidateSHA
+	loaded.Verified = true
+	loaded.Approved = true
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='succeeded',node_id='review',integration_branch=$2,projection=$3 WHERE id=$1`, caseID, branch, loaded.State)
+	require(t, err)
+
+	runMergeBack := func(useRuntime bool, ackBody string, wantStatus int) map[string]any {
+		t.Helper()
+		type resp struct {
+			body map[string]any
+		}
+		done := make(chan resp, 1)
+		go func() {
+			if useRuntime {
+				_, out := node.request("POST", "/api/v1/runtime/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, sessToken, "", wantStatus)
+				done <- resp{out}
+			} else {
+				out := c.account("/api/v1/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, wantStatus)
+				done <- resp{out}
+			}
+		}()
+		cmd := waitNodeCommand(t, node, base, token, "case_merge_back")
+		node.request("POST", base+"/commands/"+cmd["id"].(string)+"/result", ackBody, token, "", 200)
+		return (<-done).body
+	}
+
+	// 1. ORIGIN_DIRTY -> 409.
+	dirty := runMergeBack(false, `{"ok":false,"error":"dirty","workspaceResult":{"code":"ORIGIN_DIRTY","details":{"branch":"main"}}}`, 409)
+	if dirty["error"].(map[string]any)["code"] != "ORIGIN_DIRTY" {
+		t.Fatalf("expected ORIGIN_DIRTY, got %v", dirty)
+	}
+
+	// 2. MERGE_CONFLICT -> 409 with conflictFiles.
+	conf := runMergeBack(false, fmt.Sprintf(`{"ok":false,"error":"conflict","workspaceResult":{"code":"MERGE_CONFLICT","details":{"conflictFiles":["a.go","b.go"],"branch":%q,"candidateCommit":%q}}}`, branch, candidateSHA), 409)
+	errObj := conf["error"].(map[string]any)
+	if errObj["code"] != "MERGE_CONFLICT" {
+		t.Fatalf("expected MERGE_CONFLICT, got %v", conf)
+	}
+	details := errObj["details"].(map[string]any)
+	if len(details["conflictFiles"].([]any)) != 2 {
+		t.Fatalf("expected 2 conflictFiles, got %v", details)
+	}
+
+	// 3. Success via runtime endpoint -> 200 + appends case.merged_back.
+	okAck := fmt.Sprintf(`{"ok":true,"workspaceResult":{"merged":true,"alreadyMerged":false,"caseId":%q,"workspaceId":%q,"branch":%q,"targetBranch":"main","beforeHead":%q,"headCommit":%q,"candidateCommit":%q,"strategy":"ff"}}`,
+		caseID, wsID, branch, beforeSHA, mergedSHA, candidateSHA)
+	res := runMergeBack(true, okAck, 200)
+	if res["merged"] != true || res["headCommit"] != mergedSHA || res["targetBranch"] != "main" {
+		t.Fatalf("unexpected merge-back result: %v", res)
+	}
+
+	// Verify Case detail & list expose mergedBackCommit, mergedBackBranch, candidateCommit, integrationBranch.
+	_, detail := c.request("GET", "/api/v1/cases/"+caseID, "", "", "", 200)
+	detailCase := detail["case"].(map[string]any)
+	if detail["mergedBackCommit"] != mergedSHA || detail["mergedBackBranch"] != "main" || detail["candidateCommit"] != candidateSHA || detail["integrationBranch"] != branch {
+		t.Fatalf("case detail missing merge-back/candidate fields: %v", detail)
+	}
+	if detailCase["mergedBackCommit"] != mergedSHA || detailCase["mergedBackBranch"] != "main" || detailCase["candidateCommit"] != candidateSHA || detailCase["integrationBranch"] != branch {
+		t.Fatalf("case detail.case missing merge-back/candidate fields: %v", detailCase)
+	}
+	_, list := c.request("GET", "/api/v1/cases?scope=project&scopeId="+projID, "", "", "", 200)
+	items := list["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 case in list, got %v", items)
+	}
+	card := items[0].(map[string]any)
+	if card["mergedBackCommit"] != mergedSHA || card["mergedBackBranch"] != "main" || card["candidateCommit"] != candidateSHA || card["integrationBranch"] != branch {
+		t.Fatalf("case list card missing merge-back/candidate fields: %v", card)
+	}
+
+	// 4. Repeat call returns 200 idempotently without dispatching a Node command.
+	again := c.account("/api/v1/cases/"+caseID+"/merge-back", `{}`, 200)
+	if again["merged"] != true || again["alreadyMerged"] != true || again["headCommit"] != mergedSHA || again["strategy"] != "already_merged" {
+		t.Fatalf("expected idempotent already-merged response, got %v", again)
+	}
+	_ = sessID
+}

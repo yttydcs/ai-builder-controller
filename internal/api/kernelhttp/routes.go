@@ -1,7 +1,9 @@
 package kernelhttp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -29,7 +31,7 @@ var routes = map[string]string{
 	"GET /cases":                   "cases", "GET /cases/{id}": "detail", "GET /cases/{id}/events": "events",
 	"POST /sessions/{id}/case-proposals/{proposalId}/dismiss": "dismiss",
 	"POST /cases": "create", "POST /cases/handoff": "handoff", "POST /cases/{id}/children": "child",
-	"POST /cases/{id}/decide": "decide", "POST /cases/{id}/retry": "retry", "POST /cases/{id}/cancel": "cancel", "POST /cases/{id}/takeover": "takeover",
+	"POST /cases/{id}/decide": "decide", "POST /cases/{id}/retry": "retry", "POST /cases/{id}/cancel": "cancel", "POST /cases/{id}/takeover": "takeover", "POST /cases/{id}/merge-back": "merge_back",
 	"POST /runtime/cases/{id}/report": "report",
 	"GET /automation/discover":        "discover", "POST /automation/validate": "validate", "POST /automation/dry-run": "dry", "POST /automation/apply": "apply", "POST /automation/rollback": "rollback",
 	"GET /automation/drafts": "drafts", "GET /automation/drafts/{id}": "draft", "POST /automation/drafts/{id}/decision": "decision", "GET /automation/releases": "releases",
@@ -44,6 +46,9 @@ func Register(reg api.Registrar, h Handler) {
 			policy = api.AutomationJSON
 		}
 		serve := func(w http.ResponseWriter, r *http.Request, raw []byte) {
+			if op == "merge_back" {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(70 * time.Second))
+			}
 			status, v, e := h.dispatch(r, op, raw)
 			if e != nil {
 				var p *contract.Problem
@@ -57,7 +62,7 @@ func Register(reg api.Registrar, h Handler) {
 		}
 		reg.Handle(method+" /api/v1"+url, policy, serve)
 		switch op {
-		case "cases", "detail", "events", "handoff", "child", "discover", "validate", "dry", "apply", "projects", "delegate":
+		case "cases", "detail", "events", "handoff", "child", "merge_back", "discover", "validate", "dry", "apply", "projects", "delegate":
 			reg.Handle(method+" /api/v1/runtime"+url, policy, serve)
 		}
 	}
@@ -178,6 +183,11 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		input = &k.Reason{}
 	case "takeover":
 		input = &struct{}{}
+	case "merge_back":
+		input = &k.MergeBackInput{}
+		if len(bytes.TrimSpace(b)) == 0 {
+			b = []byte("{}")
+		}
 	case "delegate":
 		input = &k.DelegateInput{}
 	case "read":
@@ -241,6 +251,16 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		id = a.Execution.CaseID
 	case *k.DecisionInput:
 		permission = "decision"
+	case *k.MergeBackInput:
+		if a.Runtime && a.Execution != nil {
+			return 0, nil, denied()
+		}
+		if x.Strategy != "" && x.Strategy != "ff" && x.Strategy != "merge" {
+			return 0, nil, invalid("Use ff or merge as the merge strategy.")
+		}
+		if s.MergeBack == nil {
+			return 0, nil, contract.NewProblem(503, "KERNEL_STORE_UNAVAILABLE", "Case merge-back is unavailable")
+		}
 	case *read:
 		permission = "read"
 	}
@@ -318,6 +338,9 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		case *child:
 			c, e := s.CreateTx(ctx, tx, k.CreateCase{Actor: a, Scope: ref, Title: x.Title, Objective: x.Objective, ProtocolID: x.ProtocolID, ParentCaseID: id, ChildKey: x.ChildKey, DependsOn: x.DependsOn, Overrides: x.Overrides})
 			return 201, c.CaseCard, e
+		case *k.MergeBackInput:
+			v, e := s.MergeBack.StartMergeBackTx(ctx, tx, a, id, *x)
+			return 200, v, e
 		}
 		var out k.AppendResult
 		if op == "decide" {
@@ -354,5 +377,16 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		}
 		return 200, result, nil
 	})
+	if e == nil && op == "merge_back" {
+		var dispatch k.MergeBackDispatch
+		if err := json.Unmarshal(response.Body, &dispatch); err != nil {
+			return 0, nil, err
+		}
+		if dispatch.Result != nil {
+			return 200, dispatch.Result, nil
+		}
+		v, err := s.MergeBack.FinishMergeBack(ctx, a, id, dispatch.CommandID)
+		return 200, v, err
+	}
 	return response.Status, response.Body, e
 }

@@ -22,6 +22,13 @@ func newID(prefix string) string {
 
 func (h *Handler) registerProjects(r api.Registrar) {
 	ids := h.Control.Identity
+	h.account(r, "GET /api/v1/project-templates", Account, false, func(req *http.Request, _ Actor, _ []byte) (int, any, error) {
+		items := []ProjectTemplateSummary{}
+		if h.ProjectTemplates != nil {
+			items = h.ProjectTemplates.List()
+		}
+		return 200, map[string]any{"templates": items}, nil
+	})
 	h.account(r, "GET /api/v1/projects", Account, false, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
 		items, err := ids.Projects(req.Context(), a.Principal.UserID)
 		return 200, map[string]any{"projects": items}, err
@@ -30,9 +37,19 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		var in struct {
 			identity.ProjectConfig
 			InitialLocations []identity.Location `json:"initialLocations"`
+			TemplateID       string              `json:"templateId"`
 		}
 		if err := decode(raw, &in); err != nil {
 			return 0, nil, err
+		}
+		templateID := strings.TrimSpace(in.TemplateID)
+		if templateID != "" && templateID != "blank" {
+			if h.ProjectTemplates == nil {
+				return 0, nil, problem(503, "KERNEL_STORE_UNAVAILABLE", "Project templates are unavailable.")
+			}
+			if err := h.ProjectTemplates.Validate(templateID); err != nil {
+				return 0, nil, err
+			}
 		}
 		project, err := ids.CreateProject(req.Context(), a.Principal, in.ProjectConfig, h.now())
 		if err != nil {
@@ -40,6 +57,11 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		}
 		for _, location := range in.InitialLocations {
 			if _, _, err := h.addProjectLocation(req, a, project.ID, location); err != nil {
+				return 0, nil, err
+			}
+		}
+		if templateID != "" && templateID != "blank" {
+			if err := h.ProjectTemplates.Apply(req.Context(), a.Principal.UserID, project.ID, templateID); err != nil {
 				return 0, nil, err
 			}
 		}

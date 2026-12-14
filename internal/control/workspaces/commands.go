@@ -109,7 +109,7 @@ func (r *Repository) DeleteMain(ctx context.Context, id string, authorize Author
 func (r *Repository) Queue(ctx context.Context, req Request, authorize Authorize, now time.Time) (Command, error) {
 	var command Command
 	switch req.Kind {
-	case Prepare, Derive, Delete, Diff, MergeBack, Probe, Files:
+	case Prepare, Derive, Delete, Diff, MergeBack, Probe, Files, CaseMergeBack:
 	default:
 		return command, invalid("Unknown workspace command.")
 	}
@@ -137,6 +137,9 @@ func (r *Repository) Queue(ctx context.Context, req Request, authorize Authorize
 		}
 		if (req.Kind == Derive || req.Kind == MergeBack) && w.Kind != "branch" || req.Kind == Prepare && w.Kind != "main" {
 			return invalid("This command does not support the workspace kind.")
+		}
+		if req.Kind == CaseMergeBack && (w.NeedsRebuild || w.Status != "ready") {
+			return stale()
 		}
 		if req.Kind == Delete {
 			if w.Kind != "branch" {
@@ -171,6 +174,8 @@ func (r *Repository) Queue(ctx context.Context, req Request, authorize Authorize
 			if err := scopeProbe(w, req.Kind, windows, payload); err != nil {
 				return err
 			}
+		case CaseMergeBack:
+			// Node validates exact payload keys for case_merge_back.
 		default:
 			payload["workspace"] = w.Workspace
 		}
@@ -360,12 +365,12 @@ func applyResult(w *Record, kind Kind, result Result, windows bool) error {
 		if json.Unmarshal(result.Value, &diff) != nil || diff.WorkspaceID != w.ID {
 			return invalid("Node returned a diff for the wrong workspace.")
 		}
-	case MergeBack, Delete:
+	case MergeBack, CaseMergeBack, Delete:
 		var outcome struct {
 			Merged  bool `json:"merged"`
 			Deleted bool `json:"deleted"`
 		}
-		if json.Unmarshal(result.Value, &outcome) != nil || kind == MergeBack && !outcome.Merged || kind == Delete && !outcome.Deleted {
+		if json.Unmarshal(result.Value, &outcome) != nil || (kind == MergeBack || kind == CaseMergeBack) && !outcome.Merged || kind == Delete && !outcome.Deleted {
 			return invalid("Node did not confirm the workspace operation.")
 		}
 	}

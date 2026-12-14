@@ -276,7 +276,7 @@ func TestCodeObservationCompletesRoot(t *testing.T) {
 	p := Templates()[0]
 	p.Observe.Seconds = 60
 	snap := ProtocolSnapshot{Protocol: p, Code: true}
-	s := State{CaseCard: CaseCard{ID: "case_root", Attempt: 1, LastSeq: 9, UpdatedAt: at}, IntegrationBranch: "aib/case-case_root", Candidate: candidateHead, Verified: true, Approved: true}
+	s := State{CaseCard: CaseCard{ID: "case_root", Attempt: 1, LastSeq: 9, UpdatedAt: at, IntegrationBranch: "aib/case-case_root"}, Candidate: candidateHead, Verified: true, Approved: true}
 	s.enter(snap, "$succeeded", false)
 	if s.Status != "observing" {
 		t.Fatal(s.Status)
@@ -325,5 +325,92 @@ func TestCaseGraphBoundaries(t *testing.T) {
 	q := Placement(c)
 	if q.Pinned || q.Affinity != "" || q.MachineID != "fixed" || q.WorkspaceID != "" || !slices.Equal(q.Labels, n.MachineLabels) {
 		t.Fatal(q)
+	}
+}
+
+func TestCaseMergedBackReducer(t *testing.T) {
+	p := Templates()[0]
+	snap := ProtocolSnapshot{Protocol: p, Code: true}
+	succeeded := State{
+		CaseCard: CaseCard{
+			ID:                "case_root",
+			Status:            "succeeded",
+			NodeID:            "review",
+			Attempt:           1,
+			LastSeq:           10,
+			UpdatedAt:         at,
+			IntegrationBranch: "aib/case-case_root",
+			CandidateCommit:   candidateHead,
+		},
+		WorkspaceID: "ws_1",
+		BaseCommit:  base,
+		Candidate:   candidateHead,
+		Verified:    true,
+		Approved:    true,
+	}
+	payload := MergedBack{
+		WorkspaceID:     "ws_1",
+		Branch:          "aib/case-case_root",
+		TargetBranch:    "main",
+		BeforeHead:      base,
+		HeadCommit:      merged,
+		CandidateCommit: candidateHead,
+		Strategy:        "ff",
+	}
+	ev := Event{
+		CaseID:     succeeded.ID,
+		Seq:        11,
+		Attempt:    1,
+		RecordedAt: at.Add(time.Second),
+		Actor:      ActorRef{Kind: "user", ID: "user_1"},
+		Type:       "case.merged_back",
+		Payload:    raw(payload),
+	}
+	next, err := Reduce(snap, succeeded, ev)
+	check(t, err)
+	if next.Status != "succeeded" || next.MergedBackCommit != merged || next.MergedBackBranch != "main" || next.CandidateCommit != candidateHead || next.IntegrationBranch != "aib/case-case_root" {
+		t.Fatalf("unexpected reduced state: %+v", next)
+	}
+
+	// Duplicate merge-back must be rejected once MergedBackCommit is recorded.
+	dup := ev
+	dup.Seq = 12
+	dup.RecordedAt = at.Add(2 * time.Second)
+	if _, err := Reduce(snap, next, dup); err == nil {
+		t.Fatal("expected duplicate case.merged_back to fail")
+	}
+
+	// Non-succeeded case must be rejected.
+	running := succeeded
+	running.Status = "running"
+	if _, err := Reduce(snap, running, ev); err == nil {
+		t.Fatal("expected non-succeeded case to reject case.merged_back")
+	}
+
+	// Child case must be rejected.
+	child := succeeded
+	child.ParentCaseID = "case_parent"
+	if _, err := Reduce(snap, child, ev); err == nil {
+		t.Fatal("expected child case to reject case.merged_back")
+	}
+
+	// Non-code case must be rejected.
+	if _, err := Reduce(ProtocolSnapshot{Protocol: p, Code: false}, succeeded, ev); err == nil {
+		t.Fatal("expected non-code case to reject case.merged_back")
+	}
+
+	// Mismatched candidateCommit or invalid headCommit must be rejected.
+	badCand := payload
+	badCand.CandidateCommit = base
+	badEv := ev
+	badEv.Payload = raw(badCand)
+	if _, err := Reduce(snap, succeeded, badEv); err == nil {
+		t.Fatal("expected mismatched candidateCommit to fail")
+	}
+	badHead := payload
+	badHead.HeadCommit = "not-a-sha"
+	badEv.Payload = raw(badHead)
+	if _, err := Reduce(snap, succeeded, badEv); err == nil {
+		t.Fatal("expected invalid headCommit to fail")
 	}
 }

@@ -248,6 +248,16 @@ type ChildIntegrated struct {
 	ChildHead      string `json:"childHead"`
 	IntegratedHead string `json:"integratedHead"`
 }
+type MergedBack struct {
+	WorkspaceID     string `json:"workspaceId"`
+	Branch          string `json:"branch"`
+	TargetBranch    string `json:"targetBranch,omitempty"`
+	BeforeHead      string `json:"beforeHead,omitempty"`
+	HeadCommit      string `json:"headCommit"`
+	CandidateCommit string `json:"candidateCommit"`
+	Strategy        string `json:"strategy"`
+	AlreadyMerged   bool   `json:"alreadyMerged,omitempty"`
+}
 type Timer struct {
 	Kind  string    `json:"kind"`
 	DueAt time.Time `json:"dueAt"`
@@ -337,28 +347,31 @@ type DecisionPacket struct {
 	Status      string         `json:"status"`
 }
 type CaseCard struct {
-	DependsOn       []string              `json:"dependsOn,omitempty"`
-	ChildCount      int                   `json:"childCount,omitempty"`
-	ProtocolNodes   []ProtocolNodeSummary `json:"protocolNodes,omitempty"`
-	ID              string                `json:"id"`
-	Title           string                `json:"title"`
-	Scope           ScopeRef              `json:"scope"`
-	Status          string                `json:"status"`
-	NodeID          string                `json:"nodeId"`
-	Attempt         int64                 `json:"attempt"`
-	QueueReason     string                `json:"queueReason"`
-	ParentCaseID    string                `json:"parentCaseId,omitempty"`
-	LastSeq         int64                 `json:"lastSeq"`
-	UpdatedAt       time.Time             `json:"updatedAt"`
-	SourceSessionID string                `json:"sourceSessionId,omitempty"`
+	DependsOn         []string              `json:"dependsOn,omitempty"`
+	ChildCount        int                   `json:"childCount,omitempty"`
+	ProtocolNodes     []ProtocolNodeSummary `json:"protocolNodes,omitempty"`
+	ID                string                `json:"id"`
+	Title             string                `json:"title"`
+	Scope             ScopeRef              `json:"scope"`
+	Status            string                `json:"status"`
+	NodeID            string                `json:"nodeId"`
+	Attempt           int64                 `json:"attempt"`
+	QueueReason       string                `json:"queueReason"`
+	ParentCaseID      string                `json:"parentCaseId,omitempty"`
+	LastSeq           int64                 `json:"lastSeq"`
+	UpdatedAt         time.Time             `json:"updatedAt"`
+	SourceSessionID   string                `json:"sourceSessionId,omitempty"`
+	IntegrationBranch string                `json:"integrationBranch,omitempty"`
+	CandidateCommit   string                `json:"candidateCommit,omitempty"`
+	MergedBackCommit  string                `json:"mergedBackCommit,omitempty"`
+	MergedBackBranch  string                `json:"mergedBackBranch,omitempty"`
 }
 type State struct {
 	CaseCard
-	Objective         string                  `json:"objective"`
-	RunAs             string                  `json:"runAs"`
-	Origin            Origin                  `json:"origin"`
-	ProtocolHash      string                  `json:"protocolHash"`
-	IntegrationBranch string                  `json:"integrationBranch,omitempty"`
+	Objective        string                  `json:"objective"`
+	RunAs            string                  `json:"runAs"`
+	Origin           Origin                  `json:"origin"`
+	ProtocolHash     string                  `json:"protocolHash"`
 	AttemptVisits     map[string]bool         `json:"attemptVisits"`
 	Visits            map[string]int          `json:"visits"`
 	Loops             int                     `json:"loops"`

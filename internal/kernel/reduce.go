@@ -194,7 +194,7 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 	if e.LeaseEpoch != nil && e.Type != "case.lease_granted" && *e.LeaseEpoch != s.LeaseEpoch {
 		return prev, stale()
 	}
-	if p.Protocol.SchemaVersion != 1 || e.CaseID == "" || e.Seq != s.LastSeq+1 || e.Attempt != max(1, s.Attempt) || e.RecordedAt.Before(s.UpdatedAt) || e.RecordedAt.IsZero() || s.terminal() || s.LastSeq == 0 != (e.Type == "case.created") || s.LastSeq > 0 && e.CaseID != s.ID {
+	if p.Protocol.SchemaVersion != 1 || e.CaseID == "" || e.Seq != s.LastSeq+1 || e.Attempt != max(1, s.Attempt) || e.RecordedAt.Before(s.UpdatedAt) || e.RecordedAt.IsZero() || s.terminal() && e.Type != "case.merged_back" || s.LastSeq == 0 != (e.Type == "case.created") || s.LastSeq > 0 && e.CaseID != s.ID {
 		return prev, conflict("Invalid event sequence, attempt or state")
 	}
 	s.Visits = maps.Clone(prev.Visits)
@@ -584,6 +584,16 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		s.MergeConflict = nil
 		s.IntegratedHead = x.IntegratedHead
 		s.stop("succeeded", "integrated")
+	case "case.merged_back":
+		var x MergedBack
+		if err := read(&x); err != nil {
+			return prev, err
+		}
+		if s.Status != "succeeded" || !p.Code || s.ParentCaseID != "" || s.Candidate == "" || s.MergedBackCommit != "" || x.CandidateCommit != s.Candidate || !commit.MatchString(x.HeadCommit) {
+			return prev, illegal
+		}
+		s.MergedBackCommit = x.HeadCommit
+		s.MergedBackBranch = x.TargetBranch
 	case "case.timer_fired":
 		var x Timer
 		if err := read(&x); err != nil {
@@ -628,5 +638,6 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 	default:
 		return prev, invalid("Unknown event type")
 	}
+	s.CandidateCommit = s.Candidate
 	return s, nil
 }
