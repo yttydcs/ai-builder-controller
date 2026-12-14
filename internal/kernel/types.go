@@ -86,6 +86,9 @@ type Protocol struct {
 	Nodes             map[string]Node `json:"nodes"`
 }
 type ProtocolSnapshot struct {
+	SeedCount   int                   `json:"seedCount,omitempty"`
+	WaitParent  bool                  `json:"waitParent,omitempty"`
+	Coordinator bool                  `json:"coordinator,omitempty"`
 	Protocol    Protocol              `json:"protocol"`
 	Profiles    map[string]Settings   `json:"profiles"`
 	Scripts     map[string]ScriptInfo `json:"scripts"`
@@ -334,17 +337,20 @@ type DecisionPacket struct {
 	Status      string         `json:"status"`
 }
 type CaseCard struct {
-	ID              string    `json:"id"`
-	Title           string    `json:"title"`
-	Scope           ScopeRef  `json:"scope"`
-	Status          string    `json:"status"`
-	NodeID          string    `json:"nodeId"`
-	Attempt         int64     `json:"attempt"`
-	QueueReason     string    `json:"queueReason"`
-	ParentCaseID    string    `json:"parentCaseId,omitempty"`
-	LastSeq         int64     `json:"lastSeq"`
-	UpdatedAt       time.Time `json:"updatedAt"`
-	SourceSessionID string    `json:"sourceSessionId,omitempty"`
+	DependsOn       []string              `json:"dependsOn,omitempty"`
+	ChildCount      int                   `json:"childCount,omitempty"`
+	ProtocolNodes   []ProtocolNodeSummary `json:"protocolNodes,omitempty"`
+	ID              string                `json:"id"`
+	Title           string                `json:"title"`
+	Scope           ScopeRef              `json:"scope"`
+	Status          string                `json:"status"`
+	NodeID          string                `json:"nodeId"`
+	Attempt         int64                 `json:"attempt"`
+	QueueReason     string                `json:"queueReason"`
+	ParentCaseID    string                `json:"parentCaseId,omitempty"`
+	LastSeq         int64                 `json:"lastSeq"`
+	UpdatedAt       time.Time             `json:"updatedAt"`
+	SourceSessionID string                `json:"sourceSessionId,omitempty"`
 }
 type State struct {
 	CaseCard
@@ -353,7 +359,6 @@ type State struct {
 	Origin            Origin                  `json:"origin"`
 	ProtocolHash      string                  `json:"protocolHash"`
 	IntegrationBranch string                  `json:"integrationBranch,omitempty"`
-	DependsOn         []string                `json:"dependsOn"`
 	AttemptVisits     map[string]bool         `json:"attemptVisits"`
 	Visits            map[string]int          `json:"visits"`
 	Loops             int                     `json:"loops"`

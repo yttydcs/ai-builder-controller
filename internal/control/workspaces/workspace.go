@@ -168,6 +168,14 @@ func (r *Repository) CreateLocation(ctx context.Context, w Record, authorize Aut
 }
 
 func (r *Repository) create(ctx context.Context, w Record, authorize Authorize, now time.Time, status string) (Record, error) {
+	if w.Kind == "branch" && w.BranchName == "" {
+		parts := strings.FieldsFunc(strings.ToLower(w.Name), func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') })
+		slug := strings.Join(parts, "-")
+		if slug == "" {
+			slug = w.ID[max(0, len(w.ID)-8):]
+		}
+		w.BranchName = "ws/" + slug
+	}
 	if !contract.EntityID(w.ID).Valid() || !contract.EntityID(w.OwnerID).Valid() || !contract.EntityID(w.MachineID).Valid() ||
 		w.Name == "" || len(w.Name) > 128 || w.Path == "" || w.Kind != "main" && w.Kind != "branch" ||
 		w.Kind == "branch" && (w.ParentWorkspaceID == "" || !validBranch(w.BranchName)) {

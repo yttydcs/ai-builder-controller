@@ -134,7 +134,7 @@ func (s *State) enter(p ProtocolSnapshot, id string, retry bool) {
 				s.Status = "waiting_dependencies"
 				s.NextDueAt = nil
 				s.QueueReason = "children"
-				if len(s.Children) == 0 {
+				if len(s.Children) == 0 && p.SeedCount == 0 {
 					s.QueueReason = "no_children"
 				}
 				for _, child := range s.Children {
@@ -228,6 +228,7 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 			return prev, illegal
 		}
 		s.ID = e.CaseID
+		s.ProtocolNodes = p.Protocol.summary()
 		s.Title = x.Title
 		s.Objective = x.Objective
 		s.Origin = x.Origin
@@ -242,8 +243,16 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		s.Visits = map[string]int{}
 		s.Children = map[string]ChildSettled{}
 		s.reset()
-		s.enter(p, p.Protocol.Entry, false)
-		if len(x.DependsOn) > 0 {
+		entry := p.Protocol.Entry
+		if p.SeedCount > 0 {
+			entry = p.Protocol.integrationGate()
+			// Preparation and merges need an execution epoch even without an agent lease.
+			if p.Code {
+				s.LeaseEpoch = 1
+			}
+		}
+		s.enter(p, entry, false)
+		if len(x.DependsOn) > 0 || p.WaitParent {
 			s.Status = "waiting_dependencies"
 			s.QueueReason = "dependencies"
 			s.NextDueAt = nil
@@ -294,7 +303,11 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		if s.Status != "queued" && !(s.Status == "waiting_dependencies" && s.QueueReason == "dependencies") || s.QueueReason == "route" || x.NextDueAt.Before(now) {
 			return prev, illegal
 		}
-		s.queue(x.Reason, x.NextDueAt)
+		if s.QueueReason == "dependencies" && p.SeedCount > 0 {
+			s.QueueReason = "children"
+		} else {
+			s.queue(x.Reason, x.NextDueAt)
+		}
 	case "case.lease_granted":
 		var x Grant
 		if err := read(&x); err != nil {
@@ -429,6 +442,9 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		}
 		s.Verified = x.Outcome == "pass"
 		if s.Verified {
+			if p.Coordinator && s.NodeID == p.Protocol.integrationGate() {
+				s.Candidate = s.IntegrationHead
+			}
 			s.AcceptedSeq = e.Seq
 		}
 		s.enter(p, n.Next[x.Outcome], false)
@@ -477,10 +493,12 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		if err := read(&x); err != nil {
 			return prev, err
 		}
-		if !s.Dispatched || !p.Profiles[s.NodeID].CanSpawnChild || s.Frozen || s.Children[x.ChildID].ChildID != "" || x.ChildID == s.ID || x.ChildID == "" {
+		seeding := e.Actor.Kind == "kernel" && len(s.Children) < p.SeedCount && s.Status == "waiting_dependencies"
+		if !seeding && (!s.Dispatched || !p.Profiles[s.NodeID].CanSpawnChild || s.Frozen) || s.Children[x.ChildID].ChildID != "" || x.ChildID == s.ID || x.ChildID == "" {
 			return prev, illegal
 		}
 		s.Children[x.ChildID] = ChildSettled{ChildID: x.ChildID, Status: "queued"}
+		s.ChildCount = len(s.Children)
 	case "case.child_settled":
 		var x ChildSettled
 		if err := read(&x); err != nil {
@@ -492,7 +510,7 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 		}
 		s.Children[x.ChildID] = x
 		if s.Frozen && s.Status == "waiting_dependencies" {
-			if s.allChildren() {
+			if s.allChildren() && (!p.Code || s.IntegrationHead != "") {
 				s.queue("", now)
 			} else if x.Status == "failed" || x.Status == "blocked" || x.Status == "canceled" {
 				s.QueueReason = "child_failed"
@@ -537,6 +555,9 @@ func Reduce(p ProtocolSnapshot, prev State, e Event) (State, error) {
 			return prev, illegal
 		}
 		s.IntegrationHead = x.HeadCommit
+		if s.QueueReason == "children" && s.allChildren() {
+			s.queue("", now)
+		}
 	case "case.merge_conflicted":
 		var x MergeConflict
 		if err := read(&x); err != nil {

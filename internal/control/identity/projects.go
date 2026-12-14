@@ -251,11 +251,34 @@ type Location struct {
 	CreatedAt            time.Time  `json:"createdAt"`
 }
 
-func (r *Repository) PutLocation(ctx context.Context, p Principal, v Location, now time.Time) error {
+func (r *Repository) EnsureLocation(ctx context.Context, p Principal, v Location, windows bool, now time.Time) (Location, error) {
 	if !contract.EntityID(v.ID).Valid() || !contract.EntityID(v.MachineID).Valid() || v.Cwd == "" {
-		return contract.NewProblem(400, "INVALID_REQUEST", "A location needs a machine and directory.")
+		return Location{}, contract.NewProblem(400, "INVALID_REQUEST", "A location needs a machine and directory.")
 	}
-	return r.WithProjectWrite(ctx, p, v.ProjectID, Admin, now, func(tx pgx.Tx) error {
+	err := r.WithProjectWrite(ctx, p, v.ProjectID, Admin, now, func(tx pgx.Tx) error {
+		// WithProjectWrite holds the project lock across the lookup and insert.
+		rows, err := tx.Query(ctx, `select record from aib_cp_locations where project_id=$1 and machine_id=$2 order by id`, v.ProjectID, v.MachineID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		target, ok := contract.MachinePath(v.Cwd, windows)
+		if !ok {
+			return contract.NewProblem(400, "INVALID_REQUEST", "Invalid location directory.")
+		}
+		for rows.Next() {
+			var existing Location
+			if err := rows.Scan(&existing); err != nil {
+				return err
+			}
+			if cwd, ok := contract.MachinePath(existing.Cwd, windows); ok && cwd == target {
+				v = existing
+				return nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO aib_cp_locations(id,project_id,machine_id,record,updated_at)
             VALUES($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET machine_id=excluded.machine_id,
             record=excluded.record,updated_at=excluded.updated_at WHERE aib_cp_locations.project_id=excluded.project_id`,
@@ -265,6 +288,7 @@ func (r *Repository) PutLocation(ctx context.Context, p Principal, v Location, n
 		}
 		return err
 	})
+	return v, err
 }
 
 func (r *Repository) Locations(ctx context.Context, p Principal, project string, now time.Time) ([]Location, error) {

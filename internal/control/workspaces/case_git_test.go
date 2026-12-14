@@ -114,3 +114,51 @@ func TestMergeConflictCheckpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedCaseMergePG(t *testing.T) {
+	ctx := t.Context()
+	pool := casePool(t)
+	now := time.Now().UTC()
+	_, err := pool.Exec(ctx, `INSERT INTO aib_cp_machines(id,instance_id,record) VALUES('m','i','{"machine":{"os":"linux","caseExecutionVersion":1}}');
+ INSERT INTO aib_cp_workspaces(id,machine_id,owner_id,status,path,record) VALUES('w','m','u','ready','/repo','{"workspace":{"kind":"main"}}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := New(pool)
+	d := GitDispatch{Target: Node{"m", "i"}, Execution: CaseExecution{"case_p", 1, 1, "integrated"}, WorkspaceID: "w", CommandID: "prepare_case_p", Kind: CasePrepare}
+	enqueue := func() Command {
+		t.Helper()
+		var cmd Command
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			var err error
+			cmd, err = repo.EnqueueTx(ctx, tx, d, now)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	prepare := enqueue()
+	base := strings.Repeat("a", 40)
+	g := GitObservation{Execution: d.Execution, WorkspaceID: "w", Branch: "aib/case-case_p", Head: base, Base: base, Clean: true, WorktreePath: "/other"}
+	settle := func() error {
+		raw, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		_, err = repo.Settle(ctx, d.Target, d.CommandID, Result{OK: true, Value: raw}, now)
+		return err
+	}
+	if settle() == nil {
+		t.Fatal("accepted unrelated worktree")
+	}
+	g.WorktreePath = prepare.Payload["worktreePath"].(string)
+	if err := settle(); err != nil {
+		t.Fatal(err)
+	}
+	d.Kind, d.CommandID, d.ExpectedHead, d.CandidateCommit = CaseMerge, "merge_cmd", base, strings.Repeat("b", 40)
+	if cmd := enqueue(); cmd.Payload["cwd"] != "/repo/.aib-worktrees/case_p" {
+		t.Fatal(cmd)
+	}
+}

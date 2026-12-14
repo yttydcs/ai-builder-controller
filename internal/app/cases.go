@@ -83,6 +83,7 @@ func (p *casePorts) actor(r *http.Request, h *controlhttp.Handler) (kernel.Actor
 				e = residentGrant(ctx, tx, s.ID, s.OwnerID, "automation_config", false)
 			}
 			a.AutomationConfig = true
+		case strings.HasSuffix(r.Pattern, "/cases/protocols"):
 		case s.CaseExecution == nil && s.AutomationScopes != nil && !slices.Contains(*s.AutomationScopes, "sessions"):
 			// Interactive configuration sessions retain ordinary Case reads and handoff.
 			if s.ResidentID != "" || !slices.Equal(*s.AutomationScopes, []string{"automation_config"}) {
@@ -99,7 +100,7 @@ func (p *casePorts) actor(r *http.Request, h *controlhttp.Handler) (kernel.Actor
 		a.Scope = kernel.ScopeRef{Scope: "personal", ID: s.OwnerID}
 		if s.ProjectID != "" {
 			a.Scope = kernel.ScopeRef{Scope: "project", ID: s.ProjectID}
-		} else if s.ResidentScope == "system" {
+		} else if s.ResidentScope == "system" && !strings.HasSuffix(r.Pattern, "/cases/protocols") {
 			a.Scope = kernel.ScopeRef{Scope: "system"}
 		}
 		if a.AutomationConfig {
@@ -222,10 +223,10 @@ func (p *casePorts) WorkspaceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, 
 	}
 	return repo, e
 }
-func (p *casePorts) SourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, id, w string) (kernel.Base, error) {
-	var b kernel.Base
-	e := tx.QueryRow(ctx, `select coalesce(workspace_id,''),coalesce(meta#>>'{session,caseBaseCommit}',''),coalesce(meta#>>'{session,worktreeBranch}','')
- from aib_cp_sessions where id=$1 and owner_id=$2 and project_id=$3 and archived_at is null for update`, id, a.UserID, projectID(s)).Scan(&b.WorkspaceID, &b.BaseCommit, &b.Branch)
+func (p *casePorts) SourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s kernel.ScopeRef, id, w string) (kernel.HandoffSource, error) {
+	var b kernel.HandoffSource
+	e := tx.QueryRow(ctx, `select coalesce(workspace_id,''),coalesce(meta#>>'{session,caseBaseCommit}',''),coalesce(meta#>>'{session,worktreeBranch}',''),coalesce(meta#>>'{session,autoApprove}','false')='true'
+ from aib_cp_sessions where id=$1 and owner_id=$2 and project_id=$3 and archived_at is null for update`, id, a.UserID, projectID(s)).Scan(&b.WorkspaceID, &b.BaseCommit, &b.Branch, &b.AutoApprove)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return b, contract.NewProblem(422, "PINNED_ASSET_UNAVAILABLE", "Choose an unarchived session you own in this scope.")
 	}
@@ -242,9 +243,31 @@ func (p *casePorts) SourceTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, s k
 	}
 	return b, e
 }
-func (p *casePorts) HandoffNoticeTx(ctx context.Context, tx pgx.Tx, c kernel.Case) error {
-	data := map[string]any{"kind": "case_handoff", "caseId": c.ID, "protocolId": c.ProtocolID, "title": c.Title, "status": c.Status}
-	changes, err := p.app.control.Sessions.RecordNoticeTx(ctx, tx, c.SourceSessionID, "handoff_"+c.ID, "已交接后台事项："+c.Title, data, p.cfg.Now())
+func (p *casePorts) PendingProposalTx(ctx context.Context, tx pgx.Tx, a kernel.Actor, session, id string) error {
+	var one int
+	err := tx.QueryRow(ctx, `select 1 from aib_cp_sessions where id=$1 and owner_id=$2 and archived_at is null for update`, session, a.UserID).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return messagingDenied()
+	}
+	if err != nil {
+		return err
+	}
+	var pending, resolved bool
+	err = tx.QueryRow(ctx, `select exists(select from aib_cp_session_events where session_id=$1 and event_id=$2 and event_json#>>'{data,kind}'='case_handoff_proposal'),
+ exists(select from aib_cp_session_events where session_id=$1 and event_id='resolved_'||$2)`, session, id).Scan(&pending, &resolved)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return contract.NewProblem(404, "NOT_FOUND", "Proposal not found in this session.")
+	}
+	if resolved {
+		return contract.NewProblem(409, "PROPOSAL_RESOLVED", "Proposal already resolved.")
+	}
+	return nil
+}
+func (p *casePorts) NoticeTx(ctx context.Context, tx pgx.Tx, session, event, text string, data map[string]any) error {
+	changes, err := p.app.control.Sessions.RecordNoticeTx(ctx, tx, session, event, text, data, p.cfg.Now())
 	if err == nil {
 		p.publish(ctx, changes)
 	}

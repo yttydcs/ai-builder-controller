@@ -248,7 +248,7 @@ func (r *Repository) Settle(ctx context.Context, node Node, id string, result Re
 			w.WorkerMachineID != "" && (w.WorkerMachineID != node.MachineID || w.WorkerInstanceID != node.InstanceID) {
 			return stale()
 		}
-		if kind == CaseDiff || kind == CaseMerge {
+		if kind == CaseDiff || kind == CaseMerge || kind == CasePrepare {
 			if result.OK {
 				var input GitPayload
 				if err := tx.QueryRow(ctx, `SELECT record#>'{command,payload}' FROM aib_cp_commands WHERE id=$1`, id).Scan(&input); err != nil {

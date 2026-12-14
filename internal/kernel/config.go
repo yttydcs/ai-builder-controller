@@ -226,6 +226,7 @@ func (s *Store) compile(ctx context.Context, tx pgx.Tx, a Actor, c candidate, id
 			return snap, bad("Unknown agent override " + k)
 		}
 	}
+	integration := p.integrationGate() != ""
 	for _, k := range sorted(p.Nodes) {
 		n := p.Nodes[k]
 		if n.ResourceKey != "" {
@@ -284,7 +285,7 @@ func (s *Store) compile(ctx context.Context, tx pgx.Tx, a Actor, c candidate, id
 				return snap, bad("Fleet exec " + k + " requires an inline script")
 			}
 			snap.Scripts[k] = info
-			snap.Code = snap.Code || info.Purpose == "isolated_write"
+			snap.Code = snap.Code || info.Purpose == "isolated_write" || n.RunOn == "workspace" && integration
 		}
 	}
 	if !snap.Code {

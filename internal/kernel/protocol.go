@@ -188,7 +188,7 @@ func graph(s ProtocolSnapshot) error {
 			}
 		}
 		if n.RunOn == "workspace" && !in["$worktree"] {
-			return bad("Workspace exec " + id + " needs a preceding successful agent worktree in this attempt")
+			return bad("Workspace exec " + id + " needs a preceding successful agent or integration worktree in this attempt")
 		}
 		if s.Scripts[id].Purpose == "scoped_write" && !in["$approved"] {
 			return bad("Scoped write requires approval")
@@ -223,6 +223,9 @@ func graph(s ProtocolSnapshot) error {
 			}
 			if edge == "pass" {
 				for _, c := range n.Checks {
+					if c.Kind == "childrenIntegrated" && (s.Code || s.Scripts == nil) {
+						out["$worktree"] = true
+					}
 					if c.Kind == "exitCode" && in["$last:"+c.From] {
 						out["$passed"] = true
 					}

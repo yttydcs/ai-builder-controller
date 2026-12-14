@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-builder/controller/internal/capabilities/resources"
 	"github.com/ai-builder/controller/internal/capabilities/scripts"
@@ -243,7 +244,19 @@ func (p *casePorts) OpenTx(ctx context.Context, tx pgx.Tx, d kernel.AgentDispatc
 			scopes = append(scopes, name)
 		}
 	}
-	s := sessions.Start{InitialInbox: &sessions.InboxEntry{Kind: "message", Text: d.Settings.SystemPrompt + "\n" + d.Objective + "\n\n" + reportInstruction(d.ExecutionRef, c.Snapshot.Code), SenderUserID: d.RunAs}, ID: d.ExternalID, OwnerID: d.RunAs, ProjectID: projectID(d.Scope), MachineID: d.MachineID, HarnessID: v.HarnessID, WorkspaceID: d.WorkspaceID, Target: sessions.Instance{MachineID: d.MachineID, InstanceID: d.InstanceID}, RuntimeEndpoint: endpoint, Details: sessions.Details{Title: d.CaseID, Cwd: cwd, ModelID: opts.ModelID, ConfigOptions: opts.ConfigOptions, AutomationScopes: &scopes, Worktree: c.Snapshot.Code, CaseBaseCommit: d.StartCommit}, OpenPayload: map[string]any{"cwd": cwd, "title": d.CaseID}}
+	title := c.Title
+	if title == "" {
+		title = c.ID
+	}
+	title = d.NodeID + " · " + title
+	if len(title) > 256 {
+		end := 256 - len("…")
+		for !utf8.RuneStart(title[end]) {
+			end--
+		}
+		title = title[:end] + "…"
+	}
+	s := sessions.Start{InitialInbox: &sessions.InboxEntry{Kind: "message", Text: d.Settings.SystemPrompt + "\n" + d.Objective + "\n\n" + reportInstruction(d.ExecutionRef, c.Snapshot.Code), SenderUserID: d.RunAs}, ID: d.ExternalID, OwnerID: d.RunAs, ProjectID: projectID(d.Scope), MachineID: d.MachineID, HarnessID: v.HarnessID, WorkspaceID: d.WorkspaceID, Target: sessions.Instance{MachineID: d.MachineID, InstanceID: d.InstanceID}, RuntimeEndpoint: endpoint, Details: sessions.Details{Title: title, CaseID: c.ID, CaseRole: d.NodeID, CaseAttempt: int(d.Attempt), Cwd: cwd, ModelID: opts.ModelID, ConfigOptions: opts.ConfigOptions, AutomationScopes: &scopes, Worktree: c.Snapshot.Code, CaseBaseCommit: d.StartCommit}, OpenPayload: map[string]any{"cwd": cwd, "title": title}}
 	s.Details.AutoApprove = true
 	s.OpenPayload["autoApprove"] = s.Details.AutoApprove
 	if s.ProjectID != "" {
@@ -295,11 +308,15 @@ func (p *casePorts) Retire(ctx context.Context, r kernel.ExecutionRef) error {
 	}
 	return err
 }
-func worktree(ctx context.Context, tx pgx.Tx, id string, attempt int64) (string, workspaces.Node, error) {
+func worktree(ctx context.Context, tx pgx.Tx, workspace, id string, attempt int64) (string, workspaces.PreparedWorktree, error) {
 	var s string
 	var n workspaces.Node
 	e := tx.QueryRow(ctx, `select id,coalesce(worker_machine_id,machine_id),instance_id from aib_cp_sessions where meta#>>'{session,caseExecution,caseId}'=$1 and meta#>>'{session,worktreeBranch}'='aib/case-'||$1 and meta#>>'{session,caseExecution,attempt}'=$2 order by updated_at desc limit 1`, id, fmt.Sprint(attempt)).Scan(&s, &n.MachineID, &n.InstanceID)
-	return s, n, e
+	if errors.Is(e, pgx.ErrNoRows) {
+		tree, err := workspaces.PreparedWorktreeTx(ctx, tx, workspace, id, attempt)
+		return "", tree, err
+	}
+	return s, workspaces.PreparedWorktree{Node: n}, e
 }
 func (p *casePorts) EnqueueTx(ctx context.Context, tx pgx.Tx, d kernel.ExecDispatch) (kernel.ExecutionBinding, error) {
 	var out kernel.ExecutionBinding
@@ -315,7 +332,12 @@ func (p *casePorts) EnqueueTx(ctx context.Context, tx pgx.Tx, d kernel.ExecDispa
 	x := scripts.ExecDispatch{RunID: d.ExternalID, Execution: scripts.CaseExecution(sessionRef(d.ExecutionRef)), ScriptID: d.Script.ID, ScriptVersion: d.Script.Version, Scope: d.Scope.Scope, ProjectID: projectID(d.Scope), RunAs: d.RunAs, ReservationID: d.Reservation.ID, MachineID: d.MachineID, InstanceID: d.InstanceID, RunOn: n.RunOn, WorkspaceID: d.WorkspaceID, TimeoutSeconds: n.TimeoutSeconds, ApprovedInput: c.Approved, Input: input}
 	if n.RunOn == "workspace" {
 		x.CandidateCommit = d.Commit
-		x.WorktreeSessionID, _, e = worktree(ctx, tx, d.CaseID, d.Attempt)
+		var tree workspaces.PreparedWorktree
+		x.WorktreeSessionID, tree, e = worktree(ctx, tx, d.WorkspaceID, d.CaseID, d.Attempt)
+		if e == nil && (tree.Node.MachineID != d.MachineID || tree.Node.InstanceID != d.InstanceID) {
+			return out, kernel.ErrUnavailable
+		}
+		x.PreparedCwd = tree.Path
 		if errors.Is(e, pgx.ErrNoRows) {
 			return out, contract.NewProblem(422, "missing_worktree", "No Case worktree exists for this attempt.")
 		}
@@ -341,6 +363,17 @@ func (p *casePorts) Result(ctx context.Context, b kernel.ExecutionBinding) (kern
 	}
 	if x.FailureReason != "" || x.ExitCode == nil {
 		return kernel.ScriptObservation{Done: scripts.Done(x.Status), FailureReason: x.FailureReason}, nil
+	}
+	// Fleet scripts do not check out the candidate. Obtain Git evidence on
+	// the prepared workspace independently of the script runner.
+	if x.Commit == "" {
+		c, err := kernel.Load(ctx, p.app.state, b.CaseID, false)
+		if err != nil {
+			return out, err
+		}
+		if c.Snapshot.SeedCount > 0 && c.Snapshot.Code && c.Snapshot.Protocol.Nodes[b.NodeID].RunOn == "fleet" {
+			x.Commit = c.IntegrationHead
+		}
 	}
 	if x.Commit != "" {
 		diff, e := p.verifyCommit(ctx, b.ExecutionRef, x.Commit)
@@ -376,11 +409,23 @@ type caseGit struct{ *casePorts }
 
 func (g caseGit) EnqueueTx(ctx context.Context, tx pgx.Tx, d kernel.GitDispatch) (kernel.ExecutionBinding, error) {
 	var out kernel.ExecutionBinding
-	s, n, e := worktree(ctx, tx, d.CaseID, d.Attempt)
+	var s string
+	var n workspaces.Node
+	var e error
+	kind := workspaces.CaseMerge
+	if d.Prepare {
+		kind = workspaces.CasePrepare
+		e = tx.QueryRow(ctx, `select m.id,m.instance_id from aib_cp_workspaces w join aib_cp_machines m on m.id=coalesce(w.worker_machine_id,w.machine_id)
+ where w.id=$1 and not w.deleted and not m.revoked`, d.WorkspaceID).Scan(&n.MachineID, &n.InstanceID)
+	} else {
+		var tree workspaces.PreparedWorktree
+		s, tree, e = worktree(ctx, tx, d.WorkspaceID, d.CaseID, d.Attempt)
+		n = tree.Node
+	}
 	if e != nil {
 		return out, e
 	}
-	cmd, e := g.app.control.Workspaces.EnqueueTx(ctx, tx, workspaces.GitDispatch{Kind: workspaces.CaseMerge, Target: n, CommandID: d.ExternalID, WorkspaceID: d.WorkspaceID, WorktreeSessionID: s, ExpectedHead: d.ExpectedHead, CandidateCommit: d.Candidate, Execution: workspaces.CaseExecution(sessionRef(d.ExecutionRef))}, g.cfg.Now())
+	cmd, e := g.app.control.Workspaces.EnqueueTx(ctx, tx, workspaces.GitDispatch{Kind: kind, Target: n, CommandID: d.ExternalID, WorkspaceID: d.WorkspaceID, WorktreeSessionID: s, ExpectedHead: d.ExpectedHead, CandidateCommit: d.Candidate, Execution: workspaces.CaseExecution(sessionRef(d.ExecutionRef))}, g.cfg.Now())
 	if e != nil {
 		return out, e
 	}

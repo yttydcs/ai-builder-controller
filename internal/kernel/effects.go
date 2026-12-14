@@ -99,6 +99,13 @@ func (s *Store) effects(ctx context.Context, tx pgx.Tx, c Case, prev State, v Ev
 			}
 		}
 	}
+	// Make the next wave eligible as soon as its base or prerequisites settle.
+	if v.Type == "case.integration_ready" || v.Type == "case.child_settled" || v.Type == "case.queued" && prev.QueueReason == "dependencies" && c.Frozen {
+		if _, err := tx.Exec(ctx, `update aib_case_effects e set not_before=$2 from aib_cases child
+ where child.parent_case_id=$1 and child.id=e.case_id and e.kind='dependencies' and e.status='pending' and e.not_before>$2`, c.ID, c.UpdatedAt); err != nil {
+			return err
+		}
+	}
 	if c.QueueReason == "children" && c.IntegrationHead != "" && v.Type != "case.fact_recorded" {
 		var busy bool
 		if err := tx.QueryRow(ctx, "select exists(select from aib_case_effects where case_id=$1 and kind='merge' and status in ('pending','bound'))", c.ID).Scan(&busy); err != nil || busy {
@@ -215,7 +222,7 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 		if e != nil {
 			return e
 		}
-	case "merge":
+	case "merge", "case_prepare":
 		if x.Status == "bound" {
 			if e = json.Unmarshal(x.Input, &binding); e != nil {
 				return e
@@ -282,7 +289,30 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 					return deferWork()
 				}
 			}
-			return send("queued", Queued{"ready", s.now().Add(time.Second)})
+			if c.Snapshot.WaitParent {
+				parent, err := Load(ctx, tx, c.ParentCaseID, false)
+				if err != nil {
+					return err
+				}
+				if parent.terminal() || parent.Status == "blocked" {
+					return send("blocked", Reason{"parent_unavailable"})
+				}
+				if parent.QueueReason == "dependencies" || c.Snapshot.Code && parent.IntegrationHead == "" {
+					return deferWork()
+				}
+				if c.Snapshot.Code {
+					if err = send("base_pinned", Base{c.Snapshot.Repo, c.WorkspaceID, parent.IntegrationHead, c.IntegrationBranch}); err != nil {
+						return err
+					}
+				}
+			}
+			if err = send("queued", Queued{"ready", s.now().Add(time.Second)}); err != nil {
+				return err
+			}
+			if c.Snapshot.SeedCount > 0 && c.Snapshot.Code {
+				return addEffect(ctx, tx, c, "case_prepare", object{})
+			}
+			return nil
 		case "settle":
 			var child ChildSettled
 			if e = json.Unmarshal(x.Input, &child); e != nil {
@@ -305,7 +335,7 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 				return deferWork()
 			}
 			return s.finishScript(ctx, tx, c, script)
-		case "merge":
+		case "merge", "case_prepare":
 			if c.QueueReason != "children" {
 				return nil
 			}
@@ -313,19 +343,27 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 				return blockError(err, send)
 			}
 			if x.Status == "pending" {
-				var target string
-				if err = json.Unmarshal(x.Input, &target); err != nil {
-					return err
+				r := ExecutionRef{CaseID: c.ID, NodeID: c.NodeID, Attempt: c.Attempt, LeaseEpoch: c.LeaseEpoch}
+				d := GitDispatch{ExecutionRef: r, WorkspaceID: c.WorkspaceID}
+				if x.Kind == "case_prepare" {
+					d.Prepare = true
+					d.ExpectedHead = c.BaseCommit
+					d.ExternalID = "prepare_" + c.ID
+				} else {
+					var target string
+					if err = json.Unmarshal(x.Input, &target); err != nil {
+						return err
+					}
+					child, err := Load(ctx, tx, target, false)
+					if err != nil {
+						return err
+					}
+					if child.QueueReason != "awaiting_parent_merge" || child.ParentCaseID != c.ID || child.Candidate != c.Children[target].Head {
+						return nil
+					}
+					d.ExternalID = "merge_" + target + "_" + child.Candidate
+					d.ExpectedHead, d.Candidate = c.IntegrationHead, child.Candidate
 				}
-				child, err := Load(ctx, tx, target, false)
-				if err != nil {
-					return err
-				}
-				if child.QueueReason != "awaiting_parent_merge" || child.ParentCaseID != c.ID || child.Candidate != c.Children[target].Head {
-					return nil
-				}
-				r := ExecutionRef{CaseID: c.ID, NodeID: c.NodeID, Attempt: c.Attempt, LeaseEpoch: c.LeaseEpoch, ExternalID: "merge_" + target + "_" + child.Candidate}
-				d := GitDispatch{r, c.WorkspaceID, c.IntegrationHead, child.Candidate}
 				b, err := s.Git.EnqueueTx(ctx, tx, d)
 				if err != nil {
 					return err
@@ -335,6 +373,17 @@ func (s *Store) ProcessEffect(ctx context.Context, x Effect) error {
 			}
 			if !git.Done {
 				return deferWork()
+			}
+			if x.Kind == "case_prepare" {
+				if git.Failure != "" {
+					return send("blocked", Reason{git.Failure})
+				}
+				if c.BaseCommit == "" {
+					if err = send("base_pinned", Base{c.Snapshot.Repo, c.WorkspaceID, git.Head, c.IntegrationBranch}); err != nil {
+						return err
+					}
+				}
+				return send("integration_ready", IntegrationReady{Repo: c.Snapshot.Repo, Branch: c.IntegrationBranch, HeadCommit: git.Head})
 			}
 			return s.integrate(ctx, tx, c, binding, git)
 		default:

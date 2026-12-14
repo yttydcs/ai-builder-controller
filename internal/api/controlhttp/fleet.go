@@ -439,7 +439,7 @@ func (h *Handler) commandResult(r *http.Request, n fleet.Node, raw []byte) (int,
 		if t.WorkspaceID != "" {
 			value := b.WorkspaceResult
 			switch t.Kind {
-			case "git_diff", "case_merge":
+			case "git_diff", "case_merge", "case_prepare":
 				value = b.CaseGit
 			case "workspace_probe":
 				value = b.Probe

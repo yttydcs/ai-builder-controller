@@ -124,6 +124,9 @@ func Evaluate(p ProtocolSnapshot, s State) GateResult {
 				}
 			}
 		}
+		if c.Kind == "childrenIntegrated" && key == "" && s.allChildren() && (!p.Code || s.IntegrationHead != "") {
+			continue
+		}
 		f, ok := s.Facts[key]
 		if ok {
 			g.FactSeqs = append(g.FactSeqs, f.Seq)
@@ -139,7 +142,7 @@ func Evaluate(p ProtocolSnapshot, s State) GateResult {
 				ok = json.Unmarshal(f.Value, &x) == nil && x.Clean && x.JudgePathsUnchanged && x.HeadCommit == s.Candidate && x.BaseCommit == s.BaseCommit
 			case "childrenIntegrated":
 				var x Integration
-				ok = json.Unmarshal(f.Value, &x) == nil && x.AllChildrenIntegrated && s.allChildren() && s.IntegrationHead == x.IntegratedHead
+				ok = json.Unmarshal(f.Value, &x) == nil && s.allChildren() && s.IntegrationHead == x.IntegratedHead
 			}
 		}
 		if !ok {

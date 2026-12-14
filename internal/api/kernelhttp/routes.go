@@ -25,7 +25,9 @@ type Handler struct {
 func RuntimeRoute(pattern string) bool { return strings.Contains(pattern, " /api/v1/runtime/") }
 
 var routes = map[string]string{
-	"GET /cases": "cases", "GET /cases/{id}": "detail", "GET /cases/{id}/events": "events",
+	"GET /runtime/cases/protocols": "protocols",
+	"GET /cases":                   "cases", "GET /cases/{id}": "detail", "GET /cases/{id}/events": "events",
+	"POST /sessions/{id}/case-proposals/{proposalId}/dismiss": "dismiss",
 	"POST /cases": "create", "POST /cases/handoff": "handoff", "POST /cases/{id}/children": "child",
 	"POST /cases/{id}/decide": "decide", "POST /cases/{id}/retry": "retry", "POST /cases/{id}/cancel": "cancel", "POST /cases/{id}/takeover": "takeover",
 	"POST /runtime/cases/{id}/report": "report",
@@ -61,6 +63,7 @@ func Register(reg api.Registrar, h Handler) {
 	}
 }
 
+type dismiss struct{}
 type create struct {
 	Scope       k.ScopeRef            `json:"scope,omitempty"`
 	ProtocolID  string                `json:"protocolId"`
@@ -118,6 +121,13 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 	ref := scope(a, k.ScopeRef{Scope: q.Get("scope"), ID: q.Get("scopeId")})
 	if r.Method == "GET" {
 		limit := 50
+		if op == "protocols" {
+			ref = a.Scope
+		}
+		allLevels := q.Get("allLevels") == "true"
+		if allLevels && op == "cases" {
+			limit = 200
+		}
 		var after int64
 		if q.Has("limit") {
 			limit, e = strconv.Atoi(q.Get("limit"))
@@ -139,7 +149,7 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 			v, e := s.Discover(ctx, a, k.DiscoverInput{Scope: ref, Kind: q.Get("kind"), Cursor: q.Get("cursor"), Limit: limit})
 			return 200, v, e
 		}
-		v, e := s.Query(ctx, a, k.Query{Scope: ref, Kind: op, ID: id, Cursor: q.Get("cursor"), Status: q.Get("status"), ParentCaseID: q.Get("parentCaseId"), Limit: limit, AfterSeq: after})
+		v, e := s.Query(ctx, a, k.Query{AllLevels: allLevels, Scope: ref, Kind: op, ID: id, Cursor: q.Get("cursor"), Status: q.Get("status"), ParentCaseID: q.Get("parentCaseId"), Limit: limit, AfterSeq: after})
 		return 200, v, e
 	}
 	var input any
@@ -154,7 +164,11 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		input = &k.RollbackInput{}
 	case "child":
 		input = &child{}
-	case "create", "handoff":
+	case "dismiss":
+		input = &dismiss{}
+	case "handoff":
+		input = &k.HandoffRequest{}
+	case "create":
 		input = &create{}
 	case "report":
 		input = &k.Claim{}
@@ -200,12 +214,24 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 		}
 		x.DraftID = id
 		permission = "publish"
+	case *k.HandoffRequest:
+		ref = scope(a, x.Scope)
+		x.Scope = ref
+		if a.Runtime {
+			if a.Execution != nil {
+				return 0, nil, denied()
+			}
+			if x.SessionID != "" || x.ProposalID != "" {
+				return 0, nil, invalid("Runtime handoff uses its own session and cannot approve proposals")
+			}
+			x.SessionID = a.SessionID
+		}
 	case *create:
 		ref = scope(a, x.Scope)
 		if a.Runtime && a.Execution != nil {
 			return 0, nil, denied()
 		}
-		if a.Runtime && x.SessionID != "" || op == "create" && x.SessionID != "" {
+		if x.SessionID != "" {
 			return 0, nil, invalid("Invalid source session")
 		}
 	case *k.Claim:
@@ -221,6 +247,16 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 	key := r.Header.Get("Idempotency-Key")
 	principal := k.PersonalPrincipal{Actor: a, OriginKey: key}
 	auth := func(ctx context.Context, tx pgx.Tx) error {
+		if op == "dismiss" {
+			var owner bool
+			if err := tx.QueryRow(ctx, "select exists(select from aib_cp_sessions where id=$1 and owner_id=$2 and archived_at is null)", id, a.UserID).Scan(&owner); err != nil {
+				return err
+			}
+			if !owner {
+				return denied()
+			}
+			return nil
+		}
 		if op == "read" {
 			var own bool
 			if err := tx.QueryRow(ctx, "select exists(select from aib_case_inbox where case_id=$1 and user_id=$2)", id, a.UserID).Scan(&own); err != nil {
@@ -271,35 +307,14 @@ func (h Handler) dispatch(r *http.Request, op string, b []byte) (int, any, error
 			return 200, map[string]any{"caseId": id}, e
 		case *create:
 			cmd := k.CreateCase{Actor: a, Scope: ref, Title: x.Title, Objective: x.Objective, ProtocolID: x.ProtocolID, WorkspaceID: x.WorkspaceID, Overrides: x.Overrides}
-			var base k.Base
-			if op == "handoff" {
-				if a.Runtime {
-					x.SessionID = a.SessionID
-				}
-				base, e = s.Handoff.SourceTx(ctx, tx, a, ref, x.SessionID, x.WorkspaceID)
-				if e != nil {
-					return 0, nil, e
-				}
-				cmd.WorkspaceID = base.WorkspaceID
-				cmd.Origin = k.Origin{Kind: "handoff", SessionID: x.SessionID}
-			}
 			c, e := s.CreateTx(ctx, tx, cmd)
-			if e != nil {
-				return 0, nil, e
-			}
-			if base.BaseCommit != "" {
-				out, e := s.AppendTx(ctx, tx, k.AppendEvent{CaseID: c.ID, Type: "case.base_pinned", Actor: k.ActorRef{Kind: "handoff", ID: a.UserID}, IdempotencyKey: "handoff:" + key, Payload: base})
-				if e != nil {
-					return 0, nil, e
-				}
-				c = out.Case
-			}
-			if op == "handoff" {
-				if e := s.Handoff.HandoffNoticeTx(ctx, tx, c); e != nil {
-					return 0, nil, e
-				}
-			}
-			return 201, c.CaseCard, nil
+			return 201, c.CaseCard, e
+		case *k.HandoffRequest:
+			return s.HandoffTx(ctx, tx, a, *x)
+		case *dismiss:
+			proposal := r.PathValue("proposalId")
+			err := s.DismissProposalTx(ctx, tx, a, id, proposal)
+			return 200, map[string]any{"ok": true, "proposalId": proposal, "status": "dismissed"}, err
 		case *child:
 			c, e := s.CreateTx(ctx, tx, k.CreateCase{Actor: a, Scope: ref, Title: x.Title, Objective: x.Objective, ProtocolID: x.ProtocolID, ParentCaseID: id, ChildKey: x.ChildKey, DependsOn: x.DependsOn, Overrides: x.Overrides})
 			return 201, c.CaseCard, e

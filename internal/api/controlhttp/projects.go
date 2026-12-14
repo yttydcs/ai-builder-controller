@@ -39,7 +39,7 @@ func (h *Handler) registerProjects(r api.Registrar) {
 			return 0, nil, err
 		}
 		for _, location := range in.InitialLocations {
-			if _, err := h.addProjectLocation(req, a, project.ID, location); err != nil {
+			if _, _, err := h.addProjectLocation(req, a, project.ID, location); err != nil {
 				return 0, nil, err
 			}
 		}
@@ -68,7 +68,10 @@ func (h *Handler) registerProjects(r api.Registrar) {
 		if err := decode(raw, &location); err != nil {
 			return 0, nil, err
 		}
-		location, err := h.addProjectLocation(req, a, req.PathValue("id"), location)
+		location, created, err := h.addProjectLocation(req, a, req.PathValue("id"), location)
+		if !created {
+			return 200, location, err
+		}
 		return 201, location, err
 	})
 	h.account(r, "POST /api/v1/projects/{id}/locations/{locationId}/remove", ProjectAdmin, true, func(req *http.Request, a Actor, _ []byte) (int, any, error) {
@@ -162,11 +165,11 @@ func (h *Handler) registerProjects(r api.Registrar) {
 	})
 }
 
-func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string, location identity.Location) (identity.Location, error) {
+func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string, location identity.Location) (identity.Location, bool, error) {
 	location.ProjectID, location.ID, location.CreatedAt = project, newID("loc_"), h.now()
 	machine, err := h.Control.Fleet.Machine(req.Context(), a.Principal.UserID, location.MachineID, h.now())
 	if err != nil {
-		return location, err
+		return location, false, err
 	}
 	ctx := req.Context()
 	name := location.Name
@@ -179,18 +182,18 @@ func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string,
 	}}
 	if location.Mode == "managed" {
 		if len(machine.Roots) == 0 || machine.Roots[0] == "" {
-			return location, invalid("Configure a machine root first.")
+			return location, false, invalid("Configure a machine root first.")
 		}
 		p, err := h.Control.Identity.Project(ctx, a.Principal, project, h.now())
 		if err != nil {
-			return location, err
+			return location, false, err
 		}
 		if p.RepoManifest == nil {
-			return location, invalid("Configure a project repository manifest first.")
+			return location, false, invalid("Configure a project repository manifest first.")
 		}
 		item.BootstrapManifest, err = json.Marshal(p.RepoManifest)
 		if err != nil {
-			return location, err
+			return location, false, err
 		}
 		if location.Cwd == "" {
 			location.Cwd = strings.TrimRight(machine.Roots[0], "/\\") + "/.aib-managed/" + project + "/" + location.ID
@@ -201,23 +204,27 @@ func (h *Handler) addProjectLocation(req *http.Request, a Actor, project string,
 	}
 	for _, root := range machine.Roots {
 		if contract.MachinePathWithin(location.Cwd, root, machine.OS == "windows") {
-			if err := h.Control.Identity.PutLocation(ctx, a.Principal, location, h.now()); err != nil {
-				return location, err
+			existing, err := h.Control.Identity.EnsureLocation(ctx, a.Principal, location, machine.OS == "windows", h.now())
+			if err != nil {
+				return location, false, err
+			}
+			if existing.ID != location.ID {
+				return existing, false, nil
 			}
 			item.Path = location.Cwd
 			item, err = h.Control.Workspaces.CreateLocation(ctx, item, h.workspaceACL(a), h.now())
 			if err != nil {
-				return location, err
+				return location, false, err
 			}
 			if location.Mode == "managed" {
 				_, err = h.workspaceQueue(req, a, item, workspaces.Prepare, nil)
 			} else {
 				h.changed(req, "workspace", item.ID)
 			}
-			return location, err
+			return location, true, err
 		}
 	}
-	return location, problem(403, "ROOT_DENIED", "Use a directory within the owned Node roots.")
+	return location, false, problem(403, "ROOT_DENIED", "Use a directory within the owned Node roots.")
 }
 
 func (h *Handler) project(r *http.Request, a Actor, _ []byte) (int, any, error) {

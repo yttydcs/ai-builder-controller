@@ -47,6 +47,12 @@ func Load(ctx context.Context, db pgutil.DB, id string, lock bool) (Case, error)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return c, missing()
 	}
+	if e == nil {
+		c.ChildCount = len(c.Children)
+		if c.ProtocolNodes == nil {
+			c.ProtocolNodes = c.Snapshot.Protocol.summary()
+		}
+	}
 	return c, e
 }
 
@@ -249,6 +255,12 @@ func (s *Store) RecordDecisionTx(ctx context.Context, tx pgx.Tx, a Actor, id str
 	return s.append(ctx, tx, c, AppendEvent{id, "case.decision_recorded", k, ActorRef{"user", a.UserID}, Decision{in.PacketID, in.OptionID, in.Comment, a.Via}, nil})
 }
 
+func validateCaseText(cmd CreateCase) error {
+	if strings.TrimSpace(cmd.Title) == "" || len(cmd.Title) > 512 || strings.TrimSpace(cmd.Objective) == "" || len(cmd.Objective) > 65536 {
+		return invalid("Expected bounded title and objective")
+	}
+	return nil
+}
 func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, cmd CreateCase) (Case, error) {
 	var c Case
 	a := cmd.Actor
@@ -256,14 +268,14 @@ func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, cmd CreateCase) (Case, 
 	if e := s.AuthorizeTx(ctx, tx, a, r, "write"); e != nil {
 		return c, e
 	}
-	if strings.TrimSpace(cmd.Title) == "" || len(cmd.Title) > 512 || strings.TrimSpace(cmd.Objective) == "" || len(cmd.Objective) > 65536 {
-		return c, invalid("Expected bounded title and objective")
+	if err := validateCaseText(cmd); err != nil {
+		return c, err
 	}
 	v, e := head(ctx, tx, r, false)
 	if e != nil {
 		return c, e
 	}
-	id := newID("case_")
+
 	var parent Case
 	var ceiling Settings
 	if cmd.ParentCaseID != "" {
@@ -348,6 +360,12 @@ func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, cmd CreateCase) (Case, 
 			}
 		}
 	}
+	return s.insertCase(ctx, tx, cmd, snap, v, parent)
+}
+func (s *Store) insertCase(ctx context.Context, tx pgx.Tx, cmd CreateCase, snap ProtocolSnapshot, v int64, parent Case) (Case, error) {
+	var c Case
+	id := newID("case_")
+	a, r := cmd.Actor, cmd.Scope
 	branch := ""
 	if snap.Code {
 		branch = "aib/case-" + id
@@ -377,16 +395,19 @@ func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, cmd CreateCase) (Case, 
 		if _, e = s.append(ctx, tx, parent, system(parent.ID, "child_created", "spawn:"+cmd.ChildKey, ChildCreated{id})); e != nil {
 			return c, e
 		}
-		if snap.Code {
+		if snap.Code && !snap.WaitParent {
 			pinned, err := s.append(ctx, tx, c, system(c.ID, "base_pinned", "parent-base:"+parent.ID, Base{snap.Repo, c.WorkspaceID, parent.BaseCommit, branch}))
 			if err != nil {
 				return c, err
 			}
 			c = pinned.Case
 		}
-		if len(cmd.DependsOn) > 0 {
+		if len(cmd.DependsOn) > 0 || snap.WaitParent {
 			e = addEffect(ctx, tx, c, "dependencies", object{})
 		}
+	}
+	if e == nil && snap.SeedCount > 0 && snap.Code && c.QueueReason != "dependencies" {
+		e = addEffect(ctx, tx, c, "case_prepare", object{})
 	}
 	return c, e
 }

@@ -17,6 +17,7 @@ import (
 )
 
 type Query struct {
+	AllLevels                              bool
 	Scope                                  ScopeRef
 	Kind, ID, Cursor, Status, ParentCaseID string
 	Limit                                  int
@@ -53,6 +54,9 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 			return invalid("Limit must be 1–200")
 		}
 		switch q.Kind {
+		case "protocols":
+			value, e = s.protocols(ctx, tx, r)
+			return e
 		case "events":
 			items, e := events(ctx, tx, c.ID, q.AfterSeq, q.Limit)
 			if e != nil {
@@ -119,7 +123,7 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 		var rows pgx.Rows
 		switch q.Kind {
 		case "cases":
-			rows, e = tx.Query(ctx, `select updated_at,id,projection from aib_cases where scope=$1 and scope_id=$2 and ($3='' or status=$3) and ($4='' or parent_case_id=$4) and ($5::timestamptz is null or (updated_at,id)<($5,$6)) order by updated_at desc,id desc limit $7`, r.Scope, r.ID, q.Status, q.ParentCaseID, at, id, q.Limit+1)
+			rows, e = tx.Query(ctx, `select updated_at,id,case when projection ? 'protocolNodes' then projection else projection || jsonb_build_object('protocol',protocol_snapshot->'protocol') end from aib_cases where scope=$1 and scope_id=$2 and ($3='' or status=$3) and ($8 or coalesce(parent_case_id,'')=$4) and ($5::timestamptz is null or (updated_at,id)<($5,$6)) order by updated_at desc,id desc limit $7`, r.Scope, r.ID, q.Status, q.ParentCaseID, at, id, q.Limit+1, q.AllLevels)
 		case "inbox":
 			rows, e = tx.Query(ctx, `select i.updated_at,i.case_id,jsonb_build_object('caseId',i.case_id,'lastSeq',i.last_seq,'readSeq',i.read_seq,'case',c.projection) from aib_case_inbox i join aib_cases c on c.id=i.case_id where user_id=$1 and ($2::timestamptz is null or (i.updated_at,i.case_id)<($2,$3)) order by i.updated_at desc,i.case_id desc limit $4`, a.UserID, at, id, q.Limit+1)
 		case "drafts":
@@ -163,11 +167,19 @@ func (s *Store) Query(ctx context.Context, a Actor, q Query) (any, error) {
 			last = cursor(t, id)
 			switch q.Kind {
 			case "cases":
-				var card CaseCard
+				var card struct {
+					CaseCard
+					Protocol Protocol
+					Children map[string]json.RawMessage
+				}
 				if e = json.Unmarshal(data, &card); e != nil {
 					return e
 				}
-				items = append(items, card)
+				card.ChildCount = len(card.Children)
+				if card.ProtocolNodes == nil {
+					card.ProtocolNodes = card.Protocol.summary()
+				}
+				items = append(items, card.CaseCard)
 			case "inbox":
 				var v entry
 				if e = json.Unmarshal(data, &v); e != nil {

@@ -31,10 +31,11 @@ func (p *casePorts) verifyCommit(ctx context.Context, r kernel.ExecutionRef, com
 			return e
 		}
 		if !exists {
-			s, n, e := worktree(ctx, tx, c.ID, c.Attempt)
+			s, tree, e := worktree(ctx, tx, c.WorkspaceID, c.ID, c.Attempt)
 			if e != nil {
 				return e
 			}
+			n := tree.Node
 			_, e = p.app.control.Workspaces.EnqueueTx(ctx, tx, workspaces.GitDispatch{Kind: workspaces.CaseDiff, Target: n, CommandID: id, WorkspaceID: c.WorkspaceID, WorktreeSessionID: s, CandidateCommit: commit, Execution: x}, p.cfg.Now())
 			if e == nil {
 				p.publish(ctx, contract.CommittedChanges{{Kind: "operation", ID: contract.EntityID(id), MachineID: contract.EntityID(n.MachineID)}})

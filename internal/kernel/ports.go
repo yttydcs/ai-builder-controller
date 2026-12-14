@@ -50,8 +50,9 @@ type NotificationPort interface {
 	Deliver(context.Context, Effect) error
 }
 type HandoffPort interface {
-	SourceTx(context.Context, pgx.Tx, Actor, ScopeRef, string, string) (Base, error)
-	HandoffNoticeTx(context.Context, pgx.Tx, Case) error
+	SourceTx(context.Context, pgx.Tx, Actor, ScopeRef, string, string) (HandoffSource, error)
+	NoticeTx(context.Context, pgx.Tx, string, string, string, map[string]any) error
+	PendingProposalTx(context.Context, pgx.Tx, Actor, string, string) error
 }
 type PlacementQuery struct {
 	Scope                                               ScopeRef
@@ -109,6 +110,7 @@ type ExecDispatch struct {
 type GitDispatch struct {
 	ExecutionRef
 	WorkspaceID, ExpectedHead, Candidate string
+	Prepare                              bool
 }
 type GitObservation struct {
 	Done          bool
@@ -146,7 +148,7 @@ type ScriptPort interface {
 	Cancel(context.Context, ExecutionRef) error
 }
 
-// EnqueueTx binds a stable merge against ExpectedHead.
+// EnqueueTx prepares a worktree or binds a merge against ExpectedHead.
 type CaseGitPort interface {
 	EnqueueTx(context.Context, pgx.Tx, GitDispatch) (ExecutionBinding, error)
 	Result(context.Context, ExecutionBinding) (GitObservation, error)

@@ -21,6 +21,7 @@ type CaseExecution struct {
 }
 
 type ExecDispatch struct {
+	PreparedCwd                                                             string
 	RunID                                                                   string
 	Execution                                                               CaseExecution
 	ScriptID, Scope, ProjectID, RunAs, ReservationID, MachineID, InstanceID string
@@ -79,6 +80,10 @@ func (s *Store) EnqueueTx(ctx context.Context, tx pgx.Tx, d ExecDispatch) (Execu
 	case "workspace":
 		if !scriptCommitSHA.MatchString(b.Candidate) || d.WorkspaceID == "" {
 			return empty, invalid("A pinned workspace candidate is required.")
+		}
+		if d.PreparedCwd != "" {
+			b.Cwd = d.PreparedCwd
+			break
 		}
 		err = tx.QueryRow(ctx, `SELECT meta#>>'{session,cwd}' FROM aib_cp_sessions WHERE id=$1 AND workspace_id=$2 AND project_id=$3
  AND instance_id=$4 AND coalesce(worker_machine_id,machine_id)=$5 AND meta#>>'{session,caseExecution,caseId}'=$6

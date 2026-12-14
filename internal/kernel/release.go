@@ -207,16 +207,9 @@ func (s *Store) Discover(ctx context.Context, a Actor, in DiscoverInput) (Invent
 				attrs := object{}
 				if in.Kind == "protocols" {
 					protocol := c.Protocols[id]
-					code := false
-					for _, n := range protocol.Nodes {
-						if n.Kind == "agent" {
-							settings, err := ResolveSettings(c.Profiles[n.Profile.ID].Defaults, n.Override)
-							if err != nil {
-								return err
-							}
-							code = code || settings.CanWriteCode
-						}
-						code = code || n.RunOn == "workspace"
+					code, _, err := c.protocolRequirements(protocol)
+					if err != nil {
+						return err
 					}
 					attrs = object{"autonomy": protocol.Autonomy, "requiresCode": code, "requiresWorkspace": code}
 				}

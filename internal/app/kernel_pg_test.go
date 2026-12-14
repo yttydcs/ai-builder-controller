@@ -116,6 +116,10 @@ func TestAppPostgresCasePreparation(t *testing.T) {
 	probe := fmt.Sprintf(`{"projectId":%q,"cwd":"/workspace/project"}`, project)
 	c.account(base+"/workspace-probe", probe, 200)
 	loc := c.account("/api/v1/projects/"+project+"/locations", fmt.Sprintf(`{"machineId":%q,"cwd":"/workspace/project"}`, machine), 201)
+	duplicate := c.account("/api/v1/projects/"+project+"/locations", fmt.Sprintf(`{"machineId":%q,"cwd":"/workspace//project/"}`, machine), 200)
+	if duplicate["id"] != loc["id"] {
+		t.Fatal(duplicate)
+	}
 	if strings.HasPrefix(loc["createdAt"].(string), "0001") {
 		t.Fatal(loc)
 	}
@@ -194,6 +198,18 @@ func TestAppPostgresCasePreparation(t *testing.T) {
 		payload = open["payload"].(map[string]any)
 		if payload["projectId"] != project || payload["scopeCwd"] != "/workspace/project" || payload["modelId"] != "native" {
 			t.Fatal("wrong open context")
+		}
+		_, listing := c.request("GET", "/api/v1/sessions?projectId="+project, "", "", "", 200)
+		var worker map[string]any
+		for _, item := range listing["sessions"].([]any) {
+			session := item.(map[string]any)
+			if session["id"] == open["sessionId"] {
+				worker = session
+				break
+			}
+		}
+		if worker["title"] != "run · Review" || payload["title"] != worker["title"] || worker["caseId"] != id || worker["caseRole"] != "run" || worker["caseAttempt"] != float64(1) {
+			t.Fatal(worker)
 		}
 		var autoApprove bool
 		require(t, a.state.QueryRow(ctx, `SELECT (meta#>>'{session,autoApprove}')::boolean FROM aib_cp_sessions WHERE id=$1`, open["sessionId"]).Scan(&autoApprove))
