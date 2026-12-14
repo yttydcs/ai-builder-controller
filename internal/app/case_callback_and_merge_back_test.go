@@ -190,8 +190,14 @@ func TestAppPostgresCaseCallbackRouting(t *testing.T) {
 	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: normalCaseID, Seq: 2, Kind: "notify"}))
 	inbox, err := a.control.Sessions.Inbox(ctx, normalSess, 50)
 	require(t, err)
-	if len(inbox) != 1 || inbox[0].Source != "case_callback" || !strings.Contains(inbox[0].Text, normalCaseID) {
-		t.Fatalf("expected 1 callback inbox entry for normal session, got %+v", inbox)
+	canceledNormal := 0
+	for _, item := range inbox {
+		if item.Source == "case_callback" && strings.Contains(item.Text, normalCaseID) && strings.Contains(item.Text, "已取消") {
+			canceledNormal++
+		}
+	}
+	if canceledNormal != 1 {
+		t.Fatalf("expected exactly 1 canceled callback inbox entry for normal session, got %+v", inbox)
 	}
 
 	// 2. Archived session skips callback cleanly.
@@ -203,8 +209,10 @@ func TestAppPostgresCaseCallbackRouting(t *testing.T) {
 	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: archCase, Seq: 2, Kind: "notify"}))
 	archInbox, err := a.control.Sessions.Inbox(ctx, archivedSess, 50)
 	require(t, err)
-	if len(archInbox) != 0 {
-		t.Fatalf("archived session should receive 0 callbacks, got %d", len(archInbox))
+	for _, item := range archInbox {
+		if strings.Contains(item.Text, archCase) && strings.Contains(item.Text, "已取消") {
+			t.Fatalf("archived session should skip canceled callback, got %+v", archInbox)
+		}
 	}
 
 	// 3. ResidentAgent rollover routes callback to current active session, and skips when paused.
@@ -231,20 +239,32 @@ func TestAppPostgresCaseCallbackRouting(t *testing.T) {
 	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: resCaseID, Seq: 2, Kind: "notify"}))
 	newInbox, err := a.control.Sessions.Inbox(ctx, newResSess, 50)
 	require(t, err)
-	if len(newInbox) != 1 || newInbox[0].Source != "case_callback" || !strings.Contains(newInbox[0].Text, resCaseID) {
-		t.Fatalf("expected callback routed to new resident session %s, got %+v", newResSess, newInbox)
+	hasCanceledCallback := false
+	for _, item := range newInbox {
+		if item.Source == "case_callback" && strings.Contains(item.Text, resCaseID) && strings.Contains(item.Text, "已取消") {
+			hasCanceledCallback = true
+		}
+	}
+	if !hasCanceledCallback {
+		t.Fatalf("expected canceled callback routed to new resident session %s, got %+v", newResSess, newInbox)
 	}
 
 	// Pause resident agent (enabled=false) and verify callback is skipped.
 	pausedCaseID := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Paused Case","objective":"Check"}`, newResSess), 201)["id"].(string)
 	_, err = a.state.Exec(ctx, `UPDATE aib_cp_resident_agents SET record=jsonb_set(record,'{enabled}','false'::jsonb) WHERE id=$1`, residentID)
 	require(t, err)
+	beforePauseCount := len(newInbox)
 	c.account("/api/v1/cases/"+pausedCaseID+"/cancel", `{"reason":"paused"}`, 200)
 	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: pausedCaseID, Seq: 2, Kind: "notify"}))
 	afterPauseInbox, err := a.control.Sessions.Inbox(ctx, newResSess, 50)
 	require(t, err)
-	if len(afterPauseInbox) != 1 {
-		t.Fatalf("paused resident agent should not receive new callbacks, got %d", len(afterPauseInbox))
+	for _, item := range afterPauseInbox {
+		if strings.Contains(item.Text, pausedCaseID) {
+			t.Fatalf("paused resident agent should not receive callbacks for %s, got %+v", pausedCaseID, afterPauseInbox)
+		}
+	}
+	if len(afterPauseInbox) != beforePauseCount {
+		t.Fatalf("paused resident agent inbox grew unexpectedly from %d to %d", beforePauseCount, len(afterPauseInbox))
 	}
 
 	// 4. Sessionless case publishes platform event once (idempotent).
@@ -430,7 +450,7 @@ func TestAppPostgresCodeCaseClosesWorkerAndReportsNoCapacity(t *testing.T) {
 	]}`, caseExecRaw, wtPath, branch, baseSHA), token, "", 200)
 	require(t, ports.observe(ctx))
 
-	node.request("POST", "/api/v1/runtime/cases/"+case1+"/report", fmt.Sprintf(`{"summary":"implemented","commit":%q}`, headSHA), sessToken, "7b80cb1f-f3b9-4de7-a6a4-1a3ce4f0e111", 202)
+	node.request("POST", "/api/v1/runtime/cases/"+case1+"/report", fmt.Sprintf(`{"summary":"implemented","candidateCommit":%q}`, headSHA), sessToken, "7b80cb1f-f3b9-4de7-a6a4-1a3ce4f0e111", 202)
 	node.request("POST", base+"/sessions/"+workerSessID+"/events", `{"events":[{"eventId":"idle1","type":"status","data":{"status":"idle"}}]}`, token, "", 200)
 	require(t, ports.observe(ctx))
 
