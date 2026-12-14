@@ -274,7 +274,7 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 		done := make(chan resp, 1)
 		go func() {
 			if useRuntime {
-				_, out := node.request("POST", "/api/v1/runtime/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, sessToken, "", wantStatus)
+				_, out := node.request("POST", "/api/v1/runtime/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, sessToken, "faa01021-b7d3-4e68-99bc-1f0e786dd301", wantStatus)
 				done <- resp{out}
 			} else {
 				out := c.account("/api/v1/cases/"+caseID+"/merge-back", `{"strategy":"ff"}`, wantStatus)
