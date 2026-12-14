@@ -27,15 +27,21 @@ func TestAppPostgresCaseWorktreeGCAndTreeMetrics(t *testing.T) {
 	wsID := w["workspace"].(map[string]any)["id"].(string)
 	node.request("POST", base+"/commands/"+w["commandId"].(string)+"/result", fmt.Sprintf(`{"ok":true,"workspaceResult":{"id":%q,"kind":"main","path":"/workspace/app","repos":[]}}`, wsID), token, "", 200)
 
-	// Create root Case + failed child Case via handoff.
+	// Open an owner interactive session in the project for handoff.
+	ownerSessID := c.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"projectId":%q,"workspaceId":%q,"harnessId":"codex","cwd":"/workspace/app","title":"Owner","autoApprove":true}`, machine, projID, wsID), 201)["id"].(string)
+	openOwner := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+openOwner["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// Create root Case + child Case via handoff.
 	handoff := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{
 		"scope":{"scope":"project","id":%q},
+		"sessionId":%q,
 		"protocolId":"software-milestone/v1",
 		"workspaceId":%q,
 		"title":"GC & Metrics Root",
 		"objective":"Verify GC, metrics and retry",
 		"children":[{"key":"m1","protocolId":"software-deliver/v1","title":"Child M1","objective":"Implement M1"}]
-	}`, projID, wsID), 201)
+	}`, projID, ownerSessID, wsID), 201)
 	rootID := handoff["id"].(string)
 	_, rootDetailInit := c.request("GET", "/api/v1/cases/"+rootID, "", "", "", 200)
 	childID := rootDetailInit["children"].([]any)[0].(map[string]any)["id"].(string)
