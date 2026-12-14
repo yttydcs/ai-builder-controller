@@ -121,6 +121,12 @@ func TestCaseAccountPlacementPG(t *testing.T) {
 	if count != 1 {
 		t.Fatal(count)
 	}
+	// Candidates must retain full eligible machines so kernel.Rank can distinguish
+	// no_capacity from no_matching_project_location_or_machine.
+	fullRows, err := r.Candidates(ctx, q, now)
+	if err != nil || len(fullRows) != 1 || fullRows[0].ID != n.MachineID || fullRows[0].Used != 1 || fullRows[0].Capacity != 1 {
+		t.Fatalf("expected full eligible candidate with Used==Capacity==1, got %+v err=%v", fullRows, err)
+	}
 	var id string
 	request := AccountRequest{HarnessID: "codex", Purpose: "default", PoolID: "pool", ExpiresAt: now.Add(time.Minute), Selection: AccountSelection{AccountID: "acct", AccountVersion: 1, Vendor: "codex", PayloadHash: strings.Repeat("a", 64), Secret: []byte("fixture")}}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {

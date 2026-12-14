@@ -160,13 +160,19 @@ func (p *casePorts) observeAgent(ctx context.Context, tx pgx.Tx, c *kernel.Case)
 		return e
 	}
 	finish := func(result, reason string) error {
-		if status == "idle" && !c.Snapshot.Code {
+		if status == "idle" {
 			// An idle Node session still occupies capacity after placement is released.
+			// Closing stops the harness process without deleting its Git worktree, so
+			// subsequent verify/merge commands can still read the recorded worktree path.
 			_, _, changes, e := p.app.control.Sessions.RequestCommand(ctx, c.RunAs, r.ExternalID, "close", nil, p.cfg.Now())
 			if e != nil {
-				return e
+				var prob *contract.Problem
+				if !errors.As(e, &prob) || prob.Code != "SESSION_CLOSED" {
+					return e
+				}
+			} else {
+				p.publish(ctx, changes)
 			}
-			p.publish(ctx, changes)
 		}
 		return emit("execution_finished", kernel.Finished{NodeID: r.NodeID, Result: result, FinishedRef: r.ExternalID, Reason: reason})
 	}

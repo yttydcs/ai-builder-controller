@@ -97,6 +97,11 @@ func caseCallbackReceipt(c kernel.Case) (string, bool) {
 		return "case_cb_" + c.ID + "_" + c.Status, true
 	case "blocked":
 		return fmt.Sprintf("case_cb_%s_blocked_%d", c.ID, c.Attempt), true
+	case "waiting_human":
+		if c.Packet != nil && c.Packet.ExpectedSeq > 0 {
+			return fmt.Sprintf("case_cb_%s_wait_%d", c.ID, c.Packet.ExpectedSeq), true
+		}
+		return fmt.Sprintf("case_cb_%s_wait_%d_%d", c.ID, c.Attempt, c.LastSeq), true
 	default:
 		return "", false
 	}
@@ -110,6 +115,8 @@ func caseStatusLabel(status string) string {
 		return "执行失败"
 	case "blocked":
 		return "已阻塞"
+	case "waiting_human":
+		return "正在等待人工决策"
 	case "canceled":
 		return "已取消"
 	default:
@@ -165,6 +172,26 @@ func formatCaseCallback(c kernel.Case) string {
 			lines = append(lines, "原因："+reason)
 		}
 		lines = append(lines, "请向用户总结失败或阻塞原因，并说明建议的下一步处理方案。")
+	case "waiting_human":
+		if c.Packet != nil {
+			if detail := strings.TrimSpace(c.Packet.Reason); detail != "" {
+				lines = append(lines, "决策说明："+detail)
+			}
+			if len(c.Packet.Options) > 0 {
+				labels := make([]string, 0, len(c.Packet.Options))
+				for _, opt := range c.Packet.Options {
+					label := strings.TrimSpace(opt.Label)
+					if label == "" {
+						label = opt.ID
+					}
+					labels = append(labels, label)
+				}
+				lines = append(lines, "可选项："+strings.Join(labels, " / "))
+			}
+		} else if reason != "" {
+			lines = append(lines, "原因："+reason)
+		}
+		lines = append(lines, "请向用户简明说明当前需要确认的决策要点，引导用户在「事项总览」或审批通知中完成决策。")
 	case "canceled":
 		if reason != "" {
 			lines = append(lines, "原因："+reason)
@@ -203,6 +230,14 @@ func caseCallbackAttributes(c kernel.Case) (json.RawMessage, error) {
 	}
 	if c.CompletionReason != "" {
 		attrs["completionReason"] = c.CompletionReason
+	}
+	if c.Packet != nil {
+		if c.Packet.ID != "" {
+			attrs["decisionPacketId"] = c.Packet.ID
+		}
+		if c.Packet.Reason != "" {
+			attrs["decisionReason"] = c.Packet.Reason
+		}
 	}
 	if done, total := caseChildProgress(c); total > 0 {
 		attrs["childSucceeded"] = done
@@ -269,6 +304,10 @@ func (p *casePorts) deliverCaseCallbackTx(ctx context.Context, tx pgx.Tx, c kern
 	}
 
 	if p.app.messageStore == nil {
+		return nil
+	}
+	if c.Status == "waiting_human" && c.Packet != nil {
+		// p.interaction already published the interactive case.decision_requested event.
 		return nil
 	}
 	eventID := "event_" + receipt

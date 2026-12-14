@@ -9,11 +9,12 @@ import (
 )
 
 type Resume struct {
-	SessionID     string
-	OwnerID       string
-	ExpectedEpoch int64
-	Target        Instance
-	OpenPayload   map[string]any
+	SessionID       string
+	OwnerID         string
+	ExpectedEpoch   int64
+	Target          Instance
+	OpenPayload     map[string]any
+	RuntimeEndpoint string
 }
 
 // ResumeTx explicitly rebinds a stopped, resumable execution to the current
@@ -65,6 +66,11 @@ func (r *Repository) ResumeTx(ctx context.Context, tx pgx.Tx, in Resume, now tim
 	cmd := Command{ID: newID("command_"), MachineID: in.Target.MachineID, SessionID: s.ID, Type: "open", Payload: payload, CreatedAt: now}
 	if err := insertCommand(ctx, tx, in.Target, cmd, s.ExecutionEpoch, now); err != nil {
 		return Session{}, nil, err
+	}
+	if in.RuntimeEndpoint != "" {
+		if err := r.setRuntimeToken(ctx, tx, s.ID, cmd.ID, in.RuntimeEndpoint); err != nil {
+			return Session{}, nil, err
+		}
 	}
 	return s, append(sessionChanges(s), commandChange(cmd)...), nil
 }

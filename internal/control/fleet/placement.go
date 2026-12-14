@@ -109,7 +109,7 @@ func eligible(m Machine, q PlacementQuery) bool {
 	return false
 }
 
-func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id string, now time.Time) ([]MachineCandidate, error) {
+func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id string, now time.Time, requireCapacity bool) ([]MachineCandidate, error) {
 	var cutoff *time.Time
 	if q.Kind != "" {
 		t := now.Add(-onlineTTL)
@@ -140,9 +140,15 @@ func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id strin
 	if q.Kind == "" {
 		return out, nil
 	}
-	out = slices.DeleteFunc(out, func(c MachineCandidate) bool { return !eligible(c.Machine, q) || c.Used >= c.Capacity })
+	out = slices.DeleteFunc(out, func(c MachineCandidate) bool {
+		return !eligible(c.Machine, q) || requireCapacity && c.Used >= c.Capacity
+	})
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
+		aFull, bFull := a.Used >= a.Capacity, b.Used >= b.Capacity
+		if aFull != bFull {
+			return !aFull
+		}
 		if (a.ID == q.Affinity) != (b.ID == q.Affinity) {
 			return a.ID == q.Affinity
 		}
@@ -159,10 +165,10 @@ func placementRows(ctx context.Context, db pgutil.DB, q PlacementQuery, id strin
 
 func PlacementInventoryTx(ctx context.Context, tx pgx.Tx, q PlacementQuery, now time.Time) ([]MachineCandidate, error) {
 	q.Kind = ""
-	return placementRows(ctx, tx, q, q.MachineID, now)
+	return placementRows(ctx, tx, q, q.MachineID, now, false)
 }
 func (r *Repository) Candidates(ctx context.Context, q PlacementQuery, now time.Time) ([]MachineCandidate, error) {
-	return placementRows(ctx, pgutil.Executor(ctx, r.pool), q, q.MachineID, now)
+	return placementRows(ctx, pgutil.Executor(ctx, r.pool), q, q.MachineID, now, false)
 }
 
 func (r *Repository) ReserveTx(ctx context.Context, tx pgx.Tx, q PlacementQuery, i Instance, ref ExecutionRef, now time.Time) (MachineReservation, error) {
@@ -178,7 +184,7 @@ func (r *Repository) ReserveTx(ctx context.Context, tx pgx.Tx, q PlacementQuery,
 	if err != nil {
 		return empty, err
 	}
-	rows, err := placementRows(ctx, tx, q, id, now)
+	rows, err := placementRows(ctx, tx, q, id, now, true)
 	if err != nil {
 		return empty, err
 	}

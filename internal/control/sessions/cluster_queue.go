@@ -36,18 +36,16 @@ type ClusterOpen struct {
 	SessionID, ClusterID, OwnerID, ProjectID, WorkspaceID, HarnessID, Cwd string
 }
 
-// ReopenClusterTx parks a prompt until a Worker has been staged and the
-// workspace is ready. The retired execution cannot write into the new epoch.
-func (r *Repository) ReopenClusterTx(ctx context.Context, tx pgx.Tx, previous Session, endpoint, receipt string, in InboxEntry, now time.Time) (InboxEntry, contract.CommittedChanges, error) {
+func (r *Repository) reopenClusterSessionTx(ctx context.Context, tx pgx.Tx, previous Session, endpoint string, now time.Time) (Session, contract.CommittedChanges, error) {
 	if err := reserveClusterOpen(ctx, tx, previous.MachineID, previous.HarnessID, now); err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	s, err := readSession(ctx, tx, previous.ID, true)
 	if err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	if s.Version != previous.Version || s.ArchivedAt != nil || !s.Hibernated && !terminal(s.Status) {
-		return InboxEntry{}, nil, conflict("SESSION_CHANGED", "The session changed while scheduling its next execution.")
+		return Session{}, nil, conflict("SESSION_CHANGED", "The session changed while scheduling its next execution.")
 	}
 	payload := map[string]any{"harnessId": s.HarnessID, "cwd": s.Cwd, "title": s.Title, "projectId": s.ProjectID, "autoApprove": s.AutoApprove}
 	if s.ModelID != "" {
@@ -58,6 +56,7 @@ func (r *Repository) ReopenClusterTx(ctx context.Context, tx pgx.Tx, previous Se
 	}
 	if s.NativeSessionID != "" && s.Capabilities.Resume {
 		payload["resumeSessionId"] = s.NativeSessionID
+		payload["suppressReplay"] = true
 	}
 	if s.Worktree {
 		payload["worktree"], payload["locationMode"] = true, "attached"
@@ -70,23 +69,33 @@ func (r *Repository) ReopenClusterTx(ctx context.Context, tx pgx.Tx, previous Se
 	}
 	if _, err := tx.Exec(ctx, `UPDATE aib_cp_commands SET retired=true,updated_at=$2
 		WHERE session_id=$1 AND NOT retired AND result IS NULL`, s.ID, now); err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE aib_cp_sessions SET worker_machine_id=NULL,instance_id='',runtime_token_hash=NULL WHERE id=$1`, s.ID); err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	if err := clearDeviceGrants(ctx, tx, s.ID); err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	s.Error, s.Status, s.Hibernated, s.NeedsArchiveRestore = "", "opening", false, s.PlatformArchived
 	s.AllowNativeIDReset = s.NativeSessionID != ""
 	s.PortableThrough = s.LastSeq
 	s.ExecutionEpoch++
 	if err := saveSession(ctx, tx, s, now); err != nil {
-		return InboxEntry{}, nil, err
+		return Session{}, nil, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO aib_cp_cluster_session_queue(session_id,cluster_id,payload,endpoint,queued_at)
 		VALUES($1,$2,$3,$4,$5)`, s.ID, s.MachineID, payload, endpoint, now); err != nil {
+		return Session{}, nil, err
+	}
+	return s, sessionChanges(s), nil
+}
+
+// ReopenClusterTx parks a prompt until a Worker has been staged and the
+// workspace is ready. The retired execution cannot write into the new epoch.
+func (r *Repository) ReopenClusterTx(ctx context.Context, tx pgx.Tx, previous Session, endpoint, receipt string, in InboxEntry, now time.Time) (InboxEntry, contract.CommittedChanges, error) {
+	s, _, err := r.reopenClusterSessionTx(ctx, tx, previous, endpoint, now)
+	if err != nil {
 		return InboxEntry{}, nil, err
 	}
 	return r.EnqueueInboxTx(ctx, tx, s.ID, receipt, in, now)

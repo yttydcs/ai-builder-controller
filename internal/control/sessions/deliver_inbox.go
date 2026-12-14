@@ -27,6 +27,106 @@ const InboxBatchLimit = 16
 
 type PrepareInboxMessage func(context.Context, Session, InboxEntry, time.Time) (PreparedMessage, error)
 type CombineInboxMessages func([]InboxEntry, []PreparedMessage) (PreparedMessage, error)
+type ResolveInboxWake func(context.Context, Session) (target Instance, endpoint string, cluster bool, ready bool, err error)
+
+// WakeHibernatedInbox resumes a hibernated idle session that has undelivered
+// inbox entries so the next delivery pass can dispatch them once open succeeds.
+// The bool return indicates whether the session was hibernated (handled or deferred).
+func (r *Repository) WakeHibernatedInbox(ctx context.Context, id string, resolve ResolveInboxWake, now time.Time) (bool, contract.CommittedChanges, error) {
+	initial, err := readSession(ctx, r.pool, id, false)
+	if err != nil {
+		var prob *contract.Problem
+		if errors.As(err, &prob) && prob.Code == "NOT_FOUND" {
+			return false, nil, nil
+		}
+		return false, nil, err
+	}
+	if initial.Status != "idle" || !initial.Hibernated || initial.ArchivedAt != nil || initial.CaseExecution != nil {
+		return false, nil, nil
+	}
+	var hasPending bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id IS NULL)`, id).Scan(&hasPending); err != nil {
+		return true, nil, err
+	}
+	if !hasPending {
+		return true, nil, nil
+	}
+	target, endpoint, cluster, ready, err := resolve(ctx, initial)
+	if err != nil || !ready {
+		return true, nil, err
+	}
+	if !cluster && (initial.NativeSessionID == "" || !initial.Capabilities.Resume) {
+		return true, nil, nil
+	}
+	var changes contract.CommittedChanges
+	err = pgutil.WithTransaction(ctx, r.pool, func(ctx context.Context, tx pgx.Tx) error {
+		if initial.ProjectID != "" {
+			var role string
+			if err := tx.QueryRow(ctx, `SELECT role FROM aib_cp_project_members WHERE project_id=$1 AND user_id=$2 FOR SHARE`, initial.ProjectID, initial.OwnerID).Scan(&role); err != nil {
+				return missingRow(err)
+			}
+			if role == "viewer" {
+				return nil
+			}
+		}
+		var pending bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM aib_cp_session_inbox WHERE session_id=$1 AND command_id IS NULL)`, id).Scan(&pending); err != nil || !pending {
+			return err
+		}
+		if cluster {
+			_, committed, err := r.reopenClusterSessionTx(ctx, tx, initial, endpoint, now)
+			changes = committed
+			return err
+		}
+		payload, err := resumeOpenPayloadTx(ctx, tx, initial)
+		if err != nil {
+			return err
+		}
+		_, committed, err := r.ResumeTx(ctx, tx, Resume{
+			SessionID:       initial.ID,
+			OwnerID:         initial.OwnerID,
+			ExpectedEpoch:   initial.ExecutionEpoch,
+			Target:          target,
+			OpenPayload:     payload,
+			RuntimeEndpoint: endpoint,
+		}, now)
+		changes = committed
+		return err
+	})
+	return true, changes, err
+}
+
+func resumeOpenPayloadTx(ctx context.Context, tx pgx.Tx, s Session) (map[string]any, error) {
+	var raw map[string]any
+	err := tx.QueryRow(ctx, `SELECT record#>'{command,payload}' FROM aib_cp_commands WHERE session_id=$1 AND kind='open' ORDER BY ord DESC LIMIT 1`, s.ID).Scan(&raw)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	payload := make(map[string]any, len(raw)+8)
+	for k, v := range raw {
+		payload[k] = v
+	}
+	for _, staleKey := range []string{"worktree", "worktreeIfGit", "uncommittedPatch", "sessionToken", "runtimeEndpoint", "gitCredential", "gitCredentials", "repoManifest"} {
+		delete(payload, staleKey)
+	}
+	payload["harnessId"] = s.HarnessID
+	payload["cwd"] = s.Cwd
+	payload["autoApprove"] = s.AutoApprove
+	payload["suppressReplay"] = true
+	if s.Title != "" {
+		payload["title"] = s.Title
+	}
+	if s.ProjectID != "" {
+		payload["projectId"] = s.ProjectID
+	}
+	if s.ModelID != "" {
+		payload["modelId"] = s.ModelID
+	}
+	if len(s.ConfigOptions) > 0 {
+		payload["configOptions"] = s.ConfigOptions
+	}
+	return payload, nil
+}
 
 func (r *Repository) DeliverInbox(ctx context.Context, id string, expected []string, now time.Time, prepare PrepareInboxMessage, combine CombineInboxMessages) (contract.CommittedChanges, error) {
 	var changes contract.CommittedChanges

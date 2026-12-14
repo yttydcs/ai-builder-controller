@@ -42,6 +42,7 @@ type App struct {
 	readDrive       driveRead
 	tableStore      *tables.Store
 	messageStore    *messaging.Store
+	publicOrigin    string
 	handler         http.Handler
 	lock            *pgutil.SchemaLock
 	state, data     *pgxpool.Pool
@@ -72,6 +73,7 @@ func New(ctx context.Context, c Config) (*App, error) {
 }
 
 func (a *App) open(ctx context.Context, c Config) error {
+	a.publicOrigin = c.PublicOrigin
 	if !c.DisableStorage {
 		dir := c.StorageDirectory
 		if dir == "" {

@@ -430,7 +430,52 @@ func (a *App) commandSkill(h *controlhttp.Handler, r *http.Request) (resources.C
 	return skill, nil
 }
 
+func (a *App) wakeHibernatedInbox(ctx context.Context, id string, now time.Time) (bool, contract.CommittedChanges, error) {
+	woke, changes, err := a.control.Sessions.WakeHibernatedInbox(ctx, id, func(ctx context.Context, s sessions.Session) (sessions.Instance, string, bool, bool, error) {
+		m, err := a.control.Fleet.Machine(ctx, s.OwnerID, s.MachineID, now)
+		if err != nil {
+			var prob *contract.Problem
+			if errors.As(err, &prob) && (prob.Code == "NOT_FOUND" || prob.Code == "FORBIDDEN") {
+				return sessions.Instance{}, "", false, false, nil
+			}
+			return sessions.Instance{}, "", false, false, err
+		}
+		if m.Revoked {
+			return sessions.Instance{}, "", false, false, nil
+		}
+		cluster := m.Kind == "kubernetes_cluster" || s.WorkerMachineID != ""
+		endpoint := ""
+		if m.AIBRuntime || cluster {
+			endpoint = m.ControllerURL
+			if endpoint == "" {
+				endpoint = a.publicOrigin
+			}
+		}
+		if cluster {
+			return sessions.Instance{MachineID: m.ID}, endpoint, true, true, nil
+		}
+		if !m.Online || m.InstanceID == "" {
+			return sessions.Instance{}, "", false, false, nil
+		}
+		return sessions.Instance{MachineID: m.ID, InstanceID: m.InstanceID}, endpoint, false, true, nil
+	}, now)
+	if err != nil {
+		var prob *contract.Problem
+		if errors.As(err, &prob) {
+			switch prob.Code {
+			case "NO_CAPACITY", "ACCOUNT_BUSY", "CLUSTER_BUSY", "CLUSTER_UNAVAILABLE", "INSTANCE_CHANGED", "SESSION_NOT_RESUMABLE", "SESSION_CHANGED", "MACHINE_OFFLINE", "NOT_FOUND":
+				return true, nil, nil
+			}
+		}
+		return woke, nil, err
+	}
+	return woke, changes, nil
+}
+
 func (a *App) deliverInbox(ctx context.Context, h *controlhttp.Handler, id string, now time.Time) (contract.CommittedChanges, error) {
+	if woke, changes, err := a.wakeHibernatedInbox(ctx, id, now); woke || err != nil {
+		return changes, err
+	}
 	entries, err := a.control.Sessions.Inbox(ctx, id, sessions.InboxBatchLimit)
 	if err != nil || len(entries) == 0 {
 		return nil, err

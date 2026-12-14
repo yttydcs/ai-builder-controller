@@ -78,6 +78,40 @@ func TestCaseCallbackFormattingAndReceipt(t *testing.T) {
 		t.Fatalf("blocked callback missing reason: %s", formatCaseCallback(blocked))
 	}
 
+	// Waiting human receipt deduplicates per DecisionPacket sequence and includes guidance.
+	waiting := rootCode
+	waiting.Status = "waiting_human"
+	waiting.Packet = &kernel.DecisionPacket{
+		ID:          "case_abc123:12",
+		ExpectedSeq: 12,
+		Reason:      "请确认是否合并候选提交",
+		Options: []kernel.Option{
+			{ID: "approve", Label: "批准通过"},
+			{ID: "reject", Label: "打回修改"},
+		},
+	}
+	receipt, ok = caseCallbackReceipt(waiting)
+	if !ok || receipt != "case_cb_case_abc123_wait_12" {
+		t.Fatalf("unexpected waiting_human receipt: %q %v", receipt, ok)
+	}
+	waitText := formatCaseCallback(waiting)
+	for _, want := range []string{"正在等待人工决策", "请确认是否合并候选提交", "批准通过 / 打回修改", "事项总览"} {
+		if !strings.Contains(waitText, want) {
+			t.Fatalf("waiting_human callback text missing %q:\n%s", want, waitText)
+		}
+	}
+	waitAttrsRaw, err := caseCallbackAttributes(waiting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waitAttrs map[string]any
+	if err := json.Unmarshal(waitAttrsRaw, &waitAttrs); err != nil {
+		t.Fatal(err)
+	}
+	if waitAttrs["decisionPacketId"] != "case_abc123:12" || waitAttrs["decisionReason"] != "请确认是否合并候选提交" {
+		t.Fatalf("unexpected waiting_human attrs: %v", waitAttrs)
+	}
+
 	// Child cases and non-terminal/non-blocked statuses produce no callback receipt.
 	child := rootCode
 	child.ParentCaseID = "case_parent"
@@ -335,4 +369,171 @@ func TestAppPostgresCaseMergeBack(t *testing.T) {
 		t.Fatalf("expected idempotent already-merged response, got %v", again)
 	}
 	_ = sessID
+}
+
+func TestAppPostgresCodeCaseClosesWorkerAndReportsNoCapacity(t *testing.T) {
+	a, c := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	c.signIn("bootstrap", "codeclose@example.test", "")
+	ctx := t.Context()
+
+	// Enroll a capacity=1 Case-capable Node.
+	enroll := c.account("/api/v1/enrollment-tokens", `{"name":"Code Case Node"}`, 201)
+	node := &client{testing: t, url: c.url}
+	_, enrolled := node.request("POST", "/api/v1/machines/enroll", fmt.Sprintf(`{"name":"Code Case Node","controllerUrl":%q,"instanceId":"inst-code-1","os":"linux","arch":"amd64","version":"1.0.0","capacity":1,"caseExecutionVersion":1,"aibRuntime":true,"cloudSkills":true,"accountSync":true,"scriptExecution":true,"catalogProbe":true,"resourceSync":true,"workspaceRuntime":true,"workspaceProbe":true,"machineSettings":true,"roots":["/workspace"],"harnesses":[{"id":"codex","name":"Codex","protocol":"codex-app-server","available":true}]}`, c.url), enroll["enrollmentToken"].(string), "", 201)
+	machine := enrolled["machineId"].(string)
+	token := enrolled["nodeToken"].(string)
+	base := "/api/v1/machines/" + machine
+
+	projID := c.account("/api/v1/projects", fmt.Sprintf(`{"name":"CodeCloseProj","templateId":"software","initialLocations":[{"machineId":%q,"cwd":"/workspace/app","mode":"attached"}]}`, machine), 201)["id"].(string)
+	w := c.account("/api/v1/workspaces", fmt.Sprintf(`{"name":"Main","kind":"main","projectId":%q,"machineId":%q,"path":"/workspace/app"}`, projID, machine), 201)
+	wsID := w["workspace"].(map[string]any)["id"].(string)
+	node.request("POST", base+"/commands/"+w["commandId"].(string)+"/result", fmt.Sprintf(`{"ok":true,"workspaceResult":{"id":%q,"kind":"main","path":"/workspace/app","repos":[]}}`, wsID), token, "", 200)
+
+	// Start Case 1 (occupies 1/1 slot) and fulfill catalog probe so open is dispatched.
+	case1 := c.account("/api/v1/cases", fmt.Sprintf(`{"scope":{"scope":"project","id":%q},"protocolId":"software-deliver/v1","workspaceId":%q,"title":"Code Fix 1","objective":"Implement fix 1"}`, projID, wsID), 201)["id"].(string)
+	ports := a.caseStore.Fleet.(*casePorts)
+	require(t, a.caseStore.Step(ctx, case1))
+	require(t, ports.observe(ctx))
+	inspectCmd := waitNodeCommand(t, node, base, token, "inspect")
+	node.request("POST", base+"/commands/"+inspectCmd["id"].(string)+"/result", `{"ok":true,"data":{"kind":"catalog","capabilities":{"models":true},"models":[{"id":"gpt-5","configOptions":[]}]}}`, token, "", 200)
+	require(t, ports.observe(ctx))
+
+	openCmd := waitNodeCommand(t, node, base, token, "open")
+	workerSessID := openCmd["sessionId"].(string)
+	openPayload := openCmd["payload"].(map[string]any)
+	sessToken := openPayload["sessionToken"].(string)
+	caseExecRaw, err := json.Marshal(openPayload["caseExecution"])
+	require(t, err)
+	node.request("POST", base+"/commands/"+openCmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// While Case 1 holds the only slot (1/1), Case 2 in the same project must queue with queueReason == "no_capacity"
+	// rather than "no_matching_project_location_or_machine".
+	case2 := c.account("/api/v1/cases", fmt.Sprintf(`{"scope":{"scope":"project","id":%q},"protocolId":"software-deliver/v1","workspaceId":%q,"title":"Code Fix 2","objective":"Implement fix 2"}`, projID, wsID), 201)["id"].(string)
+	require(t, a.caseStore.Step(ctx, case2))
+	loaded2, err := kernel.Load(ctx, a.state, case2, false)
+	require(t, err)
+	if loaded2.Status != "queued" || loaded2.QueueReason != "no_capacity" {
+		t.Fatalf("expected Case 2 to queue with no_capacity, got status=%q queueReason=%q", loaded2.Status, loaded2.QueueReason)
+	}
+
+	// Simulate Case 1 worktree ready, prompt delivered, report submitted, session idle, and case_diff verified.
+	baseSHA := strings.Repeat("1", 40)
+	headSHA := strings.Repeat("2", 40)
+	var wtPath string
+	require(t, a.state.QueryRow(ctx, `SELECT meta->>'expectedWorktreePath' FROM aib_cp_sessions WHERE id=$1`, workerSessID).Scan(&wtPath))
+	branch := "aib/case-" + case1
+	msgCmd := waitNodeCommand(t, node, base, token, "message")
+	node.request("POST", base+"/commands/"+msgCmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+	node.request("POST", base+"/sessions/"+workerSessID+"/events", fmt.Sprintf(`{"events":[
+		{"eventId":"wt1","type":"worktree_ready","data":{"caseExecution":%s,"cwd":%q,"branch":%q,"baseCommit":%q}},
+		{"eventId":"run1","type":"status","data":{"status":"running"}}
+	]}`, caseExecRaw, wtPath, branch, baseSHA), token, "", 200)
+	require(t, ports.observe(ctx))
+
+	node.request("POST", "/api/v1/runtime/cases/"+case1+"/report", fmt.Sprintf(`{"summary":"implemented","commit":%q}`, headSHA), sessToken, "7b80cb1f-f3b9-4de7-a6a4-1a3ce4f0e111", 202)
+	node.request("POST", base+"/sessions/"+workerSessID+"/events", `{"events":[{"eventId":"idle1","type":"status","data":{"status":"idle"}}]}`, token, "", 200)
+	require(t, ports.observe(ctx))
+
+	diffCmd := waitNodeCommand(t, node, base, token, "case_diff")
+	diffExec, err := json.Marshal(diffCmd["payload"].(map[string]any)["caseExecution"])
+	require(t, err)
+	node.request("POST", base+"/commands/"+diffCmd["id"].(string)+"/result", fmt.Sprintf(`{"ok":true,"caseGit":{"workspaceId":%q,"caseExecution":%s,"branch":%q,"baseCommit":%q,"headCommit":%q,"diffSha256":%q,"changedPaths":["main.go"],"clean":true}}`,
+		wsID, diffExec, branch, baseSHA, headSHA, strings.Repeat("a", 64)), token, "", 200)
+
+	// Observe completes the code agent node -> MUST queue "close" for the worker session!
+	require(t, ports.observe(ctx))
+	closeCmd := waitNodeCommand(t, node, base, token, "close")
+	if closeCmd["sessionId"] != workerSessID {
+		t.Fatalf("expected close for code worker %s, got %v", workerSessID, closeCmd)
+	}
+	node.request("POST", base+"/commands/"+closeCmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// Capacity is now released (0/1) while worktree metadata stays intact for verify/merge.
+	var occupied int
+	require(t, a.state.QueryRow(ctx, `SELECT aib_cp_occupied($1)`, machine).Scan(&occupied))
+	if occupied != 0 {
+		t.Fatalf("expected aib_cp_occupied==0 after code worker close ACK, got %d", occupied)
+	}
+	var wtFlag, wtCleaned string
+	require(t, a.state.QueryRow(ctx, `SELECT meta#>>'{session,worktree}', coalesce(meta#>>'{session,worktreeCleaned}','false') FROM aib_cp_sessions WHERE id=$1`, workerSessID).Scan(&wtFlag, &wtCleaned))
+	if wtFlag != "true" || wtCleaned != "false" {
+		t.Fatalf("expected worktree metadata preserved after close, got worktree=%q cleaned=%q", wtFlag, wtCleaned)
+	}
+}
+
+func TestAppPostgresHibernatedSessionAutoWakesForCaseCallback(t *testing.T) {
+	a, c := serveApp(t, appTestConfig(t, testkit.Postgres(t)))
+	c.signIn("bootstrap", "wake@example.test", "")
+	node, machine, token := extensionNode(t, c)
+	base := "/api/v1/machines/" + machine
+	ports := a.caseStore.Notifications.(*casePorts)
+	ctx := t.Context()
+
+	applyBody := `{"scope":{"scope":"personal"},"baseVersion":0,"changes":{"protocols":[` + reviewProtocol + `]}}`
+	draft := c.account("/api/v1/automation/apply", applyBody, 202)
+	c.account("/api/v1/automation/drafts/"+draft["draftId"].(string)+"/decision", fmt.Sprintf(`{"optionId":"approve","expectedVersion":0,"candidateHash":%q}`, draft["candidateHash"]), 200)
+
+	// Open a resumable session and hibernate it.
+	sessID := c.account("/api/v1/sessions", fmt.Sprintf(`{"machineId":%q,"harnessId":"codex","cwd":"/workspace","title":"Hibernated Owner","autoApprove":true}`, machine), 201)["id"].(string)
+	openCmd := waitNodeCommand(t, node, base, token, "open")
+	node.request("POST", base+"/commands/"+openCmd["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+	node.request("POST", base+"/sessions/"+sessID+"/events", `{"events":[
+		{"eventId":"cap1","type":"capabilities","data":{"resume":true}},
+		{"eventId":"nat1","type":"native_session","data":{"nativeSessionId":"native-wake-1"}},
+		{"eventId":"hib1","type":"status","data":{"status":"idle","hibernated":true}}
+	]}`, token, "", 200)
+
+	// Handoff a Case from the hibernated session and move it to waiting_human with a DecisionPacket.
+	caseID := c.account("/api/v1/cases/handoff", fmt.Sprintf(`{"scope":{"scope":"personal"},"sessionId":%q,"protocolId":"review/v1","title":"Need Decision","objective":"Check"}`, sessID), 201)["id"].(string)
+	loaded, err := kernel.Load(ctx, a.state, caseID, false)
+	require(t, err)
+	loaded.Status = "waiting_human"
+	loaded.Packet = &kernel.DecisionPacket{
+		ID:          caseID + ":5",
+		CaseID:      caseID,
+		ExpectedSeq: 5,
+		Reason:      "请审批本次变更",
+		Options:     []kernel.Option{{ID: "approve", Label: "通过"}},
+	}
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='waiting_human',projection=$2 WHERE id=$1`, caseID, loaded.State)
+	require(t, err)
+
+	// Deliver waiting_human callback twice -> idempotent enqueue, then background worker auto-wakes hibernated session!
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: caseID, Seq: 5, Kind: "notify"}))
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: caseID, Seq: 5, Kind: "notify"}))
+
+	resumeOpen := waitNodeCommand(t, node, base, token, "open")
+	if resumeOpen["sessionId"] != sessID {
+		t.Fatalf("expected resume open for %s, got %v", sessID, resumeOpen)
+	}
+	resumePayload := resumeOpen["payload"].(map[string]any)
+	if resumePayload["resumeSessionId"] != "native-wake-1" || resumePayload["suppressReplay"] != true {
+		t.Fatalf("unexpected resume open payload: %v", resumePayload)
+	}
+	if tok, _ := resumePayload["sessionToken"].(string); tok == "" {
+		t.Fatalf("expected fresh sessionToken on woken session open payload: %v", resumePayload)
+	}
+	node.request("POST", base+"/commands/"+resumeOpen["id"].(string)+"/result", `{"ok":true}`, token, "", 200)
+
+	// Once open ACKs and session returns to awake idle, the queued case_callback is delivered automatically.
+	msgCmd := waitNodeCommand(t, node, base, token, "message")
+	msgText := msgCmd["payload"].(map[string]any)["text"].(string)
+	if msgCmd["sessionId"] != sessID || !strings.Contains(msgText, caseID) || !strings.Contains(msgText, "正在等待人工决策") {
+		t.Fatalf("unexpected delivered callback message: %v", msgCmd)
+	}
+
+	// Sessionless waiting_human with DecisionPacket must NOT publish a duplicate case.waiting_human platform event.
+	sessionlessID := c.account("/api/v1/cases", `{"scope":{"scope":"personal"},"protocolId":"review/v1","title":"Sessionless Wait","objective":"Direct"}`, 201)["id"].(string)
+	loadedSL, err := kernel.Load(ctx, a.state, sessionlessID, false)
+	require(t, err)
+	loadedSL.Status = "waiting_human"
+	loadedSL.Packet = &kernel.DecisionPacket{ID: sessionlessID + ":3", CaseID: sessionlessID, ExpectedSeq: 3, Reason: "确认发布", Options: []kernel.Option{{ID: "approve", Label: "通过"}}}
+	_, err = a.state.Exec(ctx, `UPDATE aib_cases SET status='waiting_human',projection=$2 WHERE id=$1`, sessionlessID, loadedSL.State)
+	require(t, err)
+	require(t, ports.Deliver(ctx, kernel.Effect{CaseID: sessionlessID, Seq: 3, Kind: "notify"}))
+	var dupCount int
+	require(t, a.state.QueryRow(ctx, `SELECT count(*) FROM aib_events WHERE subject_id=$1 AND event_type='case.waiting_human'`, sessionlessID).Scan(&dupCount))
+	if dupCount != 0 {
+		t.Fatalf("sessionless waiting_human with packet should not emit duplicate case.waiting_human event, got %d", dupCount)
+	}
 }
